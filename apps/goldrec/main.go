@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -30,6 +31,14 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		slog.Error("goldrec failed", "err", err)
+		os.Exit(1)
+	}
+}
+
+// run returns before main exits so storage and ledger cleanup also run on errors.
+func run() (runErr error) {
 	out := flag.String("out", "goldrec-data", "data directory")
 	source := flag.String("source", "api", "positioning source: api | replay | none")
 	replay := flag.String("replay", "apps/goldrec/myfxbook/testdata/synthetic-outlook-ok.json,apps/goldrec/myfxbook/testdata/synthetic-outlook-changed.json",
@@ -60,7 +69,9 @@ func main() {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	fail := func(msg string, args ...any) { log.Error(msg, args...); os.Exit(1) }
+	if (*source == "api" || *source == "replay") && *interval <= 0 {
+		return fmt.Errorf("-interval must be positive with -source %s", *source)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -72,9 +83,9 @@ func main() {
 
 	st, err := record.Open(*out)
 	if err != nil {
-		fail("open store", "err", err)
+		return fmt.Errorf("open store: %w", err)
 	}
-	defer st.Close()
+	defer func() { runErr = errors.Join(runErr, st.Close()) }()
 
 	cfg := record.Config{Store: st, Log: log, Interval: *interval, Entitlement: *entitlement,
 		ProviderSymbol: *providerSym, BrokerSymbol: *brokerSym, SourceMode: *source, ResyncQuiet: *resyncQuiet}
@@ -87,9 +98,9 @@ func main() {
 		}
 		l, err := myfxbook.OpenLedger(lp, *budget)
 		if err != nil {
-			fail("open ledger", "err", err)
+			return fmt.Errorf("open ledger: %w", err)
 		}
-		defer l.Close()
+		defer func() { runErr = errors.Join(runErr, l.Close()) }()
 		perDay := int(24 * time.Hour / *interval)
 		used, left := l.Used()
 		log.Info("request budget", "budget_24h", *budget, "used_24h", used, "remaining", left,
@@ -107,7 +118,7 @@ func main() {
 		files := strings.Split(*replay, ",")
 		for _, f := range files {
 			if _, err := os.Stat(f); err != nil {
-				fail("replay file", "err", err)
+				return fmt.Errorf("replay file: %w", err)
 			}
 		}
 		log.Warn("REPLAY MODE: positioning records come from files, not from Myfxbook", "files", files)
@@ -115,40 +126,51 @@ func main() {
 	case "none":
 		cfg.SourceMode = ""
 	default:
-		fail("unknown -source", "source", *source)
+		return fmt.Errorf("unknown -source %q", *source)
 	}
 
-	rec, err := record.New(mustServer(cfg, *listen, *once, log, fail))
+	cfg, err = withServer(cfg, *listen, *once, log)
 	if err != nil {
-		fail("config", "err", err)
+		return err
+	}
+	if cfg.Server != nil {
+		defer cfg.Server.Close()
+	}
+	rec, err := record.New(cfg)
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
 	}
 	log.Info("goldrec started", "run_id", rec.RunID(), "out", st.Dir(), "source", *source, "adapter", record.AdapterVersion)
 	if *once {
 		if cfg.Source == nil {
-			fail("-once needs a positioning source")
+			return fmt.Errorf("-once needs a positioning source")
 		}
 		if err := rec.PollOnce(ctx); err != nil {
-			fail("poll", "err", err)
+			return fmt.Errorf("poll: %w", err)
 		}
 		s := rec.Snapshot()
 		fmt.Printf("probe: attempts=%v observations=%d quarantined=%d budget_used=%d\n", s.AttemptsByStatus, s.Observations, s.Quarantined, s.BudgetUsed24h)
-		return
+		if s.Observations == 0 {
+			return fmt.Errorf("probe collected no valid matching observation (attempts=%v quarantined=%d)", s.AttemptsByStatus, s.Quarantined)
+		}
+		return nil
 	}
 	if err := rec.Run(ctx); err != nil {
-		fail("recorder stopped", "err", err)
+		return fmt.Errorf("recorder stopped: %w", err)
 	}
 	log.Info("goldrec stopped", "status", fmt.Sprintf("%+v", rec.Snapshot()))
+	return nil
 }
 
-func mustServer(cfg record.Config, listen string, once bool, log *slog.Logger, fail func(string, ...any)) record.Config {
+func withServer(cfg record.Config, listen string, once bool, log *slog.Logger) (record.Config, error) {
 	if listen == "" || once {
-		return cfg
+		return cfg, nil
 	}
 	srv, err := mt5.Listen(listen, mt5.Config{Token: os.Getenv("GOBRIDGE_TOKEN"), Logger: log})
 	if err != nil {
-		fail("listen for EA", "err", err)
+		return cfg, fmt.Errorf("listen for EA: %w", err)
 	}
 	log.Info("waiting for GoBridge EA", "addr", srv.Addr().String())
 	cfg.Server = srv
-	return cfg
+	return cfg, nil
 }

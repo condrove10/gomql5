@@ -6,10 +6,10 @@ series, **broker gold ticks** from a GoBridge EA. It writes append-only JSON
 Lines, so the data can be inspected later. It is not a trading bot: it contains
 no order calls and produces no signals.
 
-Status as of 2026-11-04: **the local product works; live acquisition is not
-activated.** No Myfxbook credentials and no broker account were available, so
-positioning has only run in labelled replay mode, and the real terminal had no
-trade-server connection (cached quotes only). See §5.
+Status: the repository records a subsequent FTMO-Demo broker-price test on
+2026-11-05. Authenticated Myfxbook positioning and 15-second sentiment capture
+remain unverified. Broker price connectivity does not verify a sentiment feed.
+See §5 and `docs/ROADMAP.md` for the reported evidence.
 
 ## 1. Run it
 
@@ -35,6 +35,10 @@ One authenticated probe (login plus one outlook, then exit):
 ```bash
 MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… bin/goldrec -source api -once -out goldrec-probe
 ```
+
+The probe exits unsuccessfully if it cannot record a valid matching observation;
+its recorded attempts explain whether authentication, transport, quota, symbol
+selection or data quality prevented success.
 
 No vendor access: synthetic fixtures, labelled `source_mode:"replay"`:
 
@@ -143,7 +147,10 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
 * **No invented times.** The API supplies no observation time, so
   `provider_time` is `null`. Broker tick time is `time_msc` verbatim (the
   broker server's wall clock, offset unknown), stored next to our UTC
-  `received_at`.
+  `received_at`, stamped by the bridge after receiving the event frame and
+  before it is queued. This is not a broker timestamp. Account metadata is
+  taken from the latest health snapshot when the recorder processes the tick;
+  an account transition while a tick is queued can therefore be ambiguous.
 * **Sessions.** The client logs in on demand. On `Invalid session.` it tries
   one re-login, and at most one login per 10 min, so an IP-bound or revoked
   session can't loop. The session lives in memory only: each restart costs
@@ -151,19 +158,26 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
 * **Budget.** Every request is reserved in the ledger, and the ledger is
   fsynced before the request is sent. The window is a rolling 24 h. A
   restart keeps the count. When the budget is spent, polls are recorded as
-  `budget_exhausted` and nothing is sent.
+  `budget_exhausted` and nothing is sent. A damaged unterminated ledger tail
+  is archived and conservatively counted as one current reservation; invalid
+  completed ledger lines or read errors stop startup rather than restore quota.
 * **Secrets.** The email, password and session go only in the request URL,
   because that is the documented API form. Transport errors are stripped of
   the URL, and messages are redacted, both raw and URL-encoded.
 * **Durability.** Attempts, observations and events are fsynced per line.
-  Ticks are flushed every second, so a crash loses at most about 1 s of
-  ticks. A store write failure stops the recorder with an error.
+  Ticks are normally flushed every second; a crash may lose buffered ticks,
+  and an operating-system or storage failure can affect durability. A required
+  store write failure stops the recorder with an error.
   `DroppedTicks` (the bridge's back-pressure counter, Go-side overflow only)
   goes into events and status. The EA sends only the latest quote per 10 ms
   poll, so ticks between polls and during a disconnect are not delivered and
   nothing counts them. A consumer that needs every tick should treat
   `CopyTicksRange` from the last stored `time_msc` as the record, on
   reconnect and periodically.
+  On reopening a JSONL stream, a complete unterminated record is finished; an
+  incomplete tail is preserved in a `.torn-*` file before truncation. Completed
+  historical lines are not scanned at startup; readers report corruption they
+  encounter. Back up both streams and the raw archive.
 * **Prices and positioning are separate series.** The instrument label of a
   price feed is `XAUUSD` only when the broker symbol looks like gold. A
   non-gold feed keeps its own name.
@@ -192,7 +206,7 @@ path, not live market data.
 | API field names and semantics | Taken from the handoff's record of the docs (the docs page is now Cloudflare-blocked here). Unknown or missing fields are flagged, not guessed. Percentage denominators and the volume units are unverified. |
 | Session URL-encoding | Sessions containing `%` are decoded once before reuse (an assumption; check on the first real login). |
 | Quota window | Treated as a rolling 24 h with every request counted (conservative). Fixed-window and burst rules are unverified. |
-| Broker gold prices | Implemented and run against the real terminal. Live ticks need a broker (demo) account: not available here. |
+| Broker prices | Repository reports an FTMO-Demo live-tick run on 2026-11-05; see the roadmap for its scope. A new XAUUSD live run still requires an available demo account and open market. |
 | MT4/MT5 Myfxbook indicator exporter | Not started. It needs the vendor indicator installed and a verified buffer contract. The supplied installer was not run (no authorisation). |
 | Website endpoints (`/outlook-data.json`, …) | Not used. The page is behind a Cloudflare challenge, and they are not a documented API. |
 | Storage | JSONL plus a gzip raw archive. Deliberately replaceable (SQLite next). No automatic deletion. The ledger file is never compacted (about 120 KB a day at 60 s). |

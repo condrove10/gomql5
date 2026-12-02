@@ -195,7 +195,7 @@ res, err := term.OrderSend(ctx, mt5.TradeRequest{
     // Price 0 on a market deal: the EA fills in the current ask/bid.
 })
 switch {
-case err != nil:                           // never reached the trade server
+case err != nil:                           // outcome may be unknown; reconcile before retrying
 case res.Retcode != mt5.TradeRetcodeDone:  // rejected: res.Retcode, res.Comment
 }
 chk, _ := term.OrderCheck(ctx, req)        // margin/validity check without sending
@@ -222,6 +222,10 @@ Error codes:
 
 A call without a context deadline gets `Config.RequestTimeout` (30 s).
 `errors.Is(err, mt5.ErrClosed)` means the connection is gone.
+Calls with an already cancelled context, or cancelled while waiting for the
+writer, are rejected before sending. A cancellation racing with transmission,
+or a later timeout, cannot establish whether the terminal acted on a request.
+Reconcile order state with the broker before deciding whether to retry.
 
 For a method the EA has but Go has no wrapper for yet:
 

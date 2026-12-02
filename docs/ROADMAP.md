@@ -58,6 +58,23 @@ Session 5 (2026-11-05):
 
 See `docs/ALTERNATIVES.md` for the evaluated headless/config-only options (DLL bridge, file bridge, Wine without X, MCP, `Server=host:port`).
 
+Session 6 (review hardening):
+
+* Event and health-snapshot write failures now propagate; torn JSONL and quota
+  ledger tails are preserved and recovered before append. The ledger charges
+  ambiguous tails conservatively and rejects corrupted completed entries.
+* Streaming tick receipt is timestamped at the Go bridge before queueing;
+  already-cancelled calls and calls cancelled waiting for the writer are not
+  sent. API envelopes and derived arithmetic have stricter validation.
+* One-shot probes fail without a valid observation; the live verdict rechecks
+  elapsed time and session evidence redacts proxy credentials. Synthetic
+  regression tests cover these cases. Live-check subprocesses are not yet
+  individually bounded; a stuck external command can delay the final verdict.
+* Verified here with `go vet ./...`, `go test -count=1 -timeout 120s ./...`
+  on Windows/Go 1.27.3 and focused synthetic shell tests. Race tests need cgo
+  and were unavailable; Docker/MetaEditor and authenticated sources were not
+  run. No live broker or Myfxbook claim follows from these tests.
+
 ## Open items, in priority order
 
 0. **goldrec go-live.** The live-tick part is **done** (FTMO-Demo,

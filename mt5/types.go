@@ -134,15 +134,18 @@ type SymbolInfo struct {
 // Tick mirrors MqlTick. On the wire it is either an object (symbol_info_tick,
 // tick events) or a compact array (copy_ticks_*), see docs/protocol.md.
 type Tick struct {
-	Symbol     string   `json:"symbol,omitempty"` // only set on tick events
-	Time       int64    `json:"time"`
-	Bid        float64  `json:"bid"`
-	Ask        float64  `json:"ask"`
-	Last       float64  `json:"last"`
-	Volume     uint64   `json:"volume"`
-	TimeMsc    int64    `json:"time_msc"`
-	Flags      TickFlag `json:"flags"`
-	VolumeReal float64  `json:"volume_real"`
+	// ReceivedAt is the local UTC time a streaming event frame was received.
+	// It is not provided by the broker and is unset on historical RPC results.
+	ReceivedAt time.Time `json:"-"`
+	Symbol     string    `json:"symbol,omitempty"` // only set on tick events
+	Time       int64     `json:"time"`
+	Bid        float64   `json:"bid"`
+	Ask        float64   `json:"ask"`
+	Last       float64   `json:"last"`
+	Volume     uint64    `json:"volume"`
+	TimeMsc    int64     `json:"time_msc"`
+	Flags      TickFlag  `json:"flags"`
+	VolumeReal float64   `json:"volume_real"`
 }
 
 // UnmarshalJSON accepts the object form and the array form

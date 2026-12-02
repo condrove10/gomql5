@@ -270,6 +270,7 @@ func toStrings(v any) []string {
 func TestStoreFailureStopsRecorder(t *testing.T) {
 	dir := t.TempDir()
 	st, _ := Open(dir)
+	defer st.Close()
 	r, _ := New(Config{Store: st, Log: quiet(), Source: &Replay{Files: []string{fixtures + "synthetic-outlook-ok.json"}},
 		SourceMode: "replay", Interval: 10 * time.Millisecond})
 	// Make the raw archive unwritable: PollOnce must return an error, and Run must stop.
@@ -302,6 +303,7 @@ func TestPriceInstrumentNeverMislabelled(t *testing.T) {
 // unavailable symbol is being retried.
 func TestShutdownWithWrongSymbolWhileConnected(t *testing.T) {
 	st, _ := Open(t.TempDir())
+	defer st.Close()
 	srv, _ := mt5.Listen("127.0.0.1:0", mt5.Config{Token: "tok", Logger: quiet()})
 	defer srv.Close()
 	r, _ := New(Config{Store: st, Log: quiet(), Server: srv, BrokerSymbol: "XAUUSD"})

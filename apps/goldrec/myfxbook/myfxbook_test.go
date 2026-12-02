@@ -301,13 +301,13 @@ func TestBudgetStopsRequestsAndSurvivesRestart(t *testing.T) {
 	if used, left := l2.Used(); used != 3 || left != 0 {
 		t.Fatalf("after restart used=%d left=%d", used, left)
 	}
-	// Torn last line (crash mid-write) is ignored, earlier lines still count.
+	// An ambiguous torn last line costs one conservative recovery reservation.
 	f, _ := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 	f.WriteString("2026-11-0")
 	f.Close()
 	l3, _ := OpenLedger(path, 3)
 	defer l3.Close()
-	if used, _ := l3.Used(); used != 3 {
+	if used, _ := l3.Used(); used != 4 {
 		t.Fatalf("torn line: used=%d", used)
 	}
 	// Entries older than the window no longer count.
