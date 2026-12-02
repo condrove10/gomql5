@@ -9,3 +9,8 @@
 - Only the coordinator runs real-terminal targets, one at a time: they use host networking and fixed ports. Builders use stubs and FakeEA only.
 - `.env` values with `$` must stay single-quoted: `scripts/session.sh` sources it.
 - Commit trailers: Stage, Area, Worktree, Next, then the Co-Authored-By line. Title `<area>: <change>`. Each builder updates only its own files; the coordinator updates `.claude/status.md` at each merge, so parallel branches do not conflict.
+
+## 2026-12-02 CODEX review
+
+- Host drift: go1.26.5, docker 29.10.1, gopls v0.24.0, tree-sitter present (go grammar), shellcheck present. No `gomql5/*` image before this session.
+- Base 536ec8f (origin/e2e/live-hardening), CODEX head 015768c on `review/codex-session6`, worktree `/home/condrove10/github/gomql5-codex-review`. Mode ATTENDED, nothing off-limits beyond the hard limit.

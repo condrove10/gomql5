@@ -4,44 +4,26 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| Live E2E hardening | Finish: built, reviewed, full gate PASS; not merged into main | AFK | Harness on; phrase not sent | 2026-11-05 |
+| CODEX session-6 review: diff + claim parity | Gate: review written (`.claude/outputs/codex-review.md`), awaiting user decisions | ATTENDED | On (phrase sent) | 2026-12-02 |
+| Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
 ## Worktrees
 
 ```mermaid
 gitGraph
-  commit id: "baseline"
-  branch "e2e/hardening"
-  branch "e2e/recorder"
-  commit id: "C2 C3 C1 C4"
-  checkout "e2e/hardening"
-  branch "e2e/session"
-  commit id: "C12 C13 C14"
-  checkout "e2e/hardening"
-  branch "e2e/script"
-  commit id: "C8 C9 C11"
-  checkout "e2e/hardening"
-  merge "e2e/recorder"
-  merge "e2e/session"
-  merge "e2e/script"
-  checkout "e2e/script"
-  commit id: "C7 C16 C5 C6 C10"
-  checkout "e2e/hardening"
-  merge "e2e/script" id: "classifier"
-  branch "e2e/docs"
-  commit id: "C15"
-  checkout "e2e/hardening"
-  merge "e2e/docs"
-  commit id: "fixes and debrief"
+  commit id: "7f80b85"
+  branch "e2e/live-hardening"
+  commit id: "536ec8f (30 commits)"
+  branch "review/codex-session6"
+  commit id: "015768c codex as delivered"
 ```
 
 | Worktree path | Branch | Task | Stage | Last commit | Next step | Tier |
 |---|---|---|---|---|---|---|
-| ../gomql5-claude-blissful-pascal-1g9ubj | e2e/hardening | Live E2E hardening | Finish | 8d32004 repo: merge review fixes from e2e/session | User decides: merge into main, and the next item | top |
-| ../gomql5-claude-blissful-pascal-1g9ubj-docs | e2e/docs | C15 | Merged | 8458a7c docs: live PASS rules, rc table and corrected live c | Merged | cheap |
-| ../gomql5-claude-blissful-pascal-1g9ubj-recorder | e2e/recorder | C1-C4 | Merged | 5621f66 goldrec: -check-live judges the live rules from JSON | Merged | top |
-| ../gomql5-claude-blissful-pascal-1g9ubj-script | e2e/script | C5-C11, C16, review fixes | Merged | cf65dd8 goldrec-e2e: follow the container's log so --rm cann | Merged | top |
-| ../gomql5-claude-blissful-pascal-1g9ubj-session | e2e/session | C12-C14, review fix 6 | Merged | 7f0a2e1 session: servers status verifies the marker's server | Merged | cheap |
+| /home/condrove10/github/gomql5 | claude/blissful-pascal-1g9ubj | (default branch, untouched) | - | 7f80b85 Merge pull request #8 | - | - |
+| /home/condrove10/github/gomql5-codex-review | review/codex-session6 | CODEX review | Review | 015768c codex: apply session-6 review hardening as delivered | Write up findings; user decides fixes and merge | top |
+
+Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on this host; git wins.
 
 ## Tasks
 
@@ -52,6 +34,12 @@ gitGraph
 | C12-C14 | No silent skip, .env lint, state status | `scripts/session.sh`, `scripts/envlint.sh`, `Makefile` | Shell tests, injected bugs | cheap | Done |
 | C15 | Docs | `README.md`, `docs/*.md` | Login absent from the tree | cheap | Done |
 | Review 1-6 | Findings from the squashed review | `scripts/goldrec-e2e.sh`, `scripts/session.sh` | Test failed first, then passes | cheap | Done |
+| R1 | Apply CODEX zip, LF-normalized | 25 files, `015768c` | diff --stat = ignore-cr stat (+644/-150 tracked) | top | Done |
+| R2 | Sweep changed symbols | `.claude/sweeps/<area>.md` | gopls index non-empty | cheap | Done (4 Go areas indexed; shell via shellcheck + git grep) |
+| R3 | Review + claim parity C1-C12 | squashed diff 536ec8f..015768c | 2 skeptics per finding; mutation per claim | top | Done: 7 fixes (R1-R7), 11 nits, C10/C12 partial |
+| R4 | Gate on CODEX tree | vet, test -race, shell tests, e2e, goldrec-e2e | logs in `.claude/outputs/` | top | Done: check PASS, e2e PASS, goldrec-e2e PASS, shell 1 regression (R1) |
+| R5 | Fix R1-R4 (+R5-R7, nits per decision) | see codex-review.md | test fails first, then passes | top | Waiting for user |
+| R6 | Merge into local `e2e/live-hardening`; target after that | - | full gate | top | Waiting for user |
 | Open | Myfxbook (no credentials), `examples/basic -trade` (needs the master password) | `docs/ROADMAP.md` | Not run | - | Not started |
 
 ## Decisions
@@ -68,6 +56,12 @@ gitGraph
 | 2026-11-05 | Host capture: TCP headers of all port 443 traffic on eth0 | Test terminals share the host network; a filter by terminal is impossible | AFK |
 | 2026-11-05 | Do not run `make clean-docker` | Prunes the whole host | Agent choice, reported |
 | 2026-11-05 | `.env` holds the read-only password only | `scripts/session.sh` asks for it | Agent choice, reported |
+
+| 2026-12-02 | Review on `review/codex-session6` from `origin/e2e/live-hardening` (536ec8f), no fetch | User: branch not moved | User |
+| 2026-12-02 | Strip CRLF from CODEX files; keep base `servers.dat.verified` | Repo is LF; zip binary was LF->CRLF corrupted | User (LF), agent (binary) |
+| 2026-12-02 | Findings written up only; fixes and merge to `e2e/live-hardening` decided later; no `main` exists | User | User |
+| 2026-12-02 | Run e2e + goldrec-e2e (EURUSD) in addition to vet/race/shell | User: "run" | User |
+| 2026-12-02 | Commits use repo committer identity via `-c user.*` (no git identity configured) | Host has no global identity | Agent choice, reported |
 
 ## Assumptions
 
