@@ -134,8 +134,10 @@ type SymbolInfo struct {
 // Tick mirrors MqlTick. On the wire it is either an object (symbol_info_tick,
 // tick events) or a compact array (copy_ticks_*), see docs/protocol.md.
 type Tick struct {
-	// ReceivedAt is the local UTC time a streaming event frame was received.
-	// It is not provided by the broker and is unset on historical RPC results.
+	// ReceivedAt is the local UTC wall-clock time the Go bridge read a
+	// streaming tick event frame. It is not provided by the broker. It is set
+	// only on ticks delivered through Ticks(); it is zero on every RPC result
+	// (SymbolInfoTick, CopyTicksRange).
 	ReceivedAt time.Time `json:"-"`
 	Symbol     string    `json:"symbol,omitempty"` // only set on tick events
 	Time       int64     `json:"time"`

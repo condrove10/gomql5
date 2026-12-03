@@ -68,6 +68,10 @@ func (c *Config) setDefaults() {
 	}
 }
 
+// minWriteBudget is the least time a request frame is given to reach the
+// socket, whatever the call's remaining deadline.
+const minWriteBudget = time.Second
+
 // Errors returned by the client.
 var (
 	ErrClosed       = errors.New("mt5: terminal connection closed")
@@ -418,12 +422,25 @@ func (t *Terminal) Call(ctx context.Context, method string, params map[string]an
 		unregister()
 		return t.Err()
 	}
-	if err := ctx.Err(); err != nil {
+	// ctx.Err() lags the deadline by the timer's latency, so also compare the
+	// deadline itself: a call that has already expired is not sent.
+	dl, hasDL := ctx.Deadline()
+	if err := ctx.Err(); err != nil || (hasDL && !time.Now().Before(dl)) {
 		<-t.writeGate
 		unregister()
+		if err == nil {
+			err = context.DeadlineExceeded
+		}
 		return fmt.Errorf("mt5: %s: %w", method, err)
 	}
-	if dl, ok := ctx.Deadline(); ok {
+	if hasDL {
+		// A deadline that expires just as the write starts must not fail the
+		// connection, so the write always gets at least minWriteBudget. A
+		// timeout past that means the peer is stuck, and a partial frame (or,
+		// over TLS, a permanently failed conn) cannot be recovered: fail.
+		if floor := time.Now().Add(minWriteBudget); dl.Before(floor) {
+			dl = floor
+		}
 		_ = t.conn.SetWriteDeadline(dl)
 	}
 	err = protocol.WriteFrame(t.conn, payload)
