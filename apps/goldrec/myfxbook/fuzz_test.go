@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 )
 
 // FuzzParseNormalize: arbitrary bodies never panic, and every value that
@@ -71,16 +70,21 @@ func FuzzParseNormalize(f *testing.F) {
 	})
 }
 
-// FuzzLedgerFile: a corrupted ledger never panics, and OpenLedger either
-// fails closed or repairs the file without losing a request:
-//   - it fails exactly when a completed (newline-terminated) record does not
-//     start with an RFC 3339 timestamp, and then leaves the file byte-identical;
-//   - on success it counts every non-blank completed record plus a non-empty
-//     unterminated tail (a damaged tail is charged as one "recovered" entry
-//     and preserved in a .torn-* backup), keeps the completed prefix intact,
-//     and leaves the file empty or ending in a newline;
-//   - the repair is idempotent: reopening counts the same, changes no byte
-//     and creates no new backup.
+// FuzzLedgerFile: a corrupted ledger never panics and never stops startup.
+// OpenLedger repairs the file without losing a request:
+//   - every completed line that is not exactly one record (a damaged line) is
+//     charged at least once, and the file as found is preserved byte for byte
+//     in a single .corrupt-* archive; a clean ledger gets no archive;
+//   - a non-empty unterminated tail is charged once: finished in place when it
+//     is a record, otherwise replaced by one "recovered" entry and preserved
+//     in a .torn-* backup;
+//   - afterwards the file holds only records and blank lines, ends in a
+//     newline, keeps every valid record in order, and its records are exactly
+//     the entries counted; no temporary rewrite file is left;
+//   - the count is bounded: a damaged line of b bytes costs at most
+//     b/20 + 1 (a timestamp is at least 20 bytes);
+//   - the repair is idempotent: reopening counts the same, changes no byte,
+//     creates no new backup and reports no repair.
 func FuzzLedgerFile(f *testing.F) {
 	f.Add([]byte("2026-11-04T10:00:00Z outlook\n2026-11-04T10:01:00Z login\n"))
 	f.Add([]byte("garbage\n\n   \n2026-11-0"))
@@ -91,6 +95,9 @@ func FuzzLedgerFile(f *testing.F) {
 	f.Add([]byte("2026-11-04T10:00:00Z outlook\n \t"))                        // blank tail
 	f.Add([]byte("2026-11-04T10:00:00Z outlook\r\n\v\n2026-11-04T10:01:00Z")) // CRLF, blank line
 	f.Add([]byte("2026-11-04T10:00:00Z outlook\nbad\n2026-11-04T10:01:00Z x\n"))
+	f.Add([]byte("2026-12-02T22:20:11.096273136Z login\n2026-12-02T22:22026-12-02T22:20:17.204857321Z login\n2026-12-02T22:20:17.231103327Z login\n"))
+	f.Add([]byte("2026-12-02T22:21:01Z login\n2026-12-02T22:21:01.7Z lo2026-12-02T22:21:02Z login\n"))
+	f.Add([]byte("2026-12-02T22:20:46Z login\n" + strings.Repeat("\x00", 35) + "\n2026-12-02T22:20:47Z login\n"))
 	f.Fuzz(func(t *testing.T, content []byte) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "ledger.log")
@@ -99,110 +106,120 @@ func FuzzLedgerFile(f *testing.F) {
 		}
 		lines := strings.SplitAfter(string(content), "\n")
 		tail := lines[len(lines)-1] // "" when content ends in a newline
-		prefix := string(content[:len(content)-len(tail)])
-		want, invalid := 0, false
+		var validLines []string
+		damaged, maxCount := 0, 0
 		for _, line := range lines[:len(lines)-1] {
-			if fields := strings.Fields(line); len(fields) > 0 {
-				want++
-				if _, err := time.Parse(time.RFC3339Nano, fields[0]); err != nil {
-					invalid = true
-				}
+			switch _, ok := parseRecord(line); {
+			case ok:
+				validLines = append(validLines, line)
+				maxCount++
+			case strings.TrimSpace(line) != "":
+				damaged++
+				maxCount += len(line)/20 + 1
 			}
 		}
-		tailValid := false
-		if fields := strings.Fields(tail); len(fields) > 0 {
-			_, err := time.Parse(time.RFC3339Nano, fields[0])
-			tailValid = err == nil
-		}
+		_, tailValid := parseRecord(tail)
 		if tail != "" {
-			want++ // a damaged tail is charged as one recovered request
+			maxCount++
+			if tailValid {
+				validLines = append(validLines, tail+"\n")
+			}
 		}
-		backups := func() int {
-			m, err := filepath.Glob(p + ".torn-*")
+		minCount := len(validLines) + damaged
+		if tail != "" && !tailValid {
+			minCount++
+		}
+		count := func(pattern string) []string {
+			m, err := filepath.Glob(p + pattern)
 			if err != nil {
 				t.Fatal(err)
 			}
-			return len(m)
+			return m
 		}
-		// open returns the number of entries loaded (before any window pruning)
-		// and the file bytes after OpenLedger.
-		open := func() (int, []byte, error) {
+		// open returns the number of entries loaded (before any window pruning),
+		// the repairs and the file bytes after OpenLedger.
+		open := func() (int, []Repair, []byte) {
 			l, err := OpenLedger(p, 10)
-			n := 0
-			if err == nil {
-				n = len(l.sent)
-				if err := l.Close(); err != nil {
-					t.Fatal(err)
-				}
+			if err != nil {
+				t.Fatalf("damaged ledger refused: %v", err)
 			}
-			b, rerr := os.ReadFile(p)
-			if rerr != nil {
-				t.Fatal(rerr)
+			n, rs := len(l.sent), l.Repairs()
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
 			}
-			return n, b, err
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n, rs, b
 		}
 
-		n, after, err := open()
-		if invalid {
-			if err == nil {
-				t.Fatalf("invalid completed record loaded (%d entries)", n)
-			}
-			if string(after) != string(content) || backups() != 0 {
-				t.Fatalf("failed open modified the ledger: %q -> %q", content, after)
-			}
-			return
-		}
-		if err != nil {
-			t.Fatalf("valid completed records rejected: %v", err)
-		}
-		if n != want {
-			t.Fatalf("loaded %d entries, want %d", n, want)
+		n, repairs, after := open()
+		if n < minCount || n > maxCount {
+			t.Fatalf("loaded %d entries, want %d..%d", n, minCount, maxCount)
 		}
 		if len(after) > 0 && after[len(after)-1] != '\n' {
 			t.Fatalf("repaired ledger does not end in a newline: %q", after)
 		}
-		if !strings.HasPrefix(string(after), prefix) {
+		records, next := 0, 0
+		for _, line := range strings.SplitAfter(string(after), "\n") {
+			if line == "" {
+				continue
+			}
+			if _, ok := parseRecord(line); ok {
+				records++
+				if next < len(validLines) && line == validLines[next] {
+					next++
+				}
+			} else if strings.TrimSpace(line) != "" {
+				t.Fatalf("repaired ledger keeps a damaged line %q", line)
+			}
+		}
+		if next != len(validLines) {
+			t.Fatalf("repair lost or reordered a valid record: %q -> %q", content, after)
+		}
+		if records != n {
+			t.Fatalf("file holds %d records, %d were counted", records, n)
+		}
+		if stray := count(".rewrite-*"); len(stray) != 0 {
+			t.Fatalf("temporary rewrite left behind: %v", stray)
+		}
+		corrupt := count(".corrupt-*")
+		if damaged == 0 {
+			if len(corrupt) != 0 {
+				t.Fatalf("clean completed lines archived: %v", corrupt)
+			}
+		} else if len(corrupt) != 1 {
+			t.Fatalf("%d damaged lines: want one archive, got %v", damaged, corrupt)
+		} else if b, err := os.ReadFile(corrupt[0]); err != nil || string(b) != string(content) {
+			t.Fatalf("archive holds %q, want the file as found %q (%v)", b, content, err)
+		}
+		if damaged == 0 && !strings.HasPrefix(string(after), string(content[:len(content)-len(tail)])) {
 			t.Fatalf("repair changed the completed prefix: %q -> %q", content, after)
 		}
-		// A valid tail is finished in place; a damaged one is replaced by one
-		// recovered entry, with its bytes preserved in a backup.
-		rest := string(after[len(prefix):])
-		torn, err := filepath.Glob(p + ".torn-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		switch {
-		case tail == "":
-			if rest != "" || len(torn) != 0 {
-				t.Fatalf("complete ledger changed: %q -> %q, backups %v", content, after, torn)
-			}
-		case tailValid:
-			if rest != tail+"\n" || len(torn) != 0 {
-				t.Fatalf("valid tail %q repaired as %q, backups %v", tail, rest, torn)
-			}
-		default:
-			fields := strings.Fields(rest)
-			if len(fields) != 2 || fields[1] != "recovered" || !strings.HasSuffix(rest, " recovered\n") || strings.Count(rest, "\n") != 1 {
-				t.Fatalf("damaged tail %q repaired as %q", tail, rest)
-			}
-			if _, err := time.Parse(time.RFC3339Nano, fields[0]); err != nil {
-				t.Fatalf("recovered entry has no timestamp: %q", rest)
-			}
+		torn := count(".torn-*")
+		if tail != "" && !tailValid {
 			if len(torn) != 1 {
 				t.Fatalf("damaged tail %q: want one backup, got %v", tail, torn)
 			}
 			if b, err := os.ReadFile(torn[0]); err != nil || string(b) != tail {
 				t.Fatalf("backup holds %q, want %q (%v)", b, tail, err)
 			}
+		} else if len(torn) != 0 {
+			t.Fatalf("tail %q needed no backup, got %v", tail, torn)
 		}
-		nb := len(torn)
+		wantRepairs := damaged
+		if tail != "" && !tailValid {
+			wantRepairs++
+		}
+		if len(repairs) != wantRepairs {
+			t.Fatalf("repairs=%+v, want %d", repairs, wantRepairs)
+		}
 
-		n2, again, err := open()
-		if err != nil {
-			t.Fatalf("reopening a repaired ledger: %v", err)
-		}
-		if n2 != n || string(again) != string(after) || backups() != nb {
-			t.Fatalf("repair not idempotent: %d -> %d entries, %d -> %d backups, %q -> %q", n, n2, nb, backups(), after, again)
+		n2, repairs2, again := open()
+		if n2 != n || string(again) != string(after) || len(repairs2) != 0 ||
+			len(count(".torn-*")) != len(torn) || len(count(".corrupt-*")) != len(corrupt) {
+			t.Fatalf("repair not idempotent: %d -> %d entries, repairs %+v, %q -> %q", n, n2, repairs2, after, again)
 		}
 	})
 }

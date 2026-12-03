@@ -94,20 +94,31 @@ func TestLedgerFinishesValidUnterminatedRecord(t *testing.T) {
 	}
 }
 
-func TestLedgerRejectsCompletedCorruptionAndReadErrors(t *testing.T) {
-	for _, content := range []string{"bad timestamp\n", strings.Repeat("x", 70<<10) + "\n"} {
+// Completed corruption is charged conservatively and archived (R6, formerly
+// refused at startup); read errors still stop startup.
+func TestLedgerChargesCompletedCorruptionAndRejectsReadErrors(t *testing.T) {
+	for _, bad := range []string{"bad timestamp\n", strings.Repeat("x", 70<<10) + "\n"} {
 		path := filepath.Join(t.TempDir(), "ledger.log")
-		content += time.Now().UTC().Format(time.RFC3339Nano) + " outlook\n"
+		content := bad + time.Now().UTC().Format(time.RFC3339Nano) + " outlook\n"
 		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if l, err := OpenLedger(path, 10); err == nil {
-			l.Close()
-			t.Fatal("completed corruption must not silently restore quota")
+		l, err := OpenLedger(path, 0)
+		if err != nil {
+			t.Fatalf("completed corruption must be repaired, not refused: %v", err)
 		}
-		b, err := os.ReadFile(path)
-		if err != nil || string(b) != content {
-			t.Fatalf("completed corruption was modified: %v", err)
+		want := 1 + (len(bad)+minRecordLen-1)/minRecordLen
+		used, _ := l.Used()
+		l.Close()
+		if used != want {
+			t.Fatalf("completed corruption restored quota: used=%d, want %d", used, want)
+		}
+		archives, err := filepath.Glob(path + ".corrupt-*")
+		if err != nil || len(archives) != 1 {
+			t.Fatalf("want one archive, got %v %v", archives, err)
+		}
+		if b, err := os.ReadFile(archives[0]); err != nil || string(b) != content {
+			t.Fatalf("archive is not the file as found: %v", err)
 		}
 	}
 	path := filepath.Join(t.TempDir(), "closed.log")
@@ -144,7 +155,7 @@ func TestLedgerBackupFailureLeavesTailUntouched(t *testing.T) {
 	if err := os.WriteFile(blockedDir, []byte("blocked"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err = repairLedgerTail(f, filepath.Join(blockedDir, "ledger.log"), 0, string(original), "replacement\n", true)
+	_, err = repairLedgerTail(f, filepath.Join(blockedDir, "ledger.log"), 0, string(original), "replacement\n", true)
 	if err == nil {
 		t.Fatal("sidecar failure must prevent recovery")
 	}

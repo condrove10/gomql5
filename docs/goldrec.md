@@ -108,6 +108,7 @@ the `run_id` and the per-stream `seq`. All collector times are UTC.
 | `events.jsonl` | run start/stop, terminal connect/disconnect, `terminal_info`, `instrument` metadata (digits, contract size, currencies), quality events (`symbol_absent`, `unknown_top_level_fields`, `broker_symbol_unavailable`), `account` (`login`, `server`, `company`, `trade_allowed`; written on each connection's first health poll, then on change) | every connection event carries `conn`; `symbol_resync` also carries `server_time` |
 | `raw/ab/<sha256>.json.gz` | distinct outlook body (all symbols), verbatim | linked from attempts and observations by `raw_ref`. Login bodies are never archived. |
 | `status.json` | health snapshot (every 5 s) | attempts by status, last attempt, last observation, last value change, budget, terminal state, tick count, dropped ticks, last error |
+| `ledger.log` | vendor request, reserved and fsynced before it is sent: `<RFC 3339 time> <login\|outlook\|logout\|recovered>` | `recovered` lines are conservative charges written by a repair. Repairs keep their evidence next to it: `ledger.log.torn-*` (a damaged unterminated tail) and `ledger.log.corrupt-*` (the whole file as found before damaged completed lines were repaired) |
 
 Attempt `status` values:
 
@@ -167,9 +168,30 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
 * **Budget.** Every request is reserved in the ledger, and the ledger is
   fsynced before the request is sent. The window is a rolling 24 h. A
   restart keeps the count. When the budget is spent, polls are recorded as
-  `budget_exhausted` and nothing is sent. A damaged unterminated ledger tail
-  is archived and conservatively counted as one current reservation; invalid
-  completed ledger lines or read errors stop startup rather than restore quota.
+  `budget_exhausted` and nothing is sent. Read errors stop startup. Damaged
+  lines are repaired, never dropped, and each repair is logged once as a WARN
+  (`ledger repaired: …` with `kind`, `line`, `bytes`, `charged`, `charged_at`
+  and `archive`):
+  * A damaged unterminated tail is archived to `ledger.log.torn-*` and
+    counted as one reservation at the current time.
+  * A completed line that is not exactly one record (unparseable bytes, disk
+    damage, or a merged line such as `<t2 fragment><t3> login` that a
+    pre-Session-6 binary wrote after a crash) is charged
+    `max(ceil(bytes/27), embedded timestamps)` times: 27 bytes is the
+    shortest record, so this is the most requests the line can hide. The
+    charge is timed at the next valid record (append order bounds the lost
+    requests) or at a later embedded timestamp; at the current time when no
+    valid record follows, the clock stepped back, or the time is in the
+    future. So a request is never counted earlier than it was sent, and damage
+    older than 24 h costs nothing now. Large damage over-counts on purpose: a
+    zeroed 4 KiB block costs 152 requests and can exhaust the budget for up to
+    24 h, while broker prices keep recording.
+  * The whole file as found is archived to `ledger.log.corrupt-*` (file and
+    directory fsynced) before the ledger is rewritten through a temporary
+    file, fsync, rename and directory fsync, keeping its mode. A crash before
+    the rename can leave a stray `ledger.log.rewrite-*`; the ledger is then
+    still as found and is repaired again on the next start. The repaired file
+    is clean, so the next start logs nothing.
 * **Secrets.** The email, password and session go only in the request URL,
   because that is the documented API form. Transport errors are stripped of
   the URL, and messages are redacted, both raw and URL-encoded.
@@ -186,7 +208,8 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
   On reopening a JSONL stream, a complete unterminated record is finished; an
   incomplete tail is preserved in a `.torn-*` file before truncation. Completed
   historical lines are not scanned at startup; readers report corruption they
-  encounter. Back up both streams and the raw archive.
+  encounter. Back up both streams, the raw archive and `ledger.log` with its
+  `.torn-*` and `.corrupt-*` files.
 * **Prices and positioning are separate series.** The instrument label of a
   price feed is `XAUUSD` only when the broker symbol looks like gold. A
   non-gold feed keeps its own name.
@@ -196,7 +219,7 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
 | check | result |
 |---|---|
 | `go vet ./... && go test -race -count=1 ./...` | all packages `ok` |
-| Adapter tests (`apps/goldrec/myfxbook`) | parsing, quirks (numeric strings, null, NaN/Inf/hex strings, negatives, non-integers, unknown fields, zero denominators, total mismatch), vendor statuses incl. a Cloudflare 403, re-login once then throttle, budget enforcement + restart + torn ledger line + window expiry, secret redaction, no-credentials sends nothing, the captured real error bodies |
+| Adapter tests (`apps/goldrec/myfxbook`) | parsing, quirks (numeric strings, null, NaN/Inf/hex strings, negatives, non-integers, unknown fields, zero denominators, total mismatch), vendor statuses incl. a Cloudflare 403, re-login once then throttle, budget enforcement + restart + torn ledger line + damaged completed ledger lines (merged, corrupt, zeroed; charged, archived, rewritten once) + window expiry, secret redaction, no-credentials sends nothing, the captured real error bodies |
 | Recorder tests (`apps/goldrec/record`) | replay labelling, repeats kept, quarantine, `raw_ref` resolves to the exact body, failed attempt gives no observation, FakeEA prices + reconnect re-subscribe, wrong broker symbol with candidates, store failure stops the run, shutdown while idle, instrument labels |
 | Checks shown able to fail | 16 injected bugs, each caught by its test and clean after revert. Plus two real defects found in review (price instrument mislabelled; shutdown hang with a wrong symbol), each with a test seen failing before the fix. |
 | Vendor reachability (unauthenticated `curl`) | `api/*.json` reachable from this sandbox: HTTP 200, `{"error":true,"message":"Invalid session."}` / `"Required fields missing."`. `www.myfxbook.com/community/outlook/XAUUSD` and `/api` (the docs page): HTTP 403 Cloudflare challenge (not bypassed). |
@@ -218,7 +241,7 @@ path, not live market data.
 | Broker prices | Repository reports an FTMO-Demo live-tick run on 2026-11-05; see the roadmap for its scope. A new XAUUSD live run still requires an available demo account and open market. |
 | MT4/MT5 Myfxbook indicator exporter | Not started. It needs the vendor indicator installed and a verified buffer contract. The supplied installer was not run (no authorisation). |
 | Website endpoints (`/outlook-data.json`, …) | Not used. The page is behind a Cloudflare challenge, and they are not a documented API. |
-| Storage | JSONL plus a gzip raw archive. Deliberately replaceable (SQLite next). No automatic deletion. The ledger file is never compacted (about 120 KB a day at 60 s). |
+| Storage | JSONL plus a gzip raw archive. Deliberately replaceable (SQLite next). No automatic deletion. The ledger file is never compacted (about 120 KB a day at 60 s); it is rewritten only to repair damaged lines. |
 | Viewer, exports, Discord, hosting | Not started (out of scope for this step). |
 
 ### Credentialed attempt (2026-11-04, cloud sandbox)
