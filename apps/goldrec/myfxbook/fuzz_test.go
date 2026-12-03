@@ -75,13 +75,13 @@ func FuzzParseNormalize(f *testing.F) {
 //   - every completed line that is not exactly one record (a damaged line) is
 //     charged at least once, and the file as found is preserved byte for byte
 //     in a single .corrupt-* archive; a clean ledger gets no archive;
-//   - a non-empty unterminated tail is charged once: finished in place when it
-//     is a record, otherwise replaced by one "recovered" entry and preserved
-//     in a .torn-* backup;
+//   - a non-empty unterminated tail is charged at least once: finished in
+//     place when it is a record, otherwise replaced by "recovered" entries
+//     (charged like a damaged line) and preserved in a .torn-* backup;
 //   - afterwards the file holds only records and blank lines, ends in a
 //     newline, keeps every valid record in order, and its records are exactly
 //     the entries counted; no temporary rewrite file is left;
-//   - the count is bounded: a damaged line of b bytes costs at most
+//   - the count is bounded: a damaged line or tail of b bytes costs at most
 //     b/20 + 1 (a timestamp is at least 20 bytes);
 //   - the repair is idempotent: reopening counts the same, changes no byte,
 //     creates no new backup and reports no repair.
@@ -98,6 +98,7 @@ func FuzzLedgerFile(f *testing.F) {
 	f.Add([]byte("2026-12-02T22:20:11.096273136Z login\n2026-12-02T22:22026-12-02T22:20:17.204857321Z login\n2026-12-02T22:20:17.231103327Z login\n"))
 	f.Add([]byte("2026-12-02T22:21:01Z login\n2026-12-02T22:21:01.7Z lo2026-12-02T22:21:02Z login\n"))
 	f.Add([]byte("2026-12-02T22:20:46Z login\n" + strings.Repeat("\x00", 35) + "\n2026-12-02T22:20:47Z login\n"))
+	f.Add([]byte("2026-12-02T22:20:46Z login\n" + strings.Repeat("\x00", 54))) // zeroed through EOF
 	f.Fuzz(func(t *testing.T, content []byte) {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "ledger.log")
@@ -120,9 +121,11 @@ func FuzzLedgerFile(f *testing.F) {
 		}
 		_, tailValid := parseRecord(tail)
 		if tail != "" {
-			maxCount++
 			if tailValid {
+				maxCount++
 				validLines = append(validLines, tail+"\n")
+			} else {
+				maxCount += len(tail)/20 + 1
 			}
 		}
 		minCount := len(validLines) + damaged

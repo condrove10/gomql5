@@ -229,7 +229,9 @@ func TestLedgerDamageArchivedBeforeRewrite(t *testing.T) {
 	}
 	l.Close()
 	repaired := "2026-12-02T22:00:00Z login\n2026-12-02T22:10:00Z recovered\n2026-12-02T22:10:00Z login\n"
-	if len(states) != 2 || states[0] != "ledger="+in+"|archive="+in || states[1] != "ledger="+repaired+"|archive="+in {
+	// archive, rename, then attach's sync before the append handle opens
+	if len(states) != 3 || states[0] != "ledger="+in+"|archive="+in || states[1] != "ledger="+repaired+"|archive="+in ||
+		states[2] != states[1] {
 		t.Fatalf("directory syncs saw %q", states)
 	}
 
@@ -267,4 +269,144 @@ func TestLedgerChargesEveryEmbeddedTimestamp(t *testing.T) {
 	if used, _ := l.Used(); used != 6 {
 		t.Fatalf("used=%d, want 6", used)
 	}
+}
+
+// A damaged unterminated tail can be the same disk damage as a completed
+// line, only with the final newline lost too: it is charged by the same
+// bound, at now. Here the last two of three sent records are zeroed through
+// the end of the file (54 bytes, ceil(54/27) = 2).
+func TestLedgerChargesDamagedTailLikeACompletedLine(t *testing.T) {
+	const rec = "2026-12-02T22:50:00Z login\n" // 27 bytes, the shortest record
+	for _, c := range []struct {
+		name    string
+		tail    string
+		charged int
+	}{
+		{"short torn record", "2026-12-0", 1},
+		{"two zeroed records", strings.Repeat("\x00", 2*len(rec)), 2},
+		{"zeroed 4 KiB block", strings.Repeat("\x00", 4096), (4096 + minRecordLen - 1) / minRecordLen},
+		{"packed timestamps", strings.Repeat("2026-12-02T22:00:00Z", 5), 5}, // 100 bytes: ceil = 4
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l, path := openDamaged(t, rec+c.tail, r6Now)
+			if used, _ := l.Used(); used != 1+c.charged {
+				t.Fatalf("used=%d, want %d (1 + %d charged)", used, 1+c.charged, c.charged)
+			}
+			rs := l.Repairs()
+			if len(rs) != 1 || rs[0].Kind != RepairTornTail || rs[0].Line != 2 || rs[0].Bytes != len(c.tail) ||
+				rs[0].Charged != c.charged || !rs[0].At.Equal(r6Now) {
+				t.Fatalf("repairs=%+v", rs)
+			}
+			want := rec + strings.Repeat(r6Now.Format(time.RFC3339Nano)+" recovered\n", c.charged)
+			if b, _ := os.ReadFile(path); string(b) != want {
+				t.Fatalf("repaired ledger:\n%q\nwant\n%q", b, want)
+			}
+			if b, err := os.ReadFile(rs[0].Archive); err != nil || string(b) != c.tail {
+				t.Fatalf("torn archive holds %q (%v)", b, err)
+			}
+		})
+	}
+}
+
+// The ledger's directory entry is fsynced on every open before anything is
+// appended, not only right after a rewrite: a rename whose directory sync
+// failed (or a freshly created file) must not take reservations that a crash
+// could drop with the entry.
+func TestLedgerSyncsDirectoryBeforeAppending(t *testing.T) {
+	orig := syncDir
+	t.Cleanup(func() { syncDir = orig })
+	boom := errors.New("injected EIO")
+	// watch counts directory syncs of dir; each must happen before " outlook"
+	// is in the ledger. failCall (1-based) makes that call fail.
+	watch := func(t *testing.T, path string, failCall int) *int {
+		calls := 0
+		syncDir = func(d string) error {
+			calls++
+			if d != filepath.Dir(path) {
+				t.Errorf("synced %q, want %q", d, filepath.Dir(path))
+			}
+			if b, _ := os.ReadFile(path); strings.Contains(string(b), " outlook") {
+				t.Errorf("directory synced after a reservation was appended: %q", b)
+			}
+			if calls == failCall {
+				return boom
+			}
+			return orig(d)
+		}
+		return &calls
+	}
+	const damaged = "2026-12-02T22:00:00Z login\ngarbage\n2026-12-02T22:10:00Z login\n"
+
+	t.Run("fresh file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "ledger.log")
+		calls := watch(t, path, 0)
+		l, err := openLedger(path, 10, func() time.Time { return r6Now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		if *calls == 0 {
+			t.Fatal("new ledger's directory entry was never synced")
+		}
+		if err := l.Reserve("outlook"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("restart after failed rename sync", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "ledger.log")
+		if err := os.WriteFile(path, []byte(damaged), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		watch(t, path, 2) // 1: archive, 2: after the rename
+		if l, err := openLedger(path, 10, func() time.Time { return r6Now }); !errors.Is(err, boom) {
+			if l != nil {
+				l.Close()
+			}
+			t.Fatalf("err=%v, want %v", err, boom)
+		}
+		if b, _ := os.ReadFile(path); string(b) == damaged {
+			t.Fatal("setup: the rename did not happen")
+		}
+		calls := watch(t, path, 0)
+		l, err := openLedger(path, 10, func() time.Time { return r6Now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		if len(l.Repairs()) != 0 {
+			t.Fatalf("setup: renamed ledger is not clean: %+v", l.Repairs())
+		}
+		if *calls == 0 {
+			t.Fatal("clean reload after a failed rename sync never synced the directory")
+		}
+		if err := l.Reserve("outlook"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("in-process reopen after failed rename sync", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "ledger.log")
+		watch(t, path, 0)
+		l, err := openLedger(path, 10, func() time.Time { return r6Now })
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		if err := l.Reserve("login"); err != nil {
+			t.Fatal(err)
+		}
+		failWrite(t, l, "garbage\n")
+		watch(t, path, 2) // reopen: 1 archive, 2 after the rename
+		if err := l.Reserve("outlook"); !errors.Is(err, ErrLedger) {
+			t.Fatalf("err=%v, want ErrLedger", err)
+		}
+		calls := watch(t, path, 0)
+		if err := l.Reserve("outlook"); err != nil {
+			t.Fatal(err)
+		}
+		if *calls == 0 {
+			t.Fatal("reopen of the renamed ledger never synced the directory")
+		}
+	})
 }

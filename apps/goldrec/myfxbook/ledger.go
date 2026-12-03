@@ -76,7 +76,8 @@ func openLedger(path string, budget int, now func() time.Time) (*Ledger, error) 
 }
 
 // attach loads the ledger from f (read-write; attach closes it), repairing
-// damage as load and rewriteLedger do, then opens l.path for appending. It is
+// damage as load and rewriteLedger do, syncs the ledger's directory, then
+// opens l.path for appending. It is
 // the whole startup path after the file exists, and reopen runs it again.
 func (l *Ledger) attach(f *os.File) error {
 	if err := l.load(f, l.path); err != nil {
@@ -98,6 +99,13 @@ func (l *Ledger) attach(f *os.File) error {
 			}
 		}
 	}
+	// The ledger's directory entry is durable before anything is appended: a
+	// fresh O_CREATE, or a rename whose directory sync failed on an earlier
+	// open, leaves a clean file whose name a crash could still drop together
+	// with every reservation fsynced into it.
+	if err := syncDir(filepath.Dir(l.path)); err != nil {
+		return fmt.Errorf("myfxbook: ledger: sync directory: %w", err)
+	}
 	af, err := os.OpenFile(l.path, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		return err
@@ -107,8 +115,8 @@ func (l *Ledger) attach(f *os.File) error {
 }
 
 // reopen rebuilds the ledger from its file after a write or sync failure,
-// exactly as a restart would (attach): a torn tail is archived and counted as
-// one request at the current time, damaged lines are charged and rewritten.
+// exactly as a restart would (attach): a torn tail is archived and charged at
+// the current time, damaged lines are charged and rewritten.
 // The file is not created if it is missing, so a reopen can never restore
 // allowance. The reloaded count replaces the in-memory one only on success;
 // on failure nothing is appended and l.err stays set.
@@ -166,15 +174,17 @@ type pendingRewrite struct {
 }
 
 // load fails closed on read errors and on any failure to preserve evidence.
-// A damaged unterminated tail is archived and replaced in place by one current
-// reservation (repairLedgerTail). Damaged completed lines are charged by
-// chargeDamaged, and their rewrite is left in l.rewrite for openLedger.
+// A damaged unterminated tail is archived and replaced in place by
+// hiddenRecords reservations at the current time (repairLedgerTail): a torn
+// append costs one or two, and disk damage that also lost the final newline
+// costs as much as on a completed line. Damaged completed lines are charged
+// by chargeDamaged, and their rewrite is left in l.rewrite for openLedger.
 func (l *Ledger) load(f *os.File, path string) error {
 	r := bufio.NewReader(f)
 	var (
 		offset int64
 		found  strings.Builder
-		lines  []string // completed lines, then the finished or recovered tail
+		lines  []string // completed lines, then the finished or recovered tail lines
 	)
 	for lineNo := 1; ; lineNo++ {
 		line, err := r.ReadString('\n')
@@ -186,21 +196,23 @@ func (l *Ledger) load(f *os.File, path string) error {
 		}
 		found.WriteString(line)
 		if err == io.EOF {
-			replacement := line + "\n"
+			rec, n := line+"\n", 1
 			_, ok := parseRecord(line)
 			var at time.Time
 			if !ok {
-				at = l.now().UTC()
-				replacement = at.Format(time.RFC3339Nano) + " recovered\n"
+				at, n = l.now().UTC(), hiddenRecords(line)
+				rec = at.Format(time.RFC3339Nano) + " recovered\n"
 			}
-			backup, err := repairLedgerTail(f, path, offset, line, replacement, !ok)
+			backup, err := repairLedgerTail(f, path, offset, line, strings.Repeat(rec, n), !ok)
 			if err != nil {
 				return err
 			}
 			if !ok {
-				l.repairs = append(l.repairs, Repair{Kind: RepairTornTail, Line: lineNo, Bytes: len(line), Charged: 1, At: at, Archive: backup})
+				l.repairs = append(l.repairs, Repair{Kind: RepairTornTail, Line: lineNo, Bytes: len(line), Charged: n, At: at, Archive: backup})
 			}
-			lines = append(lines, replacement)
+			for range n {
+				lines = append(lines, rec)
+			}
 			break
 		}
 		lines = append(lines, line)
@@ -219,6 +231,13 @@ func (l *Ledger) load(f *os.File, path string) error {
 // timestamp, the shortest kind and the newline. A damaged line of b bytes
 // therefore hides at most ceil(b/minRecordLen) records.
 const minRecordLen = len("2006-01-02T15:04:05Z login\n")
+
+// hiddenRecords is the charge for a damaged, non-blank line or tail s:
+// max(ceil(len(s)/minRecordLen), embedded timestamps), so a merged line counts
+// both requests. It is at least 1 for any non-empty s.
+func hiddenRecords(s string) int {
+	return max((len(s)+minRecordLen-1)/minRecordLen, len(embeddedTS.FindAllString(s, -1)))
+}
 
 var (
 	ledgerKinds = map[string]bool{"login": true, "outlook": true, "logout": true, "recovered": true}
@@ -277,8 +296,7 @@ func chargeDamaged(lines []string, now time.Time) (string, []time.Time, []Repair
 				at = next
 			}
 		}
-		stamps := embeddedTS.FindAllString(s, -1)
-		for _, m := range stamps {
+		for _, m := range embeddedTS.FindAllString(s, -1) {
 			if t, err := time.Parse(time.RFC3339Nano, m); err == nil && t.After(at) {
 				at = t
 			}
@@ -287,7 +305,7 @@ func chargeDamaged(lines []string, now time.Time) (string, []time.Time, []Repair
 			at = now
 		}
 		at = at.UTC()
-		n := max((len(s)+minRecordLen-1)/minRecordLen, len(stamps))
+		n := hiddenRecords(s)
 		for k := 0; k < n; k++ {
 			out.WriteString(at.Format(time.RFC3339Nano) + " recovered\n")
 			sent = append(sent, at)
@@ -472,7 +490,7 @@ func (l *Ledger) Close() error {
 }
 
 // syncDir makes new directory entries (the torn-tail backup, the damaged-line
-// archive and the rewritten ledger) durable. Directory fsync is unsupported on
+// archive, the rewritten or newly created ledger) durable. Directory fsync is unsupported on
 // Windows. A variable so tests can observe the call and inject a failure.
 var syncDir = func(dir string) error {
 	if runtime.GOOS == "windows" {

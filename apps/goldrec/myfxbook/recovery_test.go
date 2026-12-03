@@ -423,7 +423,9 @@ func TestLedgerRepairSyncsBackupDirectoryBeforeTruncating(t *testing.T) {
 		synced = append(synced, d)
 		backups, _ := filepath.Glob(path + ".torn-*")
 		b, _ := os.ReadFile(path)
-		if len(backups) != 1 || string(b) != prefix+tail {
+		// The first sync (the backup) precedes any change to the ledger; the
+		// second is attach's, before the append handle opens.
+		if len(synced) == 1 && (len(backups) != 1 || string(b) != prefix+tail) {
 			t.Errorf("directory sync after the ledger changed: backups=%v ledger=%q", backups, b)
 		}
 		return orig(d)
@@ -433,8 +435,8 @@ func TestLedgerRepairSyncsBackupDirectoryBeforeTruncating(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Close()
-	if len(synced) != 1 || synced[0] != dir {
-		t.Fatalf("synced dirs=%v, want [%s]", synced, dir)
+	if len(synced) != 2 || synced[0] != dir || synced[1] != dir {
+		t.Fatalf("synced dirs=%v, want [%s %[2]s]", synced, dir)
 	}
 
 	// A failed directory sync stops the repair with the ledger untouched.

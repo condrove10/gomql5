@@ -175,7 +175,10 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
   (`ledger repaired: …` with `kind`, `line`, `bytes`, `charged`, `charged_at`
   and `archive`):
   * A damaged unterminated tail is archived to `ledger.log.torn-*` and
-    counted as one reservation at the current time.
+    charged at the current time by the same bound as a damaged completed
+    line below. A torn append (at most one partial record) costs one or two;
+    disk damage that also lost the final newline costs as much as it would
+    one byte earlier.
   * A completed line that is not exactly one record (unparseable bytes, disk
     damage, or a merged line such as `<t2 fragment><t3> login` that a
     pre-Session-6 binary wrote after a crash) is charged
@@ -194,17 +197,20 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
     the rename can leave a stray `ledger.log.rewrite-*`; the ledger is then
     still as found and is repaired again on the next start. The repaired file
     is clean, so the next start logs nothing.
+  * Every open (startup and in-process repair) fsyncs the ledger's directory
+    before anything is appended, so a new ledger, or one renamed by a repair
+    whose directory fsync failed, cannot lose fsynced reservations with its
+    directory entry.
   * **A failed ledger write or fsync at runtime** (disk full, `EFBIG`, `EIO`)
     is recorded as `ledger_error`, not `budget_exhausted`, and nothing is
     sent. Nothing more is appended to the ledger until it is repaired, because
     the failed write may have left a partial record and an append would merge
     two lines. Every later reservation first reopens the ledger and runs the
     startup repair above (the torn tail is archived to `ledger.log.torn-*` and
-    charged as one request at the current time). A transient fault therefore
-    costs one poll and one conservative charge, with no restart and no extra
-    login. A missing ledger file is not recreated: that would restore
-    allowance. A login refused this way does not start the 10 min re-login
-    wait. In-process repairs are not logged as `ledger repaired` WARNs; the
+    charged at the current time). A transient fault therefore costs one poll
+    and one or two conservative charges, with no restart and no extra login.
+    A missing ledger file is not recreated: that would restore allowance. A
+    login refused this way does not start the 10 min re-login wait. In-process repairs are not logged as `ledger repaired` WARNs; the
     `ledger_error`/`ledger_recovered` events and the archive files record them.
   * **Escalation.** The recorder stops (goldrec exits 1, so a supervisor
     restarts it) once the ledger has refused 3 consecutive positioning polls
