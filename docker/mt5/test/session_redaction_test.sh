@@ -6,7 +6,14 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../../.."
 script=${1:-$root/scripts/session.sh}
-T=$(mktemp -d)
+# The fakes must be executable, so the temp tree needs an exec-capable
+# filesystem: GOTMPDIR, else TMPDIR, else /tmp (a noexec /tmp makes gotmpdir.sh
+# print the repo's .gotmp instead).
+base=$(bash "$root/scripts/gotmpdir.sh")
+base=${base:-${TMPDIR:-/tmp}}
+# An empty T would point every path below at /, so stop before using it.
+T=$(mktemp -d "$base/redact.XXXXXX") && [ -n "$T" ] && [ -d "$T" ] ||
+  { echo "FAIL cannot create temp dir under $base"; exit 1; }
 trap 'rm -rf "$T"' EXIT
 tree="$T/tree"
 mkdir -p "$tree/scripts" "$T/bin" "$T/home"
@@ -36,10 +43,22 @@ for d in session-out/*; do
   mkdir -p "$d/e2e-goldrec/state"
   printf '\000%s\000' "$HTTPS_PROXY" >"$d/e2e-goldrec/goldrec"
   printf '\000%s\000' "$HTTPS_PROXY" >"$d/e2e-goldrec/state/servers.dat"
+  # Evidence the scan cannot read: the session must refuse to bundle.
+  if [ -n "${UNREADABLE_EVIDENCE:-}" ]; then
+    echo unreadable >"$d/unreadable.txt" && chmod 000 "$d/unreadable.txt"
+  fi
 done
 EOF
 printf '#!/bin/sh\necho fake-docker\nexit 0\n' >"$T/bin/docker"
 chmod +x "$T/bin/go" "$T/bin/docker"
+# Refuse to run session.sh unless the fakes are what PATH resolves and they run.
+for tool in go docker; do
+  if [ "$(PATH="$T/bin:$PATH" command -v "$tool")" != "$T/bin/$tool" ] ||
+    ! (cd "$T" && "$T/bin/$tool" </dev/null >/dev/null 2>&1); then
+    echo "FAIL fake $tool is not the resolved, executable fake (temp dir $T; is it noexec?)"
+    exit 1
+  fi
+done
 env -i PATH="$T/bin:$PATH" HOME="$T/home" SYSTEMROOT="${SYSTEMROOT:-}" \
   E2E_ENV="$T/no-env" \
   HTTP_PROXY='http://user%3Ahttp-upper:pass%2Fhttp-upper%3F@proxy.invalid:80' \
@@ -101,4 +120,33 @@ printf '\211PNG\000up\000' >"$T/short/shot.png"
 if SECRET_VAR_LIST=HTTPS_PROXY HTTPS_PROXY='http://u:pw@corp.invalid:3128' perl "$root/scripts/session-redact.pl" --scan "$T/short" >"$T/short-log" 2>&1; then
   echo 'ok   short proxy credential parts do not block binary evidence'
 else echo 'FAIL short proxy credential parts blocked binary evidence'; cat "$T/short-log"; fail=1; fi
+# A scan failure must exit 2 whatever errno is. die exits with $!, so an EPERM
+# (1) failure would read as "found and redacted" and the bundle would be made.
+mkdir "$T/unreadable"
+echo synthetic-unreadable-secret >"$T/unreadable/evidence.txt"
+chmod 000 "$T/unreadable/evidence.txt"
+if [ -r "$T/unreadable/evidence.txt" ]; then echo 'skip unreadable evidence (running as root)'
+else
+  SECRET_VAR_LIST=MT5_PASSWORD MT5_PASSWORD=synthetic-unreadable-secret perl "$root/scripts/session-redact.pl" --scan "$T/unreadable" >"$T/unreadable-log" 2>&1
+  rc=$?
+  if [ "$rc" = 2 ]; then echo 'ok   unreadable evidence fails the scan with exit 2'
+  else echo "FAIL unreadable evidence scan rc=$rc, want 2"; cat "$T/unreadable-log"; fail=1; fi
+  cp -r "$tree" "$T/tree2" && rm -rf "$T/tree2/session-out"
+  env -i PATH="$T/bin:$PATH" HOME="$T/home" SYSTEMROOT="${SYSTEMROOT:-}" \
+    E2E_ENV="$T/no-env" UNREADABLE_EVIDENCE=1 \
+    bash "$T/tree2/scripts/session.sh" env >"$T/session2-output.txt" 2>&1
+  rc=$?
+  if [ "$rc" != 0 ] && grep -q 'redaction failed; bundle will not be created' "$T/session2-output.txt" &&
+    [ -z "$(find "$T/tree2/session-out" -maxdepth 1 -name '*.tar.gz' -print)" ]; then
+    echo 'ok   session reports the scan failure and writes no bundle'
+  else echo "FAIL session did not refuse the bundle (rc=$rc)"; cat "$T/session2-output.txt"; fail=1; fi
+fi
+# The same with errno EPERM, injected by making close() fail with $! = 1.
+mkdir "$T/eperm" "$T/lib"
+echo synthetic-eperm-secret >"$T/eperm/evidence.txt"
+echo 'package Eperm; BEGIN { *CORE::GLOBAL::close = sub (;*) { CORE::close($_[0]); $! = 1; return 0 } } 1;' >"$T/lib/Eperm.pm"
+SECRET_VAR_LIST=MT5_PASSWORD MT5_PASSWORD=synthetic-eperm-secret perl -I"$T/lib" -MEperm "$root/scripts/session-redact.pl" --scan "$T/eperm" >"$T/eperm-log" 2>&1
+rc=$?
+if [ "$rc" = 2 ]; then echo 'ok   EPERM scan failure exits 2, not the "redacted" code 1'
+else echo "FAIL EPERM scan failure rc=$rc, want 2"; cat "$T/eperm-log"; fail=1; fi
 exit "$fail"

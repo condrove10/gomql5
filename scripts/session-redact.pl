@@ -57,6 +57,9 @@ sub redact {
 }
 
 if (@ARGV) {
+    # die exits with $!, so a write that fails with EPERM would exit 1, the
+    # "found and redacted" code. Any scan failure exits 2 instead.
+    $SIG{__DIE__} = sub { return if $^S; print STDERR $_[0]; exit 2 };
     my $usage = "usage: session-redact.pl [--scan DIRECTORY [--exclude GLOB]...]\n";
     die $usage unless @ARGV >= 2 && @ARGV % 2 == 0 && $ARGV[0] eq '--scan' && -d $ARGV[1];
     my (undef, $root, @rest) = @ARGV;
