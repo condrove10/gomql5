@@ -31,14 +31,17 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
-		slog.Error("goldrec failed", "err", err)
+	// One stdout log for the run and for its fatal error, so a reader of
+	// stdout alone sees why goldrec exited.
+	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(log); err != nil {
+		log.Error("goldrec failed", "err", err)
 		os.Exit(1)
 	}
 }
 
 // run returns before main exits so storage and ledger cleanup also run on errors.
-func run() (runErr error) {
+func run(log *slog.Logger) (runErr error) {
 	out := flag.String("out", "goldrec-data", "data directory")
 	source := flag.String("source", "api", "positioning source: api | replay | none")
 	replay := flag.String("replay", "apps/goldrec/myfxbook/testdata/synthetic-outlook-ok.json,apps/goldrec/myfxbook/testdata/synthetic-outlook-changed.json",
@@ -68,7 +71,6 @@ func run() (runErr error) {
 		os.Exit(res.RC)
 	}
 
-	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if (*source == "api" || *source == "replay") && *interval <= 0 {
 		return fmt.Errorf("-interval must be positive with -source %s", *source)
 	}

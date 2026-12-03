@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -190,6 +191,13 @@ func TestParseRejectsNullAndTrailingEnvelope(t *testing.T) {
 	}
 }
 
+func fmtShare(p *float64) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return strconv.FormatFloat(*p, 'g', -1, 64)
+}
+
 func TestNormalizeDerivedArithmetic(t *testing.T) {
 	normalize := func(changes map[string]string) Normalized {
 		t.Helper()
@@ -211,6 +219,23 @@ func TestNormalizeDerivedArithmetic(t *testing.T) {
 		n := normalize(map[string]string{"longVolume": "1e308", "shortVolume": "1e308"})
 		if n.Derived.LongVolumeShare == nil || *n.Derived.LongVolumeShare != 0.5 {
 			t.Fatalf("equal finite volumes must have equal shares: %+v", n.Derived)
+		}
+	})
+	t.Run("share rounding", func(t *testing.T) {
+		n := normalize(map[string]string{"longPositions": "1", "shortPositions": "5", "longVolume": "1.5e308", "shortVolume": "0.5e308"})
+		if p := n.Derived.LongCountShare; p == nil || *p != 1.0/6 {
+			t.Fatalf("1 of 6 positions must give the correctly rounded share %v: %v", 1.0/6, fmtShare(p))
+		}
+		if p := n.Derived.LongVolumeShare; p == nil || *p != 0.75 {
+			t.Fatalf("huge volumes must still give their exact share 0.75: %v", fmtShare(p))
+		}
+		for l := 0.0; l <= 200; l += 1.25 {
+			for s := 0.0; s <= 200; s += 1.75 {
+				got, ok := safeShare(l, s)
+				if l+s > 0 && (!ok || got != l/(l+s)) {
+					t.Fatalf("safeShare(%v, %v) = %v, %v; want %v", l, s, got, ok, l/(l+s))
+				}
+			}
 		}
 	})
 	t.Run("percentage overflow", func(t *testing.T) {
@@ -252,4 +277,50 @@ func TestNormalizeDerivedArithmetic(t *testing.T) {
 			t.Fatal("non-finite count share")
 		}
 	})
+}
+
+func TestLedgerRepairSyncsBackupDirectoryBeforeTruncating(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ledger.log")
+	prefix := time.Now().UTC().Format(time.RFC3339Nano) + " outlook\n"
+	const tail = "2026-11-0"
+	if err := os.WriteFile(path, []byte(prefix+tail), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orig := syncDir
+	t.Cleanup(func() { syncDir = orig })
+	var synced []string
+	syncDir = func(d string) error {
+		synced = append(synced, d)
+		backups, _ := filepath.Glob(path + ".torn-*")
+		b, _ := os.ReadFile(path)
+		if len(backups) != 1 || string(b) != prefix+tail {
+			t.Errorf("directory sync after the ledger changed: backups=%v ledger=%q", backups, b)
+		}
+		return orig(d)
+	}
+	l, err := OpenLedger(path, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if len(synced) != 1 || synced[0] != dir {
+		t.Fatalf("synced dirs=%v, want [%s]", synced, dir)
+	}
+
+	// A failed directory sync stops the repair with the ledger untouched.
+	if err := os.WriteFile(path, []byte(prefix+tail), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("dir sync failed")
+	syncDir = func(string) error { return boom }
+	if l, err := OpenLedger(path, 10); !errors.Is(err, boom) {
+		if l != nil {
+			l.Close()
+		}
+		t.Fatalf("OpenLedger err=%v, want %v", err, boom)
+	}
+	if b, _ := os.ReadFile(path); string(b) != prefix+tail {
+		t.Fatalf("ledger changed after failed directory sync: %q", b)
+	}
 }

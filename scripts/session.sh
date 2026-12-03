@@ -258,7 +258,7 @@ perl "$ROOT/scripts/session-redact.pl" --scan "$OUT" "${scan_excludes[@]}"
 scan_rc=$?
 case $scan_rc in
   0) ;;
-  1) leak=1 ;;
+  3) leak=1 ;;
   *) leak=1; redaction_failed=1; echo 'FAIL: evidence redaction could not complete' ;;
 esac
 echo

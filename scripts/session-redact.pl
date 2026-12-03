@@ -57,6 +57,10 @@ sub redact {
 }
 
 if (@ARGV) {
+    # Exit codes: 0 nothing found, 3 found and redacted, 2 scan failure. die
+    # exits with $! (EPERM is 1) and perl's own failures exit 1 or 255, so
+    # "redacted" uses 3, a code perl never produces by itself.
+    $SIG{__DIE__} = sub { return if $^S; print STDERR $_[0]; exit 2 };
     my $usage = "usage: session-redact.pl [--scan DIRECTORY [--exclude GLOB]...]\n";
     die $usage unless @ARGV >= 2 && @ARGV % 2 == 0 && $ARGV[0] eq '--scan' && -d $ARGV[1];
     my (undef, $root, @rest) = @ARGV;
@@ -92,7 +96,7 @@ if (@ARGV) {
         print "WARNING: credential value found in: $_ (redacting)\n";
         $found = 1;
     }}, $root);
-    exit($found ? 1 : 0);
+    exit($found ? 3 : 0);
 }
 $| = 1;
 while (my $line = <STDIN>) { print redact($line); }

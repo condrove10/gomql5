@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 )
 
@@ -125,6 +126,9 @@ func (s *Store) recoverTail(name string, f *os.File) error {
 	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
 		return fmt.Errorf("record: preserve torn %s tail: %w", name, err)
 	}
+	if err := syncDir(s.dir); err != nil {
+		return fmt.Errorf("record: preserve torn %s tail: sync directory: %w", name, err)
+	}
 	if err := f.Truncate(start); err != nil {
 		return fmt.Errorf("record: recover %s tail: %w", name, err)
 	}
@@ -236,4 +240,18 @@ func (s *Store) Close() error {
 	}
 	s.f = map[string]*stream{}
 	return err
+}
+
+// syncDir makes new directory entries (the torn-tail archive) durable. Directory
+// fsync is unsupported on Windows. A variable so tests can observe the call
+// and inject a failure.
+var syncDir = func(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }

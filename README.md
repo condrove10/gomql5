@@ -226,6 +226,10 @@ Calls with an already cancelled context, or cancelled while waiting for the
 writer, are rejected before sending. A cancellation racing with transmission,
 or a later timeout, cannot establish whether the terminal acted on a request.
 Reconcile order state with the broker before deciding whether to retry.
+Once a request starts transmitting, the write gets at least 1 s even if the
+context deadline is sooner, so `Call` can return up to about 1 s after a short
+deadline. A peer that does not accept the frame in that time fails the
+connection.
 
 For a method the EA has but Go has no wrapper for yet:
 
