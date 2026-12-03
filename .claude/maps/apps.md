@@ -130,6 +130,20 @@ flowchart LR
 | Ledger.Reserve | Method | apps/goldrec/myfxbook/ledger.go | `func (l *Ledger) Reserve(` | Records a request before send, or returns ErrBudget |
 | Normalize | Function | apps/goldrec/myfxbook/parse.go | `func Normalize(` | Derives values per symbol; sets Quarantined when a needed field is unreadable |
 | Listen | Function | mt5/server.go | `func Listen(` | Opens the listener the GoBridge EA dials into |
+| ErrLedger | Variable | apps/goldrec/myfxbook/ledger.go | `var ErrLedger = ` | Sentinel for an unusable request ledger; a reservation that fails with it sends nothing |
+| ledgerFault | Struct | apps/goldrec/myfxbook/ledger.go | `type ledgerFault struct` | Keeps the cause's text; Unwrap matches both ErrLedger and the cause |
+| Ledger.reopen | Method | apps/goldrec/myfxbook/ledger.go | `func (l *Ledger) reopen(` | Reloads the ledger file after a failed write; never creates a missing file |
+| Repair | Struct | apps/goldrec/myfxbook/ledger.go | `type Repair struct` | One repaired ledger line: Kind, Line, Bytes, Charged, Archive |
+| RepairTornTail | Constant | apps/goldrec/myfxbook/ledger.go | `RepairTornTail    = "torn_tail"` | Repair kind for an unterminated last line that is not a record |
+| Ledger.Repairs | Method | apps/goldrec/myfxbook/ledger.go | `func (l *Ledger) Repairs(` | Repairs from OpenLedger and later in-process reopens, for the caller to log |
+| repairLedgerTail | Function | apps/goldrec/myfxbook/ledger.go | `func repairLedgerTail(` | Writes and syncs the replacement before truncating; returns the backup path |
+| rewriteLedger | Function | apps/goldrec/myfxbook/ledger.go | `func rewriteLedger(` | Rewrites damaged lines; any failure before the rename leaves the ledger as found |
+| chargeDamaged | Function | apps/goldrec/myfxbook/ledger.go | `func chargeDamaged(` | Charges damaged lines conservatively, with times bounded by neighbouring valid records |
+| StatusLedger | Constant | apps/goldrec/myfxbook/client.go | `StatusLedger         = "ledger_error"` | Attempt status when the ledger refused the reservation; no request was sent |
+| Recorder.trackLedger | Method | apps/goldrec/record/recorder.go | `func (r *Recorder) trackLedger(` | Counts consecutive ledger-refused polls; decides when to give up |
+| maxLedgerFailedPolls | Constant | apps/goldrec/record/recorder.go | `maxLedgerFailedPolls = 3` | Ledger escalation: recorder stops after this many refused polls |
+| maxLedgerOutage | Constant | apps/goldrec/record/recorder.go | `maxLedgerOutage      = 5 * time.Minute` | Ledger escalation: recorder stops after this long since the first refusal |
+| Status.LedgerError | Field | apps/goldrec/record/recorder.go | `LedgerError string` | Status snapshot field carrying the last ledger error text |
 
 ## Contract
 
