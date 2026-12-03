@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| CODEX session-6 review: diff + claim parity | R1-R4 merged into local `e2e/live-hardening`, local `main` created; staging nits next; R5/R6 scenarios for user | ATTENDED | On (phrase sent) | 2026-12-02 |
+| CODEX session-6 review: diff + claim parity | Done: R1-R7, nits, R5 option C, R6 option B merged into local `main` | ATTENDED | On | 2026-12-03 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
 ## Worktrees
@@ -29,7 +29,8 @@ gitGraph
 | /home/condrove10/github/gomql5 | claude/blissful-pascal-1g9ubj | (default branch, untouched) | - | 7f80b85 Merge pull request #8 | - | - |
 | /home/condrove10/github/gomql5-codex-review | e2e/live-hardening (local; `review/codex-session6` merged at 1836f78) | CODEX review | Merged | merge commit (this one) | Staging nits on `staging/codex-nits` | top |
 | (no worktree) | main (local, = e2e/live-hardening, no upstream) | - | Created | 7a5057a | User sets upstream | - |
-| /home/condrove10/github/gomql5-staging | staging/codex-nits (from main) | R7 + nits | Reviewed | see git log | User decides merge into main | top |
+| /home/condrove10/github/gomql5-staging | staging/codex-nits | R7 + nits | Merged (a76f66c) | cd695f4 | - | top |
+| /home/condrove10/github/gomql5-ledger | fix/ledger-repair | R5 + R6 | Merged | 8e52b83 maps: ledger repair symbols | User sets upstream for main | top |
 
 Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on this host; git wins.
 
@@ -49,7 +50,7 @@ Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on 
 | R5 | Fix R1-R4 (patches, workflow wf_85e5a255-ef1) | bacc51f, 1836f78 | test fails first, then passes; independent re-check | top/cheap | Done |
 | R5b | R5/R6 scenario write-ups | `.claude/outputs/R5-scenario.md`, `R6-scenario.md` | real reproductions | top | Done; user to choose repair option |
 | R5c | R7 + nits on staging | `staging/codex-nits` | check, shell, fuzz 30s, mt5 x30 race, e2e, goldrec-e2e PASS; final review: 0 important, 5 nits fixed | per task | Done; merge pending user |
-| R8 | R5 / R6 repair | `.claude/outputs/R5-scenario.md` (option C), `R6-scenario.md` (option B) | prototypes exist; tests to be built | top | Waiting for user choice |
+| R8 | R5 option C + R6 option B | bd988f4, edfe012, e6f0186, 8e52b83 | fail-first per test; 3-lens Opus review (2 confirmed, fixed); make check, make shell, fuzz 30s, goldrec-e2e PASS | top | Done |
 | R6 | Merge into local `e2e/live-hardening`, create local `main` | merge commit | make check PASS, make shell PASS, goldrec-e2e PASS | top | Done |
 | Open | Myfxbook (no credentials), `examples/basic -trade` (needs the master password) | `docs/ROADMAP.md` | Not run | - | Not started |
 
@@ -76,6 +77,8 @@ Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on 
 | 2026-12-02 | R5/R6: repair (self-heal) preferred; scenario write-up with real examples first | Answer 2 | User |
 | 2026-12-02 | R7 + nits as patches on `staging/codex-nits` (own worktree), tested and reviewed, not merged | Answer 3 | User |
 | 2026-12-02 | Create local `main` at merged `e2e/live-hardening`; upstream handled later with the user | Answer 4 | User (tip choice: agent) |
+| 2026-12-03 | Merge staging; implement R5 option C and R6 option B | "yes and go ahead" | User |
+| 2026-12-03 | R5 escalation: 3 consecutive failed polls OR 5 min unusable, whichever first; named constants, no flag | User did not choose; restart is cheap and runs the repair | Agent choice, reported |
 | 2026-12-02 | Commits use repo committer identity via `-c user.*` (no git identity configured) | Host has no global identity | Agent choice, reported |
 
 ## Assumptions
