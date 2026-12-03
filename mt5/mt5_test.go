@@ -217,6 +217,47 @@ func TestRequestTimeout(t *testing.T) {
 	}
 }
 
+func TestCancelledCallDoesNotSend(t *testing.T) {
+	ea := mt5test.New(token)
+	_, term := setup(t, mt5.Config{PingInterval: -1}, ea)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := term.OrderSend(ctx, mt5.TradeRequest{Symbol: "XAUUSD"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancelled, got %v", err)
+	}
+	// A ping confirms the fake has read all frames preceding it.
+	if _, err := term.Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range ea.Requests() {
+		if req["method"] == "order_send" {
+			t.Fatal("cancelled order was transmitted")
+		}
+	}
+}
+
+func TestTickReceivedAtBeforeConsumerReads(t *testing.T) {
+	ea := mt5test.New(token)
+	_, term := setup(t, mt5.Config{PingInterval: -1}, ea)
+	before := time.Now().UTC()
+	if err := ea.SendEvent("tick", map[string]any{"symbol": "XAUUSD", "bid": 4000}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := term.Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after := time.Now().UTC()
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case tick := <-term.Ticks():
+		if tick.ReceivedAt.Before(before) || tick.ReceivedAt.After(after) {
+			t.Fatalf("received_at %v outside frame receipt interval %v..%v", tick.ReceivedAt, before, after)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tick not received")
+	}
+}
+
 func TestConcurrentCallsMatchIDs(t *testing.T) {
 	ea := mt5test.New(token)
 	ea.Handlers["symbol_info"] = func(p map[string]any) (any, *protocol.Error) {

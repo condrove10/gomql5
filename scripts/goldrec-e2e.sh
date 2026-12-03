@@ -527,11 +527,15 @@ ensure_live() {
           say "identity holds: account_info and the window title say $EXPECT_SERVER (${el}s, read_only=yes)"
         fi
         if [ -n "$T_TITLE" ]; then
+          # The verdict process and Docker/window-title reads are synchronous.
+          # Include their elapsed time before accepting any fresh record: the
+          # value sampled at the top of the poll can be older than the budget.
+          el=$(($(now) - T0))
           if [ "$LC_REASON" = stale_ticks ]; then live_fail stale_ticks 29 "$LC_LINE; ${el}s since the container started; phase: $(phase)"; fi
           if [ "$LC_REASON" = lagging ]; then live_fail lagging 32 "the newest fresh record is more than ${MAX_LAG}s behind the broker's clock ($LC_LINE); ${el}s since the container started; phase: $(phase)"; fi
           # A record first seen after the budget (a slow poll) is too late.
           if [ -z "$T_TICK" ] && [ "$el" -le "$LIVE_BUDGET" ] && [ "$LC_FRESH" -ge 1 ]; then T_TICK=$el; say "first live $SYM tick (${el}s)"; fi
-          if [ "$LC_REASON" = ok ] && [ -n "$T_TICK" ]; then break; fi
+          if [ "$LC_REASON" = ok ] && [ -n "$T_TICK" ] && [ "$el" -le "$TIMEOUT" ]; then break; fi
         fi
       fi
     fi

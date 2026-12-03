@@ -10,7 +10,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"math/big"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +59,10 @@ func Parse(body []byte) (*Response, error) {
 	if err := dec.Decode(&top); err != nil {
 		return nil, fmt.Errorf("myfxbook: body is not a JSON object: %w", err)
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("myfxbook: trailing content after JSON object")
+	}
 	if top == nil {
 		return nil, fmt.Errorf("myfxbook: body is null")
 	}
@@ -65,9 +71,10 @@ func Parse(body []byte) (*Response, error) {
 	if !ok {
 		return nil, fmt.Errorf("myfxbook: no \"error\" field")
 	}
-	if err := json.Unmarshal(e, &r.Error); err != nil {
+	if !bytes.Equal(bytes.TrimSpace(e), []byte("true")) && !bytes.Equal(bytes.TrimSpace(e), []byte("false")) {
 		return nil, fmt.Errorf("myfxbook: \"error\" is not a bool: %s", e)
 	}
+	r.Error = bytes.Equal(bytes.TrimSpace(e), []byte("true"))
 	for k, v := range top {
 		switch k {
 		case "error":
@@ -77,6 +84,9 @@ func Parse(body []byte) (*Response, error) {
 				r.Extra[k] = string(v)
 			}
 		case "session":
+			if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+				return nil, fmt.Errorf("myfxbook: \"session\" is not a string")
+			}
 			if err := json.Unmarshal(v, &r.Session); err != nil {
 				return nil, fmt.Errorf("myfxbook: \"session\" is not a string")
 			}
@@ -183,6 +193,7 @@ func Normalize(s RawSymbol) Normalized {
 	n := Normalized{ProviderSymbol: s.Name}
 	flag := func(f string, a ...any) { n.Quality = append(n.Quality, fmt.Sprintf(f, a...)) }
 	nums := map[string]float64{}
+	counts := map[string]*big.Int{}
 
 	check := func(field string, integer bool) {
 		raw, ok := s.Fields[field]
@@ -214,8 +225,12 @@ func Normalize(s RawSymbol) Normalized {
 		if f < 0 {
 			flag("negative:%s", field)
 		}
-		if integer && f != math.Trunc(f) {
-			flag("non_integer:%s", field)
+		if integer {
+			if count, ok := exactInteger(text); ok {
+				counts[field] = count
+			} else {
+				flag("non_integer:%s", field)
+			}
 		}
 		*n.Supplied.slot(field) = &text
 		nums[field] = f
@@ -244,8 +259,7 @@ func Normalize(s RawSymbol) Normalized {
 	lv, okLV := nums["longVolume"]
 	sv, okSV := nums["shortVolume"]
 	if okLV && okSV {
-		if lv+sv > 0 {
-			x := lv / (lv + sv)
+		if x, ok := safeShare(lv, sv); ok {
 			n.Derived.LongVolumeShare = &x
 		} else {
 			flag("zero_denominator:volume")
@@ -254,17 +268,23 @@ func Normalize(s RawSymbol) Normalized {
 	lp, okLP := nums["longPositions"]
 	sp, okSP := nums["shortPositions"]
 	if okLP && okSP {
-		if lp+sp > 0 {
-			x := lp / (lp + sp)
+		if x, ok := safeShare(lp, sp); ok {
 			n.Derived.LongCountShare = &x
 		} else {
 			flag("zero_denominator:positions")
 		}
-		if lp == math.Trunc(lp) && sp == math.Trunc(sp) {
-			sum := int64(lp) + int64(sp)
-			n.Derived.SumPositions = &sum
-			if tp, ok := nums["totalPositions"]; ok {
-				m := tp == float64(sum)
+		longCount, exactLong := counts["longPositions"]
+		shortCount, exactShort := counts["shortPositions"]
+		if exactLong && exactShort {
+			sum := new(big.Int).Add(longCount, shortCount)
+			if sum.IsInt64() {
+				x := sum.Int64()
+				n.Derived.SumPositions = &x
+			} else {
+				flag("overflow:sum_positions")
+			}
+			if tp, ok := counts["totalPositions"]; ok {
+				m := tp.Cmp(sum) == 0
 				n.Derived.TotalMatchesCount = &m
 				if !m {
 					flag("total_mismatch")
@@ -276,12 +296,79 @@ func Normalize(s RawSymbol) Normalized {
 	spc, ok2 := nums["shortPercentage"]
 	if ok1 && ok2 {
 		sum := lpc + spc
-		n.Derived.PercentageSum = &sum
+		if math.IsInf(sum, 0) || math.IsNaN(sum) {
+			flag("overflow:percentage_sum")
+		} else {
+			n.Derived.PercentageSum = &sum
+		}
 		if math.Abs(sum-100) > 1.0 {
 			flag("percentage_sum_off")
 		}
 	}
 	return n
+}
+
+// Scaling avoids overflowing the denominator even when both finite inputs are
+// close to MaxFloat64. Negative inputs remain separately flagged by Normalize.
+func safeShare(long, short float64) (float64, bool) {
+	scale := math.Max(math.Abs(long), math.Abs(short))
+	if scale == 0 {
+		return 0, false
+	}
+	l, s := long/scale, short/scale
+	if l+s <= 0 {
+		return 0, false
+	}
+	share := l / (l + s)
+	return share, !math.IsInf(share, 0) && !math.IsNaN(share)
+}
+
+// exactInteger interprets validated decimal text without passing through
+// float64, which can round large counts and even fractional counts to integers.
+// Strip decimal zeroes before constructing a big.Int; extreme negative
+// exponents then require no enormous power-of-ten allocation.
+func exactInteger(text string) (*big.Int, bool) {
+	s := text
+	negative := strings.HasPrefix(s, "-")
+	if negative {
+		s = s[1:]
+	}
+	exponentText := "0"
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		exponentText, s = s[i+1:], s[:i]
+	}
+	fraction := 0
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		fraction = len(s) - i - 1
+		s = s[:i] + s[i+1:]
+	}
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		return new(big.Int), true
+	}
+	exponent, err := strconv.Atoi(exponentText)
+	if err != nil || exponent < -len(text) || exponent > len(text)+309 {
+		return nil, false
+	}
+	shift := exponent - fraction
+	if shift < 0 {
+		cut := -shift
+		if cut >= len(s) || strings.Trim(s[len(s)-cut:], "0") != "" {
+			return nil, false
+		}
+		s = s[:len(s)-cut]
+	} else {
+		// A finite integer accepted by ParseFloat needs at most 309 digits.
+		if len(s)+shift > 309 {
+			return nil, false
+		}
+		s += strings.Repeat("0", shift)
+	}
+	if negative {
+		s = "-" + s
+	}
+	n, ok := new(big.Int).SetString(s, 10)
+	return n, ok
 }
 
 // numberText returns the decimal text of a JSON number or numeric string.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,70 @@ import (
 	"strings"
 	"testing"
 )
+
+func goldrecProcess(t *testing.T, args ...string) ([]byte, int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], args...)
+	// These cases deliberately require no vendor access, regardless of the
+	// environment inherited by the test runner.
+	cmd.Env = append(os.Environ(), "GOLDREC_TEST_RUN_MAIN=1", "MYFXBOOK_EMAIL=", "MYFXBOOK_PASSWORD=")
+	out, err := cmd.CombinedOutput()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return out, ee.ExitCode()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out, 0
+}
+
+func TestInvalidPollInterval(t *testing.T) {
+	for _, source := range []string{"api", "replay"} {
+		for _, interval := range []string{"0", "-1s"} {
+			t.Run(source+"/"+interval, func(t *testing.T) {
+				out, rc := goldrecProcess(t, "-source="+source, "-interval="+interval, "-listen=", "-out="+t.TempDir())
+				if rc != 1 || !strings.Contains(string(out), "-interval must be positive") || strings.Contains(string(out), "panic:") {
+					t.Fatalf("rc=%d output=%s", rc, out)
+				}
+			})
+		}
+	}
+}
+
+func TestOnceRequiresValidObservation(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		args   []string
+		rc     int
+		status string
+	}{
+		{"no credentials", []string{"-source=api"}, 1, "no_credentials"},
+		{"replay succeeds", []string{"-source=replay", "-replay=myfxbook/testdata/synthetic-outlook-ok.json"}, 0, "ok"},
+		{"symbol absent", []string{"-source=replay", "-replay=myfxbook/testdata/synthetic-outlook-ok.json", "-provider-symbol=ABSENT"}, 1, "ok"},
+		{"quarantined", []string{"-source=replay", "-replay=myfxbook/testdata/synthetic-outlook-quirks.json"}, 1, "ok"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			args := append([]string{"-once", "-listen=", "-out=" + dir}, c.args...)
+			out, rc := goldrecProcess(t, args...)
+			if rc != c.rc || !strings.Contains(string(out), "probe:") {
+				t.Fatalf("rc=%d want=%d output=%s", rc, c.rc, out)
+			}
+			b, err := os.ReadFile(filepath.Join(dir, "attempts.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var a map[string]any
+			if err := json.Unmarshal(b, &a); err != nil {
+				t.Fatalf("attempt did not flush: %v", err)
+			}
+			if a["status"] != c.status {
+				t.Fatalf("attempt=%v", a)
+			}
+		})
+	}
+}
 
 // The test binary stands in for goldrec, so the flags and exit codes the e2e
 // script relies on are tested as a process.

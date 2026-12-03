@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,7 @@ type Ledger struct {
 	f    *os.File
 	sent []time.Time // ascending
 	now  func() time.Time
+	err  error // write/sync failure makes the journal unsafe until reopened
 }
 
 // OpenLedger loads (or creates) the ledger file at path. An empty path keeps
@@ -39,27 +41,103 @@ func OpenLedger(path string, budget int) (*Ledger, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	if b, err := os.Open(path); err == nil {
-		sc := bufio.NewScanner(b)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			t, err := time.Parse(time.RFC3339Nano, strings.Fields(line)[0])
-			if err != nil {
-				continue // a torn last line after a crash: ignore it, the rest still counts
-			}
-			l.sent = append(l.sent, t)
-		}
-		b.Close()
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err := l.load(f, path); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	l.f = f
 	return l, nil
+}
+
+// load fails closed on read errors and malformed completed records. Only an
+// unterminated final record can be recovered. An ambiguous timestamp costs one
+// request at recovery time, so a crash never restores request allowance.
+func (l *Ledger) load(f *os.File, path string) error {
+	r := bufio.NewReader(f)
+	var offset int64
+	for lineNo := 1; ; lineNo++ {
+		line, err := r.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return fmt.Errorf("myfxbook: ledger read: %w", err)
+		}
+		if line == "" && err == io.EOF {
+			return nil
+		}
+		fields := strings.Fields(line)
+		var t time.Time
+		var parseErr error
+		if len(fields) > 0 {
+			t, parseErr = time.Parse(time.RFC3339Nano, fields[0])
+		} else if err == io.EOF {
+			parseErr = fmt.Errorf("blank unterminated ledger record")
+		}
+		if err == io.EOF {
+			replacement := line + "\n"
+			if parseErr != nil {
+				t = l.now().UTC()
+				replacement = t.Format(time.RFC3339Nano) + " recovered\n"
+			}
+			if err := repairLedgerTail(f, path, offset, line, replacement, parseErr != nil); err != nil {
+				return err
+			}
+		} else if parseErr != nil {
+			return fmt.Errorf("myfxbook: invalid completed ledger record at line %d: %w", lineNo, parseErr)
+		}
+		if len(fields) > 0 || parseErr != nil {
+			l.sent = append(l.sent, t)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		offset += int64(len(line))
+	}
+}
+
+// Preserve damaged bytes before touching the journal. Write and sync the
+// replacement before truncating: an interrupted repair may over-count, but
+// cannot remove a request from the intact prefix.
+func repairLedgerTail(f *os.File, path string, offset int64, tail, replacement string, damaged bool) error {
+	if damaged {
+		backup, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".torn-*")
+		if err != nil {
+			return fmt.Errorf("myfxbook: preserve torn ledger tail: %w", err)
+		}
+		_, writeErr := io.WriteString(backup, tail)
+		if writeErr == nil {
+			writeErr = backup.Sync()
+		}
+		closeErr := backup.Close()
+		if writeErr != nil {
+			return fmt.Errorf("myfxbook: preserve torn ledger tail: %w", writeErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("myfxbook: preserve torn ledger tail: %w", closeErr)
+		}
+	}
+	if _, err := f.WriteAt([]byte(replacement), offset); err != nil {
+		return fmt.Errorf("myfxbook: repair ledger tail: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("myfxbook: sync repaired ledger tail: %w", err)
+	}
+	if err := f.Truncate(offset + int64(len(replacement))); err != nil {
+		return fmt.Errorf("myfxbook: truncate ledger tail: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("myfxbook: sync truncated ledger tail: %w", err)
+	}
+	return nil
 }
 
 func (l *Ledger) prune(now time.Time) {
@@ -76,6 +154,9 @@ func (l *Ledger) prune(now time.Time) {
 func (l *Ledger) Reserve(kind string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.err != nil {
+		return l.err
+	}
 	now := l.now().UTC()
 	l.prune(now)
 	if l.Budget > 0 && len(l.sent) >= l.Budget {
@@ -83,10 +164,12 @@ func (l *Ledger) Reserve(kind string) error {
 	}
 	if l.f != nil {
 		if _, err := fmt.Fprintf(l.f, "%s %s\n", now.Format(time.RFC3339Nano), kind); err != nil {
-			return fmt.Errorf("myfxbook: ledger write: %w", err)
+			l.err = fmt.Errorf("myfxbook: ledger write: %w", err)
+			return l.err
 		}
 		if err := l.f.Sync(); err != nil {
-			return fmt.Errorf("myfxbook: ledger sync: %w", err)
+			l.err = fmt.Errorf("myfxbook: ledger sync: %w", err)
+			return l.err
 		}
 	}
 	l.sent = append(l.sent, now)

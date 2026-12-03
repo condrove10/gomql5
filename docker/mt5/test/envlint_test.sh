@@ -52,7 +52,7 @@ if [ "$rc" = 0 ]; then echo "ok   missing file passes"; else echo "FAIL missing 
 # whole-stack refusal: session.sh and make session-live, scratch copy
 mkdir -p "$T/stack/scripts" "$T/stack/bin"
 cp "$root/Makefile" "$T/stack/"
-cp "$root/scripts/session.sh" "$root/scripts/gotmpdir.sh" "$root/scripts/envlint.sh" "$T/stack/scripts/"
+cp "$root/scripts/session.sh" "$root/scripts/gotmpdir.sh" "$root/scripts/envlint.sh" "$root/scripts/session-redact.pl" "$T/stack/scripts/"
 printf '#!/bin/sh\nexit 0\n' >"$T/stack/bin/docker" && chmod +x "$T/stack/bin/docker"
 printf 'MT5_LOGIN=1\nMT5_PASSWORD=x\nMT5_SERVER=s\nBAD=ab;echo TAIL-RAN\n' >"$T/stack/unsafe.env"
 run() { (cd "$T/stack" && env -u MT5_LOGIN -u MT5_PASSWORD -u MT5_SERVER PATH="$T/stack/bin:$PATH" E2E_ENV=unsafe.env "$@"); }

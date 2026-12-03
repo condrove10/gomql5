@@ -24,6 +24,9 @@ func FuzzParseNormalize(f *testing.F) {
 		f.Add(b)
 	}
 	f.Add([]byte(`{"error":false,"symbols":[{"name":"XAUUSD","longVolume":"Infinity","shortVolume":"-0","longPositions":1e300}]}`))
+	f.Add([]byte(`{"error":null}`))
+	f.Add([]byte(`{"error":false} garbage`))
+	f.Add([]byte(`{"error":false,"symbols":[{"name":"XAUUSD","longPercentage":1e308,"shortPercentage":1e308,"longVolume":1e308,"shortVolume":1e308,"longPositions":1e-1000000000}]}`))
 	// Forms strconv.ParseFloat accepts but a JSON decimal does not.
 	for _, v := range []string{`"+5"`, `".5"`, `"0x1p3"`, `"1_0"`} {
 		f.Add([]byte(`{"error":false,"symbols":[{"name":"XAUUSD","longVolume":` + v + `}]}`))
@@ -35,6 +38,9 @@ func FuzzParseNormalize(f *testing.F) {
 		}
 		for _, s := range r.Symbols {
 			n := Normalize(s)
+			if _, err := json.Marshal(n); err != nil {
+				t.Fatalf("normalized record cannot be persisted: %v", err)
+			}
 			check := func(field string, v *string) {
 				if v == nil {
 					return

@@ -211,10 +211,10 @@ func (s *Server) handshake(c net.Conn) (*Terminal, error) {
 
 // Terminal is one connected MT5 terminal. All methods are safe for concurrent use.
 type Terminal struct {
-	conn    net.Conn
-	hello   protocol.Hello
-	cfg     Config
-	writeMu sync.Mutex
+	conn      net.Conn
+	hello     protocol.Hello
+	cfg       Config
+	writeGate chan struct{} // serializes frames while allowing callers to cancel waiting
 
 	mu      sync.Mutex
 	nextID  uint64
@@ -230,12 +230,13 @@ type Terminal struct {
 
 func newTerminal(c net.Conn, h protocol.Hello, cfg Config) *Terminal {
 	t := &Terminal{
-		conn:    c,
-		hello:   h,
-		cfg:     cfg,
-		pending: make(map[uint64]chan *protocol.Envelope),
-		ticks:   make(chan Tick, cfg.TickBuffer),
-		done:    make(chan struct{}),
+		conn:      c,
+		hello:     h,
+		cfg:       cfg,
+		pending:   make(map[uint64]chan *protocol.Envelope),
+		writeGate: make(chan struct{}, 1),
+		ticks:     make(chan Tick, cfg.TickBuffer),
+		done:      make(chan struct{}),
 	}
 	go t.readLoop()
 	if cfg.PingInterval > 0 {
@@ -296,6 +297,7 @@ func (t *Terminal) readLoop() {
 	defer close(t.ticks)
 	for {
 		b, err := protocol.ReadFrame(t.conn, t.cfg.MaxFrame)
+		receivedAt := time.Now().UTC()
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				err = ErrClosed
@@ -318,14 +320,14 @@ func (t *Terminal) readLoop() {
 				ch <- &env // buffered(1); never blocks
 			}
 		case protocol.TypeEvent:
-			t.handleEvent(&env)
+			t.handleEvent(&env, receivedAt)
 		default:
 			t.cfg.Logger.Warn("mt5: unknown message type", "type", env.Type)
 		}
 	}
 }
 
-func (t *Terminal) handleEvent(env *protocol.Envelope) {
+func (t *Terminal) handleEvent(env *protocol.Envelope, receivedAt time.Time) {
 	switch env.Event {
 	case "tick":
 		var tk Tick
@@ -333,6 +335,7 @@ func (t *Terminal) handleEvent(env *protocol.Envelope) {
 			t.cfg.Logger.Warn("mt5: bad tick event", "err", err)
 			return
 		}
+		tk.ReceivedAt = receivedAt
 		select {
 		case t.ticks <- tk:
 		default:
@@ -370,7 +373,12 @@ func (t *Terminal) pingLoop() {
 // Typed wrappers (AccountInfo, OrderSend, ...) are built on it; use Call
 // directly for methods added to the EA before the Go wrapper exists.
 // A failed request returns *protocol.Error.
+// A timeout or cancellation after transmission does not prove the EA did not
+// execute the request; callers must reconcile the result before retrying.
 func (t *Terminal) Call(ctx context.Context, method string, params map[string]any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("mt5: %s: %w", method, err)
+	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, t.cfg.RequestTimeout)
@@ -401,12 +409,25 @@ func (t *Terminal) Call(ctx context.Context, method string, params map[string]an
 		unregister()
 		return err
 	}
-	t.writeMu.Lock()
+	select {
+	case t.writeGate <- struct{}{}:
+	case <-ctx.Done():
+		unregister()
+		return fmt.Errorf("mt5: %s: %w", method, ctx.Err())
+	case <-t.done:
+		unregister()
+		return t.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-t.writeGate
+		unregister()
+		return fmt.Errorf("mt5: %s: %w", method, err)
+	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = t.conn.SetWriteDeadline(dl)
 	}
 	err = protocol.WriteFrame(t.conn, payload)
-	t.writeMu.Unlock()
+	<-t.writeGate
 	if err != nil {
 		unregister()
 		t.fail(fmt.Errorf("mt5: write: %w", err))

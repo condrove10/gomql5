@@ -13,7 +13,7 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/scripts" "$T/bin"
 cp "$root/Makefile" "$T/"
-cp "$root/scripts/session.sh" "$root/scripts/gotmpdir.sh" "$root/scripts/envlint.sh" "$T/scripts/"
+cp "$root/scripts/session.sh" "$root/scripts/gotmpdir.sh" "$root/scripts/envlint.sh" "$root/scripts/session-redact.pl" "$T/scripts/"
 printf '#!/bin/sh\nexit 0\n' >"$T/bin/docker" && chmod +x "$T/bin/docker"
 typo="$T/typo.env" # does not exist: the step must refuse, not skip
 
@@ -40,5 +40,15 @@ check "session.sh e2e-live" "$rc"
 rm -rf "$T/session-out"
 (cd "$T" && run make e2e-live >"$T/make.out" 2>&1); rc=$?
 check "make e2e-live" "$rc"
+
+# guard: without the redactor, session.sh refuses at startup with a clear message
+mkdir -p "$T/noredact/scripts"
+cp "$root/scripts/session.sh" "$root/scripts/gotmpdir.sh" "$root/scripts/envlint.sh" "$T/noredact/scripts/"
+(cd "$T/noredact" && run scripts/session.sh e2e-live >"$T/noredact.out" 2>&1); rc=$?
+if [ "$rc" = 18 ] && grep -q "reason=redactor_missing: .*session-redact.pl is not readable" "$T/noredact.out"; then
+  echo "ok   session.sh guard: rc=18 reason=redactor_missing"
+else
+  echo "FAIL session.sh guard: rc=$rc, want rc=18 and reason=redactor_missing"; cat "$T/noredact.out"; fail=1
+fi
 
 exit $fail

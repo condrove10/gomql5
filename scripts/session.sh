@@ -38,6 +38,11 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+# The log filter below runs as a pipeline; without it the session dies with rc 141.
+if [ ! -r "$ROOT/scripts/session-redact.pl" ]; then
+  echo "FAIL reason=redactor_missing: $ROOT/scripts/session-redact.pl is not readable; nothing ran" >&2
+  exit 18
+fi
 
 E2E_ENV="${E2E_ENV:-.env}"
 # C13: lint before sourcing, so no unsafe line in the file ever runs (rc 11)
@@ -67,10 +72,12 @@ mkdir -p "$OUT"
 LOG="$OUT/session.log"
 
 # --- redaction: every line of output goes through this filter ----------------
-SECRET_VARS=(MT5_PASSWORD MYFXBOOK_PASSWORD MYFXBOOK_EMAIL GOBRIDGE_TOKEN VNC_PASSWORD)
+# Proxy URLs can embed credentials. The shared redactor also protects their
+# username/password components when a tool prints only decoded/escaped userinfo.
+SECRET_VARS=(MT5_PASSWORD MYFXBOOK_PASSWORD MYFXBOOK_EMAIL GOBRIDGE_TOKEN VNC_PASSWORD
+  HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy)
 redact() {
-  perl -pe 'BEGIN { $| = 1; @s = grep { length($_) >= 3 } map { $ENV{$_} // "" } split / /, $ENV{SECRET_VAR_LIST} }
-            for my $s (@s) { s/\Q$s\E/[REDACTED]/g }'
+  perl "$ROOT/scripts/session-redact.pl"
 }
 export SECRET_VAR_LIST="${SECRET_VARS[*]}"
 for v in "${SECRET_VARS[@]}"; do export "${v}=${!v:-}"; done
@@ -126,10 +133,10 @@ s_env() {
   echo "go work dir (GOTMPDIR): ${GOTMPDIR:-Go default}"
   echo "disk: $(df -h . | tail -1)"
   echo "env file: $E2E_ENV $([ -f "$E2E_ENV" ] && echo present || echo absent)"
-  for v in MT5_LOGIN MT5_SERVER MT5_SERVERS_DAT BROKER_SYMBOL POSITIONING_SOURCE FUZZTIME HTTPS_PROXY BASE_IMAGE GO_IMAGE E2E_CA_CERT; do
+  for v in MT5_LOGIN MT5_SERVER MT5_SERVERS_DAT BROKER_SYMBOL POSITIONING_SOURCE FUZZTIME BASE_IMAGE GO_IMAGE E2E_CA_CERT; do
     echo "  $v=${!v:-<unset>}"
   done
-  for v in MT5_PASSWORD MYFXBOOK_EMAIL MYFXBOOK_PASSWORD; do
+  for v in MT5_PASSWORD MYFXBOOK_EMAIL MYFXBOOK_PASSWORD HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; do
     echo "  $v: $(have "$v" && echo set || echo unset)"
   done
   return 0
@@ -239,16 +246,21 @@ for s in "${STEPS[@]}"; do
 done
 
 # --- bundle --------------------------------------------------------------------
-leak=0
-for v in "${SECRET_VARS[@]}"; do
-  val="${!v:-}"
-  [ ${#val} -ge 3 ] || continue
-  if grep -rlaF -- "$val" "$OUT" >/dev/null 2>&1; then
-    echo "WARNING: value of $v found in: $(grep -rlaF -- "$val" "$OUT" | tr '\n' ' ') (redacting)"
-    grep -rlaF -- "$val" "$OUT" | while read -r f; do V="$val" perl -pi -e 's/\Q$ENV{V}\E/[REDACTED]/g' "$f"; done
-    leak=1
-  fi
+leak=0; redaction_failed=0
+# Build outputs and terminal state stay out of the bundle. The scan skips the
+# same paths, so a binary that is never bundled cannot block it.
+BUNDLE_EXCLUDES=('*/goldrec' '*/basic' '*/state')
+scan_excludes=(); tar_excludes=()
+for p in "${BUNDLE_EXCLUDES[@]}"; do
+  scan_excludes+=(--exclude "$p"); tar_excludes+=(--exclude="$TS/$p")
 done
+perl "$ROOT/scripts/session-redact.pl" --scan "$OUT" "${scan_excludes[@]}"
+scan_rc=$?
+case $scan_rc in
+  0) ;;
+  1) leak=1 ;;
+  *) leak=1; redaction_failed=1; echo 'FAIL: evidence redaction could not complete' ;;
+esac
 echo
 echo "=================== SUMMARY $TS ==================="
 fails=0
@@ -256,13 +268,19 @@ for s in "${ORDER[@]}"; do
   printf '  %-12s %s\n' "$s" "${RESULT[$s]}"
   case ${RESULT[$s]} in FAIL*) fails=$((fails + 1)) ;; esac
 done
-echo "  secrets in bundle: $([ $leak = 0 ] && echo none found || echo 'found and redacted (see warnings)')"
+if [ "$redaction_failed" = 1 ]; then
+  echo '  secrets in bundle: redaction failed; bundle will not be created'
+else
+  echo "  secrets in bundle: $([ $leak = 0 ] && echo none found || echo 'found and redacted (see warnings)')"
+fi
 echo "  log:    $LOG"
 echo "  bundle: $OUT.tar.gz"
-rc=0; [ $fails = 0 ] || rc=1
+rc=0; [ $fails = 0 ] && [ $redaction_failed = 0 ] || rc=1
 # Close our end of the logging pipeline and wait for it to drain, so the
 # archive holds the whole log.
 exec 1>&- 2>&-
 wait "$LOGGER_PID" 2>/dev/null || true # bash >= 5.1 waits for the process substitution
-tar -C "$ROOT/session-out" --exclude="$TS/*/goldrec" --exclude="$TS/*/basic" --exclude="$TS/*/state" -czf "$OUT.tar.gz" "$TS" 2>/dev/null
+if [ "$redaction_failed" = 0 ]; then
+  tar -C "$ROOT/session-out" "${tar_excludes[@]}" -czf "$OUT.tar.gz" "$TS" 2>/dev/null || rc=1
+fi
 exit $rc

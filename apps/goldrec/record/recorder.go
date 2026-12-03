@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -201,21 +202,22 @@ func (r *Recorder) next(stream string) (string, uint64) {
 	return fmt.Sprintf("%s-%s-%d", r.runID, stream[:1], n), n
 }
 
-func (r *Recorder) event(kind string, kv ...any) {
+func (r *Recorder) event(kind string, kv ...any) error {
 	id, seq := r.next("events")
 	rec := map[string]any{"schema": Schema, "id": id, "run_id": r.runID, "seq": seq, "at": time.Now().UTC(), "kind": kind}
 	for i := 0; i+1 < len(kv); i += 2 {
 		rec[fmt.Sprint(kv[i])] = kv[i+1]
 	}
 	if err := r.cfg.Store.AppendSync("events", rec); err != nil {
-		r.cfg.Log.Error("events write failed", "err", err)
+		return fmt.Errorf("record: event %s: %w", kind, err)
 	}
+	return nil
 }
 
 // connEvent is event for anything that belongs to the current EA connection.
 // priceLoop serves one connection at a time, so the current one is unambiguous.
-func (r *Recorder) connEvent(kind string, kv ...any) {
-	r.event(kind, append(kv, "conn", r.termNow().conn)...)
+func (r *Recorder) connEvent(kind string, kv ...any) error {
+	return r.event(kind, append(kv, "conn", r.termNow().conn)...)
 }
 
 func (r *Recorder) termNow() termState {
@@ -248,9 +250,11 @@ func (r *Recorder) clearErr() {
 func (r *Recorder) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	r.event("run_start", "adapter_version", AdapterVersion, "source_mode", r.cfg.SourceMode,
+	if err := r.event("run_start", "adapter_version", AdapterVersion, "source_mode", r.cfg.SourceMode,
 		"interval_seconds", r.cfg.Interval.Seconds(), "provider_symbol", r.cfg.ProviderSymbol,
-		"broker_symbol", r.cfg.BrokerSymbol, "prices_enabled", r.cfg.Server != nil, "positioning_enabled", r.cfg.Source != nil)
+		"broker_symbol", r.cfg.BrokerSymbol, "prices_enabled", r.cfg.Server != nil, "positioning_enabled", r.cfg.Source != nil); err != nil {
+		return err
+	}
 
 	errc := make(chan error, 3)
 	var wg sync.WaitGroup
@@ -258,7 +262,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := f(ctx); err != nil && ctx.Err() == nil {
+			if err := f(ctx); err != nil {
 				errc <- err
 				cancel()
 			}
@@ -277,12 +281,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 	case err = <-errc:
 	default:
 	}
-	r.event("run_stop", "error", fmt.Sprint(err))
-	r.writeStatus()
-	if ferr := r.cfg.Store.Flush(); err == nil {
-		err = ferr
-	}
-	return err
+	return errors.Join(err, r.event("run_stop", "error", fmt.Sprint(err)), r.writeStatus(), r.cfg.Store.Flush())
 }
 
 func (r *Recorder) housekeeping(ctx context.Context) error {
@@ -290,7 +289,9 @@ func (r *Recorder) housekeeping(ctx context.Context) error {
 	st := time.NewTicker(r.cfg.StatusEvery)
 	defer ft.Stop()
 	defer st.Stop()
-	r.writeStatus()
+	if err := r.writeStatus(); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -300,17 +301,20 @@ func (r *Recorder) housekeeping(ctx context.Context) error {
 				return fmt.Errorf("record: flush: %w", err)
 			}
 		case <-st.C:
-			r.writeStatus()
+			if err := r.writeStatus(); err != nil {
+				return err
+			}
 		}
 	}
 }
 
-func (r *Recorder) writeStatus() {
+func (r *Recorder) writeStatus() error {
 	s := r.Snapshot()
 	s.UpdatedAt = time.Now().UTC()
 	if err := r.cfg.Store.WriteStatus(s); err != nil {
-		r.cfg.Log.Error("status write failed", "err", err)
+		return fmt.Errorf("record: status: %w", err)
 	}
+	return nil
 }
 
 // ---- positioning ----------------------------------------------------------
@@ -406,8 +410,10 @@ func (r *Recorder) PollOnce(ctx context.Context) error {
 	}
 	matches := resp.Find(r.cfg.ProviderSymbol)
 	if len(matches) == 0 {
-		r.event("quality", "what", "symbol_absent", "provider_symbol", r.cfg.ProviderSymbol, "attempt_id", lastID,
-			"symbols_in_response", len(resp.Symbols))
+		if err := r.event("quality", "what", "symbol_absent", "provider_symbol", r.cfg.ProviderSymbol, "attempt_id", lastID,
+			"symbols_in_response", len(resp.Symbols)); err != nil {
+			return err
+		}
 		r.cfg.Log.Warn("positioning response has no symbol", "symbol", r.cfg.ProviderSymbol, "symbols", len(resp.Symbols))
 		return nil
 	}
@@ -417,7 +423,9 @@ func (r *Recorder) PollOnce(ctx context.Context) error {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		r.event("quality", "what", "unknown_top_level_fields", "fields", keys, "attempt_id", lastID)
+		if err := r.event("quality", "what", "unknown_top_level_fields", "fields", keys, "attempt_id", lastID); err != nil {
+			return err
+		}
 	}
 	for _, m := range matches {
 		n := myfxbook.Normalize(m)
@@ -525,13 +533,15 @@ func (r *Recorder) priceLoop(ctx context.Context) error {
 
 // serveTerminal records ticks until the terminal disconnects (nil) or a
 // store write fails (error).
-func (r *Recorder) serveTerminal(ctx context.Context, term *mt5.Terminal) error {
+func (r *Recorder) serveTerminal(ctx context.Context, term *mt5.Terminal) (serveErr error) {
 	h := term.Hello()
 	r.updateTerm(func(t *termState) {
 		*t = termState{conn: t.conn + 1, login: h.Login, server: h.Server, company: h.Company}
 	})
-	r.connEvent("terminal_connected", "login", h.Login, "server", h.Server, "company", h.Company, "build", h.Build,
-		"ea_version", h.EAVersion, "remote", term.RemoteAddr().String())
+	if err := r.connEvent("terminal_connected", "login", h.Login, "server", h.Server, "company", h.Company, "build", h.Build,
+		"ea_version", h.EAVersion, "remote", term.RemoteAddr().String()); err != nil {
+		return err
+	}
 	r.cfg.Log.Info("terminal connected", "login", h.Login, "server", h.Server, "build", h.Build)
 	r.mu.Lock()
 	r.st.TerminalConnected = true
@@ -541,39 +551,53 @@ func (r *Recorder) serveTerminal(ctx context.Context, term *mt5.Terminal) error 
 		r.st.TerminalConnected = false
 		r.st.DroppedTicks += term.DroppedTicks()
 		r.mu.Unlock()
-		r.connEvent("terminal_disconnected", "login", r.termNow().login, "error", fmt.Sprint(term.Err()), "dropped_ticks", term.DroppedTicks())
+		serveErr = errors.Join(serveErr, r.connEvent("terminal_disconnected", "login", r.termNow().login, "error", fmt.Sprint(term.Err()), "dropped_ticks", term.DroppedTicks()))
 		r.cfg.Log.Warn("terminal disconnected", "err", term.Err())
 	}()
 
 	// First poll before the symbol, so nothing below is written with the
 	// hello's account; then it keeps running whatever happens to the symbol.
 	var seen pollSeen
-	r.pollHealth(ctx, term, &seen)
+	if err := r.pollHealth(ctx, term, &seen); err != nil {
+		return err
+	}
 	tradeConn := r.termNow().connected
 	hctx, hstop := context.WithCancel(ctx)
+	healthErrors := make(chan error, 1)
 	var hwg sync.WaitGroup
 	hwg.Add(1)
 	go func() {
 		defer hwg.Done()
-		r.healthLoop(hctx, term, &seen)
+		if err := r.healthLoop(hctx, term, &seen); err != nil {
+			healthErrors <- err
+			hstop()
+		}
 	}()
 	defer func() { // runs before terminal_disconnected is written
 		hstop()
 		hwg.Wait()
+		select {
+		case err := <-healthErrors:
+			serveErr = errors.Join(serveErr, err)
+		default:
+		}
 	}()
+	ctx = hctx
 
 	sym := r.cfg.BrokerSymbol
-	if !r.selectSymbol(ctx, term, sym) {
-		return nil
+	if selected, err := r.selectSymbol(ctx, term, sym); err != nil || !selected {
+		return err
 	}
 	ictx, icancel := context.WithTimeout(ctx, symbolCallTimeout)
 	si, err := term.SymbolInfo(ictx, sym)
 	icancel()
 	if err == nil {
 		ts := r.termNow()
-		r.connEvent("instrument", "broker_symbol", si.Name, "description", si.Description, "digits", si.Digits,
+		if err := r.connEvent("instrument", "broker_symbol", si.Name, "description", si.Description, "digits", si.Digits,
 			"currency_base", si.CurrencyBase, "currency_profit", si.CurrencyProfit, "contract_size", si.TradeContractSize,
-			"path", si.Path, "login", ts.login, "server", ts.server)
+			"path", si.Path, "login", ts.login, "server", ts.server); err != nil {
+			return err
+		}
 	}
 	sctx, scancel := context.WithTimeout(ctx, symbolCallTimeout)
 	err = term.SubscribeTicks(sctx, sym)
@@ -602,11 +626,17 @@ func (r *Recorder) serveTerminal(ctx context.Context, term *mt5.Terminal) error 
 					// and drop a symbol selected before it; the EA then polls
 					// SymbolInfoTick in vain, silently (user's FTMO run:
 					// subscribed 23:43:39, synchronized 23:43:44, 0 ticks).
-					r.resync(ictx, term, sym, "trade_server_connected")
+					if err := r.resync(ictx, term, sym, "trade_server_connected"); err != nil {
+						icancel()
+						return err
+					}
 					quietSince = time.Now()
 				}
 			} else if tradeConn && time.Since(quietSince) >= r.cfg.ResyncQuiet {
-				r.resync(ictx, term, sym, "no_ticks")
+				if err := r.resync(ictx, term, sym, "no_ticks"); err != nil {
+					icancel()
+					return err
+				}
 				quietSince = time.Now()
 			}
 			icancel()
@@ -622,7 +652,10 @@ func (r *Recorder) serveTerminal(ctx context.Context, term *mt5.Terminal) error 
 			if tk.Symbol != "" && tk.Symbol != sym {
 				continue
 			}
-			now := time.Now().UTC()
+			now := tk.ReceivedAt
+			if now.IsZero() {
+				now = time.Now().UTC()
+			}
 			id, seq := r.next("prices")
 			ts := r.termNow()
 			rec := PriceRecord{Schema: Schema, ID: id, RunID: r.runID, Conn: ts.conn, Seq: seq, Feed: "mt5", Company: ts.company, Server: ts.server,
@@ -634,7 +667,10 @@ func (r *Recorder) serveTerminal(ctx context.Context, term *mt5.Terminal) error 
 				return fmt.Errorf("record: prices: %w", err)
 			}
 			n++
-			quietSince = now
+			// The quiet clock runs on consumption, not receipt: a tick queued
+			// during a resync was received before it ended, and rewinding to
+			// that would fire the next no_ticks resync early.
+			quietSince = time.Now()
 			r.mu.Lock()
 			r.st.Ticks++
 			r.st.LastTickReceived = now
@@ -658,7 +694,7 @@ const symbolCallTimeout = 10 * time.Second
 // events. The event is written when the error or the candidates change, and a
 // failed SymbolsGet keeps the previous candidates, so a quiet retry writes
 // nothing. The error in status lasts until a select succeeds.
-func (r *Recorder) selectSymbol(ctx context.Context, term *mt5.Terminal, sym string) bool {
+func (r *Recorder) selectSymbol(ctx context.Context, term *mt5.Terminal, sym string) (bool, error) {
 	t := time.NewTicker(r.cfg.SelectRetry)
 	defer t.Stop()
 	var cands []string
@@ -669,12 +705,12 @@ func (r *Recorder) selectSymbol(ctx context.Context, term *mt5.Terminal, sym str
 		scancel()
 		if err == nil {
 			r.clearErr()
-			return true
+			return true, nil
 		}
 		// The call failed because the connection went: that is no news about
 		// the symbol. Err, because a pending call wakes before Done closes.
 		if ctx.Err() != nil || term.Err() != nil {
-			return false
+			return false, nil
 		}
 		gctx, gcancel := context.WithTimeout(ctx, symbolCallTimeout)
 		if c, gerr := term.SymbolsGet(gctx, candidatesPattern(sym), false); gerr == nil {
@@ -683,16 +719,18 @@ func (r *Recorder) selectSymbol(ctx context.Context, term *mt5.Terminal, sym str
 		gcancel()
 		if now := err.Error() + "\x00" + strings.Join(cands, ","); now != seen {
 			seen = now
-			r.connEvent("quality", "what", "broker_symbol_unavailable", "broker_symbol", sym, "error", err.Error(), "candidates", cands)
+			if err := r.connEvent("quality", "what", "broker_symbol_unavailable", "broker_symbol", sym, "error", err.Error(), "candidates", cands); err != nil {
+				return false, err
+			}
 			r.cfg.Log.Error("broker symbol unavailable; set -broker-symbol", "symbol", sym, "err", err, "candidates", cands)
 			r.setErr(fmt.Errorf("broker symbol %q: %v", sym, err))
 		}
 		select {
 		case <-t.C:
 		case <-term.Done():
-			return false
+			return false, nil
 		case <-ctx.Done():
-			return false
+			return false, nil
 		}
 	}
 }
@@ -718,17 +756,19 @@ type accountSeen struct {
 }
 
 // healthLoop polls until ctx ends or the terminal disconnects.
-func (r *Recorder) healthLoop(ctx context.Context, term *mt5.Terminal, seen *pollSeen) {
+func (r *Recorder) healthLoop(ctx context.Context, term *mt5.Terminal, seen *pollSeen) error {
 	t := time.NewTicker(r.cfg.HealthEvery)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-term.Done():
-			return
+			return nil
 		case <-t.C:
-			r.pollHealth(ctx, term, seen)
+			if err := r.pollHealth(ctx, term, seen); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -738,7 +778,7 @@ func (r *Recorder) healthLoop(ctx context.Context, term *mt5.Terminal, seen *pol
 // previous value and writes nothing, so a silent account_info cannot look like
 // an account. An event is written before the state it announces, so no record
 // names an account ahead of its event.
-func (r *Recorder) pollHealth(ctx context.Context, term *mt5.Terminal, seen *pollSeen) {
+func (r *Recorder) pollHealth(ctx context.Context, term *mt5.Terminal, seen *pollSeen) error {
 	warn := func(call string, err error) {
 		if ctx.Err() == nil {
 			r.cfg.Log.Warn("health poll failed", "call", call, "err", err)
@@ -752,7 +792,9 @@ func (r *Recorder) pollHealth(ctx context.Context, term *mt5.Terminal, seen *pol
 	} else {
 		now := accountSeen{login: a.Login, server: a.Server, company: a.Company, tradeAllowed: a.TradeAllowed}
 		if seen.account == nil || *seen.account != now {
-			r.connEvent("account", "login", now.login, "server", now.server, "company", now.company, "trade_allowed", now.tradeAllowed)
+			if err := r.connEvent("account", "login", now.login, "server", now.server, "company", now.company, "trade_allowed", now.tradeAllowed); err != nil {
+				return err
+			}
 			seen.account = &now
 		}
 		r.updateTerm(func(t *termState) { t.login, t.server, t.company = now.login, now.server, now.company })
@@ -765,7 +807,9 @@ func (r *Recorder) pollHealth(ctx context.Context, term *mt5.Terminal, seen *pol
 		warn("terminal_info", err)
 	} else {
 		if seen.connected == nil || *seen.connected != ti.Connected {
-			r.connEvent("terminal_info", "trade_server_connected", ti.Connected, "build", ti.Build, "login", r.termNow().login)
+			if err := r.connEvent("terminal_info", "trade_server_connected", ti.Connected, "build", ti.Build, "login", r.termNow().login); err != nil {
+				return err
+			}
 			// Without a trade-server connection (no account) the terminal only
 			// holds cached quotes: the first "tick" is the last cached quote.
 			if seen.connected == nil && !ti.Connected {
@@ -784,13 +828,14 @@ func (r *Recorder) pollHealth(ctx context.Context, term *mt5.Terminal, seen *pol
 	} else {
 		r.updateTerm(func(t *termState) { t.serverTime = sec })
 	}
+	return nil
 }
 
 // resync re-selects and re-subscribes the broker symbol and records what the
 // terminal says about it, so a silent tick stream can be told apart:
 // select error / not selected (symbol missing or renamed), a quote with an
 // old time (market closed), or a fresh quote (ticks should now flow).
-func (r *Recorder) resync(ctx context.Context, term *mt5.Terminal, sym, reason string) {
+func (r *Recorder) resync(ctx context.Context, term *mt5.Terminal, sym, reason string) error {
 	ts := r.termNow()
 	kv := []any{"reason", reason, "broker_symbol", sym, "login", ts.login, "conn", ts.conn}
 	if err := term.SymbolSelect(ctx, sym, true); err != nil {
@@ -820,8 +865,11 @@ func (r *Recorder) resync(ctx context.Context, term *mt5.Terminal, sym, reason s
 	if err := term.SubscribeTicks(ctx, sym); err != nil {
 		kv = append(kv, "subscribe_error", err.Error())
 	}
-	r.event("symbol_resync", kv...)
+	if err := r.event("symbol_resync", kv...); err != nil {
+		return err
+	}
 	r.cfg.Log.Info("re-selected and re-subscribed broker symbol", kv...)
+	return nil
 }
 
 // ---- replay -----------------------------------------------------------------
