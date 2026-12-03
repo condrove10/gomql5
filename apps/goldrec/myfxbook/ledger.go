@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -104,9 +105,9 @@ func (l *Ledger) load(f *os.File, path string) error {
 	}
 }
 
-// Preserve damaged bytes before touching the journal. Write and sync the
-// replacement before truncating: an interrupted repair may over-count, but
-// cannot remove a request from the intact prefix.
+// Preserve damaged bytes (data and directory entry) before touching the
+// journal. Write and sync the replacement before truncating: an interrupted
+// repair may over-count, but cannot remove a request from the intact prefix.
 func repairLedgerTail(f *os.File, path string, offset int64, tail, replacement string, damaged bool) error {
 	if damaged {
 		backup, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".torn-*")
@@ -123,6 +124,9 @@ func repairLedgerTail(f *os.File, path string, offset int64, tail, replacement s
 		}
 		if closeErr != nil {
 			return fmt.Errorf("myfxbook: preserve torn ledger tail: %w", closeErr)
+		}
+		if err := syncDir(filepath.Dir(path)); err != nil {
+			return fmt.Errorf("myfxbook: preserve torn ledger tail: sync directory: %w", err)
 		}
 	}
 	if _, err := f.WriteAt([]byte(replacement), offset); err != nil {
@@ -198,4 +202,18 @@ func (l *Ledger) Close() error {
 	err := l.f.Close()
 	l.f = nil
 	return err
+}
+
+// syncDir makes new directory entries (the torn-tail backup) durable. Directory
+// fsync is unsupported on Windows. A variable so tests can observe the call
+// and inject a failure.
+var syncDir = func(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }

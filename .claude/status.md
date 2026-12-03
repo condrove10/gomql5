@@ -28,7 +28,8 @@ gitGraph
 |---|---|---|---|---|---|---|
 | /home/condrove10/github/gomql5 | claude/blissful-pascal-1g9ubj | (default branch, untouched) | - | 7f80b85 Merge pull request #8 | - | - |
 | /home/condrove10/github/gomql5-codex-review | e2e/live-hardening (local; `review/codex-session6` merged at 1836f78) | CODEX review | Merged | merge commit (this one) | Staging nits on `staging/codex-nits` | top |
-| (no worktree) | main (local, = e2e/live-hardening, no upstream) | - | Created | same | User sets upstream | - |
+| (no worktree) | main (local, = e2e/live-hardening, no upstream) | - | Created | 7a5057a | User sets upstream | - |
+| /home/condrove10/github/gomql5-staging | staging/codex-nits (from main) | R7 + nits | Review | see git log | Opus review of squashed diff; user decides merge | top |
 
 Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on this host; git wins.
 
@@ -47,7 +48,7 @@ Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on 
 | R4 | Gate on CODEX tree | vet, test -race, shell tests, e2e, goldrec-e2e | logs in `.claude/outputs/` | top | Done: check PASS, e2e PASS, goldrec-e2e PASS, shell 1 regression (R1) |
 | R5 | Fix R1-R4 (patches, workflow wf_85e5a255-ef1) | bacc51f, 1836f78 | test fails first, then passes; independent re-check | top/cheap | Done |
 | R5b | R5/R6 scenario write-ups | `.claude/outputs/R5-scenario.md`, `R6-scenario.md` | real reproductions | top | Done; user to choose repair option |
-| R5c | R7 + nits on staging | `.claude/outputs/patches/` | test fails first; Opus re-check | per task | Running |
+| R5c | R7 + nits on staging | `staging/codex-nits` | check, shell, fuzz 30s, mt5 x30 race, e2e, goldrec-e2e PASS | per task | Built; final review next |
 | R6 | Merge into local `e2e/live-hardening`, create local `main` | merge commit | make check PASS, make shell PASS, goldrec-e2e PASS | top | Done |
 | Open | Myfxbook (no credentials), `examples/basic -trade` (needs the master password) | `docs/ROADMAP.md` | Not run | - | Not started |
 
