@@ -17,6 +17,17 @@ import (
 // ErrBudget means sending another request would exceed the 24 h allowance.
 var ErrBudget = errors.New("myfxbook: request budget for the last 24h is used up")
 
+// ErrLedger means the ledger could not durably record a reservation: a
+// write, sync or in-process repair failed, so nothing may be sent. Every
+// reservation error other than ErrBudget matches it (errors.Is).
+var ErrLedger = errors.New("myfxbook: request ledger unusable")
+
+// ledgerFault keeps the cause's text and matches both ErrLedger and the cause.
+type ledgerFault struct{ err error }
+
+func (e ledgerFault) Error() string   { return e.err.Error() }
+func (e ledgerFault) Unwrap() []error { return []error{ErrLedger, e.err} }
+
 // Ledger counts every request sent to the vendor (login, outlook, logout, and
 // failed ones) over a rolling 24 h window and persists them, so a restart
 // does not reset the count. A rolling window is the conservative reading:
@@ -33,7 +44,7 @@ type Ledger struct {
 	// others longer, never shorter.
 	sent []time.Time
 	now  func() time.Time
-	err  error // write/sync failure makes the journal unsafe until reopened
+	err  error // write/sync failure: nothing is appended until reopen repairs the file
 
 	repairs []Repair
 	rewrite *pendingRewrite // planned by load, performed by openLedger
@@ -58,18 +69,28 @@ func openLedger(path string, budget int, now func() time.Time) (*Ledger, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := l.load(f, path); err != nil {
-		f.Close()
+	if err := l.attach(f); err != nil {
 		return nil, err
 	}
+	return l, nil
+}
+
+// attach loads the ledger from f (read-write; attach closes it), repairing
+// damage as load and rewriteLedger do, then opens l.path for appending. It is
+// the whole startup path after the file exists, and reopen runs it again.
+func (l *Ledger) attach(f *os.File) error {
+	if err := l.load(f, l.path); err != nil {
+		f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
-		return nil, err
+		return err
 	}
 	if rw := l.rewrite; rw != nil { // after Close: Windows cannot rename over an open file
 		l.rewrite = nil
-		archive, err := rewriteLedger(path, rw.found, rw.repaired)
+		archive, err := rewriteLedger(l.path, rw.found, rw.repaired)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for i := range l.repairs {
 			if l.repairs[i].Kind == RepairDamagedLine {
@@ -77,12 +98,39 @@ func openLedger(path string, budget int, now func() time.Time) (*Ledger, error) 
 			}
 		}
 	}
-	f, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	af, err := os.OpenFile(l.path, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	l.f = f
-	return l, nil
+	l.f = af
+	return nil
+}
+
+// reopen rebuilds the ledger from its file after a write or sync failure,
+// exactly as a restart would (attach): a torn tail is archived and counted as
+// one request at the current time, damaged lines are charged and rewritten.
+// The file is not created if it is missing, so a reopen can never restore
+// allowance. The reloaded count replaces the in-memory one only on success;
+// on failure nothing is appended and l.err stays set.
+func (l *Ledger) reopen() error {
+	if l.path == "" {
+		return errors.New("in-memory ledger")
+	}
+	if l.f != nil {
+		l.f.Close() // it already failed; the cause is in l.err
+		l.f = nil
+	}
+	f, err := os.OpenFile(l.path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	fresh := &Ledger{Window: l.Window, path: l.path, now: l.now}
+	if err := fresh.attach(f); err != nil {
+		return err
+	}
+	l.f, l.sent, l.err = fresh.f, fresh.sent, nil
+	l.repairs = append(l.repairs, fresh.repairs...)
+	return nil
 }
 
 // Repair is one damaged ledger line that OpenLedger charged conservatively.
@@ -101,8 +149,9 @@ const (
 	RepairDamagedLine = "damaged_line" // completed line that is not exactly one record
 )
 
-// Repairs reports what OpenLedger repaired, for the caller to log. A repaired
-// file is clean, so the next open reports nothing.
+// Repairs reports what OpenLedger repaired, for the caller to log, followed by
+// what later in-process reopens repaired (see Reserve). A repaired file is
+// clean, so the next open reports nothing.
 func (l *Ledger) Repairs() []Repair {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -364,13 +413,20 @@ func (l *Ledger) prune(now time.Time) {
 	l.sent = l.sent[i:]
 }
 
-// Reserve records a request about to be sent, or returns ErrBudget. The entry
-// is written and fsynced before returning, so a crash cannot under-count.
+// Reserve records a request about to be sent. It returns ErrBudget when the
+// allowance is used up, and an error matching ErrLedger when the entry could
+// not be written and fsynced; only a nil return allows sending, so a crash
+// cannot under-count. After a write or sync failure no later entry is
+// appended until reopen has repaired the file: a failed write may have left a
+// partial record, and appending to it would merge two lines. Every Reserve
+// retries that repair, so the ledger heals once the fault clears.
 func (l *Ledger) Reserve(kind string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {
-		return l.err
+		if err := l.reopen(); err != nil {
+			return fmt.Errorf("%w (reopen: %v)", l.err, err) // l.err matches ErrLedger
+		}
 	}
 	now := l.now().UTC()
 	l.prune(now)
@@ -379,11 +435,11 @@ func (l *Ledger) Reserve(kind string) error {
 	}
 	if l.f != nil {
 		if _, err := fmt.Fprintf(l.f, "%s %s\n", now.Format(time.RFC3339Nano), kind); err != nil {
-			l.err = fmt.Errorf("myfxbook: ledger write: %w", err)
+			l.err = ledgerFault{fmt.Errorf("myfxbook: ledger write: %w", err)}
 			return l.err
 		}
 		if err := l.f.Sync(); err != nil {
-			l.err = fmt.Errorf("myfxbook: ledger sync: %w", err)
+			l.err = ledgerFault{fmt.Errorf("myfxbook: ledger sync: %w", err)}
 			return l.err
 		}
 	}

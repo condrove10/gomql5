@@ -40,7 +40,9 @@ flowchart TD
   D -- yes --> F["get: get-community-outlook.json"]
   E --> G["get: Ledger.Reserve before send"]
   F --> G
-  G --> H{"budget left"}
+  G --> G2{"ledger writable (reopen + repair after a failed write)"}
+  G2 -- no --> I2["attempt status ledger_error, no request; recorder stops after 3 polls or 5 min"]
+  G2 -- yes --> H{"budget left"}
   H -- no --> I["attempt status budget_exhausted, no request"]
   H -- yes --> J["HTTP GET to vendor"]
   J --> K{"invalid session"}
@@ -48,6 +50,7 @@ flowchart TD
   K -- no --> L["Parse, then Normalize per symbol"]
   L --> M["Store.Append attempts and observations"]
   I --> M
+  I2 --> M
 ```
 
 Data flow: terminal connection and ticks

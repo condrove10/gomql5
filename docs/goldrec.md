@@ -105,9 +105,9 @@ the `run_id` and the per-stream `seq`. All collector times are UTC.
 | `sentiment.jsonl` | XAUUSD observation from a successful response | `supplied` (the vendor's exact decimal text, e.g. `"836.10"`), `derived` (our `long_volume_share`, `long_count_share`, `sum_positions`, `percentage_sum`, `total_matches_count`), `quality` flags, `collected_at`, `provider_time:null` with a note, `same_as_previous`, `source_mode`, `entitlement`, `raw_ref` |
 | `quarantine.jsonl` | observation that can't be interpreted (a missing, null or invalid required field) | same shape, `quarantined:true`, never zero-filled |
 | `prices.jsonl` | broker tick | feed, broker company/server/login, broker symbol, instrument, bid/ask/last/volume/flags, `provider_time_msc` verbatim, the broker wall-clock text, `trade_server_connected`, `received_at`, `conn` (the connection counter, from 1 within the run) and `server_time` (broker server time in seconds, from the health poll) |
-| `events.jsonl` | run start/stop, terminal connect/disconnect, `terminal_info`, `instrument` metadata (digits, contract size, currencies), quality events (`symbol_absent`, `unknown_top_level_fields`, `broker_symbol_unavailable`), `account` (`login`, `server`, `company`, `trade_allowed`; written on each connection's first health poll, then on change) | every connection event carries `conn`; `symbol_resync` also carries `server_time` |
+| `events.jsonl` | run start/stop, terminal connect/disconnect, `terminal_info`, `instrument` metadata (digits, contract size, currencies), quality events (`symbol_absent`, `unknown_top_level_fields`, `broker_symbol_unavailable`), `ledger_error` (`message`: the first poll the request ledger refused) and `ledger_recovered` (`failed_polls`, `since`: the first poll that reached it again), `account` (`login`, `server`, `company`, `trade_allowed`; written on each connection's first health poll, then on change) | every connection event carries `conn`; `symbol_resync` also carries `server_time` |
 | `raw/ab/<sha256>.json.gz` | distinct outlook body (all symbols), verbatim | linked from attempts and observations by `raw_ref`. Login bodies are never archived. |
-| `status.json` | health snapshot (every 5 s) | attempts by status, last attempt, last observation, last value change, budget, terminal state, tick count, dropped ticks, last error |
+| `status.json` | health snapshot (every 5 s) | attempts by status, last attempt, last observation, last value change, budget, terminal state, tick count, dropped ticks, last error, `ledger_error` (present only while the request ledger refuses reservations: the latest cause) |
 | `ledger.log` | vendor request, reserved and fsynced before it is sent: `<RFC 3339 time> <login\|outlook\|logout\|recovered>` | `recovered` lines are conservative charges written by a repair. Repairs keep their evidence next to it: `ledger.log.torn-*` (a damaged unterminated tail) and `ledger.log.corrupt-*` (the whole file as found before damaged completed lines were repaired) |
 
 Attempt `status` values:
@@ -118,7 +118,9 @@ Attempt `status` values:
 * `parse_error`
 * `app_error` (`{"error":true}`)
 * `session_invalid`
-* `budget_exhausted`
+* `budget_exhausted` (the 24 h budget is spent; nothing was sent)
+* `ledger_error` (the request ledger could not record the reservation, so
+  nothing was sent; see Budget in §3)
 * `login_throttled`
 * `no_credentials`
 
@@ -192,6 +194,33 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
     the rename can leave a stray `ledger.log.rewrite-*`; the ledger is then
     still as found and is repaired again on the next start. The repaired file
     is clean, so the next start logs nothing.
+  * **A failed ledger write or fsync at runtime** (disk full, `EFBIG`, `EIO`)
+    is recorded as `ledger_error`, not `budget_exhausted`, and nothing is
+    sent. Nothing more is appended to the ledger until it is repaired, because
+    the failed write may have left a partial record and an append would merge
+    two lines. Every later reservation first reopens the ledger and runs the
+    startup repair above (the torn tail is archived to `ledger.log.torn-*` and
+    charged as one request at the current time). A transient fault therefore
+    costs one poll and one conservative charge, with no restart and no extra
+    login. A missing ledger file is not recreated: that would restore
+    allowance. A login refused this way does not start the 10 min re-login
+    wait. In-process repairs are not logged as `ledger repaired` WARNs; the
+    `ledger_error`/`ledger_recovered` events and the archive files record them.
+  * **Escalation.** The recorder stops (goldrec exits 1, so a supervisor
+    restarts it) once the ledger has refused 3 consecutive positioning polls
+    or has been unusable for 5 minutes since the first of them, whichever
+    comes first: at `-interval 60s` that is the 3rd failed poll, 2 min after
+    the first; at `-interval 15m` it is the 2nd.
+    Polls that never reach the ledger (`login_throttled`, `no_credentials`)
+    neither count nor reset. Under a persistent fault each failed repair
+    can leave one more `.torn-*` file: at most two in process and one per
+    restart. A restart under the same fault fails in `open ledger` before
+    anything is sent.
+  * **Operator note.** `status.json` `ledger_error` or a `ledger_error`
+    event means positioning is paused (prices keep recording). Check free
+    space, quota and the file size limit on the ledger's volume (`-ledger`,
+    default `<out>/ledger.log`); the next poll heals by itself once the fault
+    clears.
 * **Secrets.** The email, password and session go only in the request URL,
   because that is the documented API form. Transport errors are stripped of
   the URL, and messages are redacted, both raw and URL-encoded.
@@ -219,8 +248,8 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
 | check | result |
 |---|---|
 | `go vet ./... && go test -race -count=1 ./...` | all packages `ok` |
-| Adapter tests (`apps/goldrec/myfxbook`) | parsing, quirks (numeric strings, null, NaN/Inf/hex strings, negatives, non-integers, unknown fields, zero denominators, total mismatch), vendor statuses incl. a Cloudflare 403, re-login once then throttle, budget enforcement + restart + torn ledger line + damaged completed ledger lines (merged, corrupt, zeroed; charged, archived, rewritten once) + window expiry, secret redaction, no-credentials sends nothing, the captured real error bodies |
-| Recorder tests (`apps/goldrec/record`) | replay labelling, repeats kept, quarantine, `raw_ref` resolves to the exact body, failed attempt gives no observation, FakeEA prices + reconnect re-subscribe, wrong broker symbol with candidates, store failure stops the run, shutdown while idle, instrument labels |
+| Adapter tests (`apps/goldrec/myfxbook`) | parsing, quirks (numeric strings, null, NaN/Inf/hex strings, negatives, non-integers, unknown fields, zero denominators, total mismatch), vendor statuses incl. a Cloudflare 403, re-login once then throttle, budget enforcement + restart + torn ledger line + damaged completed ledger lines (merged, corrupt, zeroed; charged, archived, rewritten once) + window expiry, runtime ledger write failures (a real torn append via `RLIMIT_FSIZE` on Linux: `ledger_error`, nothing sent, no append before repair, in-process repair, no re-login wait), secret redaction, no-credentials sends nothing, the captured real error bodies |
+| Recorder tests (`apps/goldrec/record`) | replay labelling, repeats kept, quarantine, `raw_ref` resolves to the exact body, failed attempt gives no observation, FakeEA prices + reconnect re-subscribe, wrong broker symbol with candidates, store failure stops the run, shutdown while idle, instrument labels, `ledger_error`/`ledger_recovered` events and `status.ledger_error`, escalation after 3 polls or 5 min (and goldrec exits 1 under a real persistent ledger fault) |
 | Checks shown able to fail | 16 injected bugs, each caught by its test and clean after revert. Plus two real defects found in review (price instrument mislabelled; shutdown hang with a wrong symbol), each with a test seen failing before the fix. |
 | Vendor reachability (unauthenticated `curl`) | `api/*.json` reachable from this sandbox: HTTP 200, `{"error":true,"message":"Invalid session."}` / `"Required fields missing."`. `www.myfxbook.com/community/outlook/XAUUSD` and `/api` (the docs page): HTTP 403 Cloudflare challenge (not bypassed). |
 | Real terminal (`scripts/goldrec-e2e.sh`) | **PASS** with `--broker-symbol EURUSD --min-ticks 1 --restart`: 2 connections, a tick recorded after the restart, positioning replay alongside. The ticks were the cached 2024-08-23 quote with `trade_server_connected:false`. **FAIL (correctly) with XAUUSD:** symbol present (`Gold vs US Dollar`, contract 100), subscribed, but no quote and no history (`CopyRates` error 4401), because the terminal has no account. |

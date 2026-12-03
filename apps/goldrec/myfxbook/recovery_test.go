@@ -165,23 +165,141 @@ func TestLedgerBackupFailureLeavesTailUntouched(t *testing.T) {
 	}
 }
 
-func TestLedgerWriteFailureRemainsClosed(t *testing.T) {
-	l, err := OpenLedger(filepath.Join(t.TempDir(), "ledger.log"), 10)
+// A write failure is reported as ErrLedger (not ErrBudget); the next
+// reservation reopens the journal from disk as a restart would. A ledger file
+// that vanished is never recreated empty, which would restore allowance.
+func TestLedgerWriteFailureReopensFromFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.log")
+	l, err := OpenLedger(path, 10)
 	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.Reserve("login"); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.f.Close(); err != nil {
 		t.Fatal(err)
 	}
 	first := l.Reserve("outlook")
-	if first == nil {
-		t.Fatal("expected a write failure")
+	if !errors.Is(first, ErrLedger) || errors.Is(first, ErrBudget) {
+		t.Fatalf("expected a ledger write failure, got %v", first)
 	}
-	// Even if the underlying file handle is replaced, this instance must not
-	// send requests after a partial or unsynced journal operation.
-	l.f = nil
-	if err := l.Reserve("outlook"); err != first {
-		t.Fatalf("journal did not stay failed: %v", err)
+	if err := l.Reserve("outlook"); err != nil {
+		t.Fatalf("ledger did not recover: %v", err)
+	}
+	if used, _ := l.Used(); used != 2 {
+		t.Fatalf("used=%d, want 2 (login + outlook)", used)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	l.f.Close()
+	if err := l.Reserve("outlook"); !errors.Is(err, ErrLedger) {
+		t.Fatalf("reservation with the journal file closed: %v", err)
+	}
+	if err := l.Reserve("outlook"); !errors.Is(err, ErrLedger) {
+		t.Fatalf("a missing ledger file must not reopen as an empty one: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("reopen recreated the ledger: %v", err)
+	}
+}
+
+// failWrite leaves the ledger as a failed append would: partial bytes on disk
+// and the latch set.
+func failWrite(t *testing.T, l *Ledger, partial string) {
+	t.Helper()
+	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(partial); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	l.err = ledgerFault{errors.New("myfxbook: ledger write: injected")}
+}
+
+// Fail-closed on the bytes: after a partial write nothing is appended until
+// the tail is repaired exactly as at startup (archived, charged at now), so
+// no merged line can appear.
+func TestLedgerRepairsTornTailBeforeNextAppend(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "ledger.log")
+	l, err := openLedger(path, 10, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.Reserve("login"); err != nil {
+		t.Fatal(err)
+	}
+	failWrite(t, l, "2026-12-03T1")
+	if err := l.Reserve("outlook"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := now.Format(time.RFC3339Nano)
+	if want := ts + " login\n" + ts + " recovered\n" + ts + " outlook\n"; string(b) != want {
+		t.Fatalf("ledger after in-process repair:\n%q\nwant\n%q", b, want)
+	}
+	torn := glob(t, path+".torn-*")
+	if len(torn) != 1 {
+		t.Fatalf("torn tail not archived: %v", torn)
+	}
+	if a, _ := os.ReadFile(torn[0]); string(a) != "2026-12-03T1" {
+		t.Fatalf("archive holds %q", a)
+	}
+	if used, _ := l.Used(); used != 3 {
+		t.Fatalf("used=%d, want 3 (login, recovered, outlook)", used)
+	}
+	if r := l.Repairs(); len(r) != 1 || r[0].Kind != RepairTornTail || r[0].Archive != torn[0] {
+		t.Fatalf("repairs %+v", r)
+	}
+}
+
+// In-process repair is the whole startup path, R6 included: a damaged
+// completed line is charged, the file as found archived and the ledger
+// rewritten before anything is appended.
+func TestLedgerReopenRepairsDamagedLines(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "ledger.log")
+	l, err := openLedger(path, 100, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.Reserve("login"); err != nil {
+		t.Fatal(err)
+	}
+	failWrite(t, l, "\x00\x00 garbage\n2026-12-03T1")
+	if err := l.Reserve("outlook"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := now.Format(time.RFC3339Nano)
+	if want := ts + " login\n" + ts + " recovered\n" + ts + " recovered\n" + ts + " outlook\n"; string(b) != want {
+		t.Fatalf("ledger after in-process repair:\n%q\nwant\n%q", b, want)
+	}
+	corrupt := glob(t, path+".corrupt-*")
+	if len(corrupt) != 1 {
+		t.Fatalf("file as found not archived: %v", corrupt)
+	}
+	r := l.Repairs()
+	if len(r) != 2 || r[0].Kind != RepairTornTail || r[1].Kind != RepairDamagedLine || r[1].Archive != corrupt[0] {
+		t.Fatalf("repairs %+v", r)
+	}
+	if used, _ := l.Used(); used != 4 {
+		t.Fatalf("used=%d, want 4", used)
 	}
 }
 

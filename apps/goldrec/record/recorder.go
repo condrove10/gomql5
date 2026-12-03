@@ -82,6 +82,10 @@ type Recorder struct {
 	st       Status
 	lastTick time.Time
 	term     termState
+
+	now         func() time.Time // the ledger outage clock; tests replace it
+	ledgerFails int              // consecutive polls refused by the request ledger
+	ledgerSince time.Time        // when the first of them was seen
 }
 
 // termState is what is known about the current EA connection: the hello's
@@ -127,6 +131,10 @@ type Status struct {
 	LastTickReceived     time.Time `json:"last_tick_received_at,omitempty"`
 	DroppedTicks         uint64    `json:"dropped_ticks"`
 	LastError            string    `json:"last_error,omitempty"`
+	// LedgerError is set while the request ledger refuses reservations
+	// (attempt status ledger_error: positioning sends nothing) and cleared
+	// when a poll reaches the ledger again.
+	LedgerError string `json:"ledger_error,omitempty"`
 }
 
 // New validates cfg.
@@ -173,7 +181,7 @@ func New(cfg Config) (*Recorder, error) {
 	}
 	var b [8]byte
 	rand.Read(b[:])
-	r := &Recorder{cfg: cfg, runID: time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(b[:4]), seq: map[string]uint64{}}
+	r := &Recorder{cfg: cfg, runID: time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(b[:4]), seq: map[string]uint64{}, now: time.Now}
 	r.st = Status{Schema: Schema, RunID: r.runID, StartedAt: time.Now().UTC(), SourceMode: cfg.SourceMode,
 		IntervalSeconds: cfg.Interval.Seconds(), AttemptsByStatus: map[string]uint64{}, BrokerSymbol: cfg.BrokerSymbol}
 	return r, nil
@@ -374,8 +382,17 @@ type SentimentRecord struct {
 	RawRef         string `json:"raw_ref,omitempty"`
 }
 
-// PollOnce runs one vendor round and records it. It returns an error only for
-// store failures.
+// A request ledger that keeps refusing reservations stops the recorder, so a
+// storage fault that in-process repair cannot fix reaches the supervisor
+// (goldrec exits 1). It stops at whichever comes first: maxLedgerFailedPolls
+// consecutive polls refused, or maxLedgerOutage since the first of them.
+const (
+	maxLedgerFailedPolls = 3
+	maxLedgerOutage      = 5 * time.Minute
+)
+
+// PollOnce runs one vendor round and records it. It returns an error for
+// store failures and for a request ledger that stayed unusable (trackLedger).
 func (r *Recorder) PollOnce(ctx context.Context) error {
 	atts, resp := r.cfg.Source.Fetch(ctx)
 	var lastID, lastRaw string
@@ -404,6 +421,9 @@ func (r *Recorder) PollOnce(ctx context.Context) error {
 				"budget_left", a.BudgetLeft)
 		}
 		lastID, lastRaw, last = id, rec.RawRef, a
+	}
+	if err := r.trackLedger(atts); err != nil {
+		return err
 	}
 	if resp == nil || last.Status != myfxbook.StatusOK {
 		return nil
@@ -468,6 +488,60 @@ func (r *Recorder) PollOnce(ctx context.Context) error {
 			"long_lots", deref(n.Supplied.LongVolume), "short_lots", deref(n.Supplied.ShortVolume),
 			"long_pos", deref(n.Supplied.LongPositions), "short_pos", deref(n.Supplied.ShortPositions),
 			"quality", n.Quality, "quarantined", n.Quarantined, "id", id)
+	}
+	return nil
+}
+
+// trackLedger follows the request ledger through a poll's attempts: the first
+// poll it refuses writes a ledger_error event and sets status.ledger_error;
+// the first poll that reaches it again writes ledger_recovered and clears the
+// field. The ledger itself retries its repair on every reservation, so this
+// only decides when to give up (maxLedgerFailedPolls, maxLedgerOutage).
+// Attempts that never reach the ledger (login_throttled, no_credentials)
+// change nothing.
+func (r *Recorder) trackLedger(atts []myfxbook.Attempt) error {
+	var failed, reached bool
+	var msg string
+	for _, a := range atts {
+		switch a.Status {
+		case myfxbook.StatusLedger:
+			failed, msg = true, a.Message
+		case myfxbook.StatusLoginThrottled, myfxbook.StatusNoCredentials:
+		default:
+			reached = true
+		}
+	}
+	if !failed && !reached {
+		return nil
+	}
+	now := r.now().UTC()
+	r.mu.Lock()
+	prev, since := r.ledgerFails, r.ledgerSince
+	if failed {
+		if prev == 0 {
+			since = now
+		}
+		r.ledgerFails, r.ledgerSince, r.st.LedgerError = prev+1, since, msg
+	} else {
+		r.ledgerFails, r.ledgerSince, r.st.LedgerError = 0, time.Time{}, ""
+	}
+	fails := r.ledgerFails
+	r.mu.Unlock()
+	switch {
+	case failed && prev == 0:
+		if err := r.event("ledger_error", "message", msg); err != nil {
+			return err
+		}
+	case !failed && prev > 0:
+		if err := r.event("ledger_recovered", "failed_polls", prev, "since", since); err != nil {
+			return err
+		}
+		r.cfg.Log.Info("request ledger recovered", "failed_polls", prev, "since", since)
+	}
+	if failed {
+		if out := now.Sub(since); fails >= maxLedgerFailedPolls || out >= maxLedgerOutage {
+			return fmt.Errorf("record: request ledger unusable for %d polls over %s: %s", fails, out.Round(time.Millisecond), msg)
+		}
 	}
 	return nil
 }
