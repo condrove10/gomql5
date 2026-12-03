@@ -667,7 +667,10 @@ func (r *Recorder) serveTerminal(ctx context.Context, term *mt5.Terminal) (serve
 				return fmt.Errorf("record: prices: %w", err)
 			}
 			n++
-			quietSince = now
+			// The quiet clock runs on consumption, not receipt: a tick queued
+			// during a resync was received before it ended, and rewinding to
+			// that would fire the next no_ticks resync early.
+			quietSince = time.Now()
 			r.mu.Lock()
 			r.st.Ticks++
 			r.st.LastTickReceived = now

@@ -38,8 +38,10 @@ Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on 
 | R2 | Sweep changed symbols | `.claude/sweeps/<area>.md` | gopls index non-empty | cheap | Done (4 Go areas indexed; shell via shellcheck + git grep) |
 | R3 | Review + claim parity C1-C12 | squashed diff 536ec8f..015768c | 2 skeptics per finding; mutation per claim | top | Done: 7 fixes (R1-R7), 11 nits, C10/C12 partial |
 | R4 | Gate on CODEX tree | vet, test -race, shell tests, e2e, goldrec-e2e | logs in `.claude/outputs/` | top | Done: check PASS, e2e PASS, goldrec-e2e PASS, shell 1 regression (R1) |
-| R5 | Fix R1-R4 (+R5-R7, nits per decision) | see codex-review.md | test fails first, then passes | top | Waiting for user |
-| R6 | Merge into local `e2e/live-hardening`; target after that | - | full gate | top | Waiting for user |
+| R5 | Fix R1-R4 (patches, workflow wf_85e5a255-ef1) | see codex-review.md | test fails first, then passes; independent re-check | top/cheap | Running |
+| R5b | R5/R6 scenario write-ups | `.claude/outputs/R5-scenario.md`, `R6-scenario.md` | real reproductions | top | Running |
+| R5c | R7 + nits on staging | `.claude/outputs/patches/` | test fails first; Opus re-check | per task | Running |
+| R6 | Merge into local `e2e/live-hardening`, create local `main` | - | full gate + goldrec-e2e | top | Waiting for R5 |
 | Open | Myfxbook (no credentials), `examples/basic -trade` (needs the master password) | `docs/ROADMAP.md` | Not run | - | Not started |
 
 ## Decisions
@@ -61,6 +63,10 @@ Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on 
 | 2026-12-02 | Strip CRLF from CODEX files; keep base `servers.dat.verified` | Repo is LF; zip binary was LF->CRLF corrupted | User (LF), agent (binary) |
 | 2026-12-02 | Findings written up only; fixes and merge to `e2e/live-hardening` decided later; no `main` exists | User | User |
 | 2026-12-02 | Run e2e + goldrec-e2e (EURUSD) in addition to vet/race/shell | User: "run" | User |
+| 2026-12-02 | Fix R1-R4 on `review/codex-session6`, then merge into local `e2e/live-hardening` | Answer 1 | User |
+| 2026-12-02 | R5/R6: repair (self-heal) preferred; scenario write-up with real examples first | Answer 2 | User |
+| 2026-12-02 | R7 + nits as patches on `staging/codex-nits` (own worktree), tested and reviewed, not merged | Answer 3 | User |
+| 2026-12-02 | Create local `main` at merged `e2e/live-hardening`; upstream handled later with the user | Answer 4 | User (tip choice: agent) |
 | 2026-12-02 | Commits use repo committer identity via `-c user.*` (no git identity configured) | Host has no global identity | Agent choice, reported |
 
 ## Assumptions
