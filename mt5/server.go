@@ -379,6 +379,10 @@ func (t *Terminal) pingLoop() {
 // A failed request returns *protocol.Error.
 // A timeout or cancellation after transmission does not prove the EA did not
 // execute the request; callers must reconcile the result before retrying.
+// Once a request starts transmitting, the write gets at least minWriteBudget
+// (1s) even if the context deadline is sooner, so Call can return up to about
+// 1s after a short deadline; a peer that does not accept the frame within that
+// time fails the connection.
 func (t *Terminal) Call(ctx context.Context, method string, params map[string]any, out any) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("mt5: %s: %w", method, err)

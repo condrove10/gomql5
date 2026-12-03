@@ -147,6 +147,14 @@ echo synthetic-eperm-secret >"$T/eperm/evidence.txt"
 echo 'package Eperm; BEGIN { *CORE::GLOBAL::close = sub (;*) { CORE::close($_[0]); $! = 1; return 0 } } 1;' >"$T/lib/Eperm.pm"
 SECRET_VAR_LIST=MT5_PASSWORD MT5_PASSWORD=synthetic-eperm-secret perl -I"$T/lib" -MEperm "$root/scripts/session-redact.pl" --scan "$T/eperm" >"$T/eperm-log" 2>&1
 rc=$?
-if [ "$rc" = 2 ]; then echo 'ok   EPERM scan failure exits 2, not the "redacted" code 1'
+if [ "$rc" = 2 ]; then echo 'ok   EPERM scan failure exits 2, not the "redacted" code 3'
 else echo "FAIL EPERM scan failure rc=$rc, want 2"; cat "$T/eperm-log"; fail=1; fi
+# "Found and redacted" has its own code, 3, which perl never uses for its own
+# failures (out of memory and other internal errors exit 1 or 255).
+mkdir "$T/found"
+echo 'token synthetic-found-secret here' >"$T/found/evidence.txt"
+SECRET_VAR_LIST=MT5_PASSWORD MT5_PASSWORD=synthetic-found-secret perl "$root/scripts/session-redact.pl" --scan "$T/found" >"$T/found-log" 2>&1
+rc=$?
+if [ "$rc" = 3 ] && ! grep -q synthetic-found-secret "$T/found/evidence.txt"; then echo 'ok   redacted evidence exits 3'
+else echo "FAIL redacted evidence scan rc=$rc, want 3 and the value gone"; cat "$T/found-log"; fail=1; fi
 exit "$fail"

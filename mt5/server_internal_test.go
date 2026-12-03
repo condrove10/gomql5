@@ -116,9 +116,11 @@ func TestCallDeadlineDuringSlowWriteKeepsConnection(t *testing.T) {
 	defer peer.Close()
 	term := newTerminal(srv, protocol.Hello{}, Config{RequestTimeout: time.Minute, PingInterval: -1, TickBuffer: 1})
 	defer term.Close()
-	ctx := lagCtx{context.Background(), time.Now().Add(20 * time.Millisecond)}
+	// The deadline leaves scheduling slack before the write starts; the peer
+	// reads after it has passed but well within minWriteBudget.
+	ctx := lagCtx{context.Background(), time.Now().Add(200 * time.Millisecond)}
 	go func() {
-		time.Sleep(100 * time.Millisecond) // the peer is slow, not stuck
+		time.Sleep(500 * time.Millisecond) // the peer is slow, not stuck
 		answer(peer)
 	}()
 	if err := term.Call(ctx, "ping", nil, nil); err != nil {

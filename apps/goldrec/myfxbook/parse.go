@@ -309,8 +309,9 @@ func Normalize(s RawSymbol) Normalized {
 }
 
 // Scaling avoids overflowing the denominator even when both finite inputs are
-// close to MaxFloat64. The scale is a power of two, so it is exact and the
-// share equals long/(long+short) whenever that does not overflow. Negative
+// close to MaxFloat64. The scale is a power of two, so it is exact unless the
+// smaller input underflows (it is below 2^-1022 times the larger); otherwise
+// the share equals long/(long+short) whenever that does not overflow. Negative
 // inputs remain separately flagged by Normalize.
 func safeShare(long, short float64) (float64, bool) {
 	m := math.Max(math.Abs(long), math.Abs(short))

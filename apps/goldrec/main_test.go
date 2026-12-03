@@ -49,7 +49,7 @@ func TestInvalidPollInterval(t *testing.T) {
 // The fatal error must reach the structured stdout log, so an operator who
 // keeps only stdout still sees why goldrec exited.
 func TestFatalErrorOnStdoutLog(t *testing.T) {
-	cmd := exec.Command(os.Args[0], "-source=replay", "-interval=0", "-listen=", "-out="+t.TempDir())
+	cmd := exec.Command(os.Args[0], "-source=replay", "-replay=myfxbook/testdata/synthetic-outlook-ok.json", "-interval=0", "-listen=", "-out="+t.TempDir())
 	cmd.Env = append(os.Environ(), "GOLDREC_TEST_RUN_MAIN=1")
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
