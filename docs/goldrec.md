@@ -36,9 +36,13 @@ One authenticated probe (login plus one outlook, then exit):
 MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… bin/goldrec -source api -once -out goldrec-probe
 ```
 
-The probe exits unsuccessfully if it cannot record a valid matching observation;
-its recorded attempts explain whether authentication, transport, quota, symbol
-selection or data quality prevented success.
+The probe exits unsuccessfully if it cannot record a valid matching observation.
+`attempts.jsonl` records each failed attempt with one of the non-`ok` statuses
+listed below (authentication, transport, quota, HTTP, parse and app errors). A
+response without the provider symbol still has status `ok`: the miss is a
+`symbol_absent` quality event in `events.jsonl`. A matching observation that
+can't be interpreted goes to `quarantine.jsonl`, and the probe line prints the
+count as `quarantined=`.
 
 No vendor access: synthetic fixtures, labelled `source_mode:"replay"`:
 
@@ -127,6 +131,11 @@ Quality flags:
 * `zero_denominator:volume|positions`
 * `total_mismatch`: `totalPositions` differs from long + short
 * `percentage_sum_off`: the sum is more than 1 away from 100
+* `overflow:sum_positions`: `longPositions` + `shortPositions` does not fit in
+  int64, so `derived.sum_positions` is null
+* `overflow:percentage_sum`: the percentage sum is not finite, so
+  `derived.percentage_sum` is null (an infinite sum also raises
+  `percentage_sum_off`)
 
 Inspect the data with any JSON tool. For example:
 
