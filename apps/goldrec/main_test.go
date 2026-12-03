@@ -32,12 +32,36 @@ func TestInvalidPollInterval(t *testing.T) {
 	for _, source := range []string{"api", "replay"} {
 		for _, interval := range []string{"0", "-1s"} {
 			t.Run(source+"/"+interval, func(t *testing.T) {
-				out, rc := goldrecProcess(t, "-source="+source, "-interval="+interval, "-listen=", "-out="+t.TempDir())
+				args := []string{"-source=" + source, "-interval=" + interval, "-listen=", "-out=" + t.TempDir()}
+				if source == "replay" {
+					// A real fixture, so the only reason to exit 1 is the interval.
+					args = append(args, "-replay=myfxbook/testdata/synthetic-outlook-ok.json")
+				}
+				out, rc := goldrecProcess(t, args...)
 				if rc != 1 || !strings.Contains(string(out), "-interval must be positive") || strings.Contains(string(out), "panic:") {
 					t.Fatalf("rc=%d output=%s", rc, out)
 				}
 			})
 		}
+	}
+}
+
+// The fatal error must reach the structured stdout log, so an operator who
+// keeps only stdout still sees why goldrec exited.
+func TestFatalErrorOnStdoutLog(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-source=replay", "-interval=0", "-listen=", "-out="+t.TempDir())
+	cmd.Env = append(os.Environ(), "GOLDREC_TEST_RUN_MAIN=1")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		t.Fatalf("err=%v, want exit 1", err)
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, `msg="goldrec failed"`) ||
+		!strings.Contains(out, "-interval must be positive") {
+		t.Fatalf("fatal error missing from stdout log\nstdout=%s\nstderr=%s", out, stderr.String())
 	}
 }
 
