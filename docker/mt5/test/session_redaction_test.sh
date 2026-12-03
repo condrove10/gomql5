@@ -31,6 +31,11 @@ for d in session-out/*; do
         print "$part\n";
       }' | tee -a "$d/proxy-evidence.txt"
   done
+  # Build outputs and terminal state that the bundle excludes may contain any
+  # byte sequence; they must not block the scan.
+  mkdir -p "$d/e2e-goldrec/state"
+  printf '\000%s\000' "$HTTPS_PROXY" >"$d/e2e-goldrec/goldrec"
+  printf '\000%s\000' "$HTTPS_PROXY" >"$d/e2e-goldrec/state/servers.dat"
 done
 EOF
 printf '#!/bin/sh\necho fake-docker\nexit 0\n' >"$T/bin/docker"
@@ -69,4 +74,31 @@ if SECRET_VAR_LIST=MT5_PASSWORD MT5_PASSWORD=synthetic-binary-secret perl "$root
 elif cmp -s "$T/binary/evidence.bin" <(printf '\000synthetic-binary-secret\000'); then
   echo 'ok   matching binary evidence is rejected without corruption'
 else echo 'FAIL matching binary evidence was modified'; fail=1; fi
+# Excluded paths are skipped, while a matching binary that is bundled still
+# blocks the scan.
+mkdir -p "$T/excluded/e2e-goldrec"
+printf '\000synthetic-binary-secret\000' >"$T/excluded/e2e-goldrec/goldrec"
+if SECRET_VAR_LIST=MT5_PASSWORD MT5_PASSWORD=synthetic-binary-secret perl "$root/scripts/session-redact.pl" --scan "$T/excluded" --exclude '*/goldrec' >"$T/excluded-log" 2>&1; then
+  echo 'ok   excluded binary evidence does not block the scan'
+else echo 'FAIL excluded binary evidence blocked the scan'; cat "$T/excluded-log"; fail=1; fi
+cp "$T/excluded/e2e-goldrec/goldrec" "$T/excluded/e2e-goldrec/bundled.bin"
+if SECRET_VAR_LIST=MT5_PASSWORD MT5_PASSWORD=synthetic-binary-secret perl "$root/scripts/session-redact.pl" --scan "$T/excluded" --exclude '*/goldrec' >"$T/excluded-log" 2>&1; then
+  echo 'FAIL bundled binary secret was accepted next to an excluded one'; fail=1
+else echo 'ok   bundled binary evidence is still rejected'; fi
+# One- and two-character proxy credentials would match ordinary text; they are
+# not redacted on their own, and the redactor says so without printing them.
+text=$(printf 'go: go version go1.24 linux/amd64\nupload complete\n')
+out=$(printf '%s\n' "$text" | SECRET_VAR_LIST=HTTPS_PROXY HTTPS_PROXY='http://u:pw@corp.invalid:3128' perl "$root/scripts/session-redact.pl" 2>"$T/short-err")
+if [ "$out" = "$text" ]; then echo 'ok   short proxy credential parts leave ordinary text intact'
+else echo 'FAIL short proxy credential parts destroyed ordinary text:'; printf '%s\n' "$out"; fail=1; fi
+if grep -q 'HTTPS_PROXY' "$T/short-err"; then echo 'ok   short proxy credential parts are reported'
+else echo 'FAIL short proxy credential parts were not reported'; fail=1; fi
+out=$(echo 'proxy http://u:pw@corp.invalid:3128 user u:pw' | SECRET_VAR_LIST=HTTPS_PROXY HTTPS_PROXY='http://u:pw@corp.invalid:3128' perl "$root/scripts/session-redact.pl" 2>/dev/null)
+if [ "$out" = 'proxy [REDACTED] user [REDACTED]' ]; then echo 'ok   full URL and userinfo with short parts are still redacted'
+else echo "FAIL full URL or userinfo with short parts not redacted: $out"; fail=1; fi
+mkdir "$T/short"
+printf '\211PNG\000up\000' >"$T/short/shot.png"
+if SECRET_VAR_LIST=HTTPS_PROXY HTTPS_PROXY='http://u:pw@corp.invalid:3128' perl "$root/scripts/session-redact.pl" --scan "$T/short" >"$T/short-log" 2>&1; then
+  echo 'ok   short proxy credential parts do not block binary evidence'
+else echo 'FAIL short proxy credential parts blocked binary evidence'; cat "$T/short-log"; fail=1; fi
 exit "$fail"

@@ -38,6 +38,11 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+# The log filter below runs as a pipeline; without it the session dies with rc 141.
+if [ ! -r "$ROOT/scripts/session-redact.pl" ]; then
+  echo "FAIL reason=redactor_missing: $ROOT/scripts/session-redact.pl is not readable; nothing ran" >&2
+  exit 18
+fi
 
 E2E_ENV="${E2E_ENV:-.env}"
 # C13: lint before sourcing, so no unsafe line in the file ever runs (rc 11)
@@ -242,7 +247,14 @@ done
 
 # --- bundle --------------------------------------------------------------------
 leak=0; redaction_failed=0
-perl "$ROOT/scripts/session-redact.pl" --scan "$OUT"
+# Build outputs and terminal state stay out of the bundle. The scan skips the
+# same paths, so a binary that is never bundled cannot block it.
+BUNDLE_EXCLUDES=('*/goldrec' '*/basic' '*/state')
+scan_excludes=(); tar_excludes=()
+for p in "${BUNDLE_EXCLUDES[@]}"; do
+  scan_excludes+=(--exclude "$p"); tar_excludes+=(--exclude="$TS/$p")
+done
+perl "$ROOT/scripts/session-redact.pl" --scan "$OUT" "${scan_excludes[@]}"
 scan_rc=$?
 case $scan_rc in
   0) ;;
@@ -269,6 +281,6 @@ rc=0; [ $fails = 0 ] && [ $redaction_failed = 0 ] || rc=1
 exec 1>&- 2>&-
 wait "$LOGGER_PID" 2>/dev/null || true # bash >= 5.1 waits for the process substitution
 if [ "$redaction_failed" = 0 ]; then
-  tar -C "$ROOT/session-out" --exclude="$TS/*/goldrec" --exclude="$TS/*/basic" --exclude="$TS/*/state" -czf "$OUT.tar.gz" "$TS" 2>/dev/null || rc=1
+  tar -C "$ROOT/session-out" "${tar_excludes[@]}" -czf "$OUT.tar.gz" "$TS" 2>/dev/null || rc=1
 fi
 exit $rc
