@@ -279,6 +279,32 @@ func TestFetchStatuses(t *testing.T) {
 	}
 }
 
+// A ledger that cannot write is ledger_error, not budget_exhausted; nothing is
+// sent, the refused login does not start the MinRelogin wait, and the next
+// poll heals the ledger and logs in (portable twin of the RLIMIT tests).
+func TestFetchReportsLedgerErrorNotBudget(t *testing.T) {
+	ok := string(load(t, "synthetic-outlook-ok.json"))
+	v := &fakeVendor{outlook: func(int) (int, string) { return 200, ok }}
+	srv := httptest.NewServer(v)
+	defer srv.Close()
+	l, err := OpenLedger(filepath.Join(t.TempDir(), "ledger.log"), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	c := &Client{BaseURL: srv.URL + "/api", Email: "a@b.c", Password: "pa ss&word", Ledger: l}
+	l.f.Close() // the next write fails
+	atts, resp := c.Fetch(context.Background())
+	if len(atts) != 1 || atts[0].Status != StatusLedger || resp != nil || v.logins != 0 ||
+		!strings.Contains(atts[0].Message, "ledger write") {
+		t.Fatalf("faulted poll: %+v, %d logins sent", atts, v.logins)
+	}
+	atts, _ = c.Fetch(context.Background())
+	if len(atts) != 2 || atts[0].Status != StatusOK || atts[1].Status != StatusOK || v.logins != 1 {
+		t.Fatalf("poll after the fault: %+v, %d logins sent", atts, v.logins)
+	}
+}
+
 func TestBudgetStopsRequestsAndSurvivesRestart(t *testing.T) {
 	ok := string(load(t, "synthetic-outlook-ok.json"))
 	v := &fakeVendor{outlook: func(int) (int, string) { return 200, ok }}

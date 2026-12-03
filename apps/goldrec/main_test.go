@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func goldrecProcess(t *testing.T, args ...string) ([]byte, int) {
@@ -158,5 +159,31 @@ func TestCheckLiveFlag(t *testing.T) {
 				t.Fatalf("rc %d, output %q; want rc %d, one reason=%s line", rc, out, c.rc, c.reason)
 			}
 		})
+	}
+}
+
+// A damaged ledger line no longer stops goldrec: the repair is logged once,
+// with its archive, and the next start finds a clean ledger.
+func TestLedgerRepairLoggedOnce(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ledger.log")
+	now := time.Now().UTC()
+	merged := now.Add(-2 * time.Minute).Format(time.RFC3339Nano)[:15] + now.Add(-time.Minute).Format(time.RFC3339Nano) + " login\n"
+	in := now.Add(-3*time.Minute).Format(time.RFC3339Nano) + " login\n" + merged + now.Add(-30*time.Second).Format(time.RFC3339Nano) + " login\n"
+	if err := os.WriteFile(path, []byte(in), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-source=api", "-once", "-listen=", "-out=" + dir}
+	out, rc := goldrecProcess(t, args...)
+	archives, _ := filepath.Glob(path + ".corrupt-*")
+	if rc != 1 || strings.Contains(string(out), "open ledger") || len(archives) != 1 ||
+		strings.Count(string(out), `level=WARN msg="ledger repaired`) != 1 ||
+		!strings.Contains(string(out), "kind=damaged_line line=2 bytes="+fmt.Sprint(len(merged))) ||
+		!strings.Contains(string(out), "archive="+archives[0]) {
+		t.Fatalf("first start: rc=%d archives=%v output=%s", rc, archives, out)
+	}
+	out, rc = goldrecProcess(t, args...)
+	if rc != 1 || strings.Contains(string(out), "ledger repaired") {
+		t.Fatalf("second start: rc=%d output=%s", rc, out)
 	}
 }

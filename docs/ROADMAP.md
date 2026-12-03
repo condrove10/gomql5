@@ -75,6 +75,37 @@ Session 6 (review hardening):
   and were unavailable; Docker/MetaEditor and authenticated sources were not
   run. No live broker or Myfxbook claim follows from these tests.
 
+Session 7 (ledger repair, R6):
+
+* The ledger no longer rejects corrupted completed entries (Session 6). A
+  damaged completed line, including a merged line left by a pre-Session-6
+  binary, is charged conservatively (at least once and never earlier than it
+  was sent), the file as found is archived to `ledger.log.corrupt-*`, the
+  ledger is rewritten atomically and a WARN is logged once. Torn tails are
+  still archived (`.torn-*`) and are now logged too. Read errors still stop
+  startup. Details: `docs/goldrec.md` §3 (Budget).
+* Verified with `go vet ./...`, `go test -race -count=1 ./apps/goldrec/...`
+  and a 30 s `FuzzLedgerFile` run on Linux/Go 1.26.5. No Docker or e2e run
+  (Go-only change).
+
+Session 7 (ledger write failures, R5):
+
+* A failed ledger write or fsync at runtime used to latch for the life of the
+  process and was recorded as `budget_exhausted`, so positioning stopped
+  silently until a manual restart. It is now attempt status `ledger_error`
+  (`myfxbook.ErrLedger`). The next reservation reopens the ledger and runs the
+  startup repair (torn tail archived and charged, R6 damage handling), never
+  appending before the repair succeeds. `ledger_error`/`ledger_recovered`
+  events and `status.json` `ledger_error` show it. The recorder stops (exit 1)
+  after 3 consecutive refused polls or 5 minutes, whichever comes first. A
+  refused login no longer starts the re-login wait. Details: `docs/goldrec.md`
+  §3 (Budget).
+* Verified with `go vet ./...`, `go test -race -count=1 ./...` (including real
+  torn writes through `RLIMIT_FSIZE` on Linux) on Linux/Go 1.26.5. No Docker
+  or e2e run (Go-only change). Not reproduced: `ENOSPC` and an `fsync` `EIO`
+  (no root); after a failed fsync the reload reads the page cache, which can
+  only drop a phantom charge, never a sent request.
+
 ## Open items, in priority order
 
 0. **goldrec go-live.** The live-tick part is **done** (FTMO-Demo,

@@ -103,6 +103,10 @@ func run(log *slog.Logger) (runErr error) {
 			return fmt.Errorf("open ledger: %w", err)
 		}
 		defer func() { runErr = errors.Join(runErr, l.Close()) }()
+		for _, r := range l.Repairs() {
+			log.Warn("ledger repaired: damaged bytes archived and charged conservatively", "path", lp, "kind", r.Kind, "line", r.Line,
+				"bytes", r.Bytes, "charged", r.Charged, "charged_at", r.At.Format(time.RFC3339Nano), "archive", r.Archive)
+		}
 		perDay := int(24 * time.Hour / *interval)
 		used, left := l.Used()
 		log.Info("request budget", "budget_24h", *budget, "used_24h", used, "remaining", left,

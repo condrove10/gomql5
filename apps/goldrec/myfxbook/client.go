@@ -20,13 +20,14 @@ const DefaultBaseURL = "https://www.myfxbook.com/api"
 // Attempt statuses. Each request to the vendor produces exactly one Attempt.
 const (
 	StatusOK             = "ok"
-	StatusTransport      = "transport_error" // no HTTP response (DNS, TLS, timeout, reset)
-	StatusHTTP           = "http_error"      // non-2xx (e.g. a Cloudflare 403 challenge)
-	StatusParse          = "parse_error"     // 2xx, but not a decodable envelope
-	StatusApp            = "app_error"       // {"error":true,...} other than an invalid session
-	StatusSession        = "session_invalid" // {"error":true,"message":"Invalid session."}
-	StatusBudget         = "budget_exhausted"
-	StatusLoginThrottled = "login_throttled" // a re-login was due but MinRelogin had not elapsed
+	StatusTransport      = "transport_error"  // no HTTP response (DNS, TLS, timeout, reset)
+	StatusHTTP           = "http_error"       // non-2xx (e.g. a Cloudflare 403 challenge)
+	StatusParse          = "parse_error"      // 2xx, but not a decodable envelope
+	StatusApp            = "app_error"        // {"error":true,...} other than an invalid session
+	StatusSession        = "session_invalid"  // {"error":true,"message":"Invalid session."}
+	StatusBudget         = "budget_exhausted" // the 24 h allowance is used up: nothing was sent
+	StatusLedger         = "ledger_error"     // the ledger could not record the reservation (ErrLedger): nothing was sent
+	StatusLoginThrottled = "login_throttled"  // a re-login was due but MinRelogin had not elapsed
 	StatusNoCredentials  = "no_credentials"
 )
 
@@ -149,6 +150,13 @@ func (c *Client) loginOnce(ctx context.Context) Attempt {
 	c.lastLogin = now
 	c.mu.Unlock()
 	a, r := c.get(ctx, "login", "login.json", url.Values{"email": {c.Email}, "password": {c.Password}})
+	if a.Status == StatusLedger {
+		// Nothing was sent, so this is not a login for MinRelogin: the next
+		// poll may log in as soon as the ledger works again.
+		c.mu.Lock()
+		c.lastLogin = last
+		c.mu.Unlock()
+	}
 	a.Body, a.BodySHA256 = nil, "" // the login body holds the session: never archive it
 	if a.Status == StatusOK {
 		s := r.Session
@@ -182,7 +190,10 @@ func (c *Client) get(ctx context.Context, method, path string, q url.Values) (At
 	}
 	if c.Ledger != nil {
 		if err := c.Ledger.Reserve(method); err != nil {
-			a.Status, a.Message = StatusBudget, err.Error()
+			a.Status, a.Message = StatusLedger, err.Error()
+			if errors.Is(err, ErrBudget) {
+				a.Status = StatusBudget
+			}
 			finish()
 			return a, nil
 		}
