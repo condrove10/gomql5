@@ -24,6 +24,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -35,6 +36,46 @@ import (
 
 	"github.com/condrove10/gomql5/tools/fakenats/natsfake"
 )
+
+// The EA's deadlines and poll period that scenario a's trickling has to fit
+// (TestEAConstants pins them to mql5/):
+const (
+	// Ws.mqh WS_HANDSHAKE_MS: from the TCP connect to the end of the 101 head.
+	eaWSHandshake = 5 * time.Second
+	// Nats.mqh NATS_TIMEOUT_MS: per step, INFO after the upgrade (or the TCP
+	// connect), then PONG after CONNECT.
+	eaNATSStep = 5 * time.Second
+	// GoBridge.mq5 InpTimerMs: the EA reads at most once per period, so a
+	// trickle gap above it puts each byte in a read of its own.
+	eaTimer = 10 * time.Millisecond
+	// A trickled step may use this share of the EA deadline that bounds it.
+	trickleBudget = 0.6
+)
+
+// upgradeHeadLen is the length of every 101 head (the Accept value is
+// always 28 characters).
+var upgradeHeadLen = len(natsfake.SwitchingProtocols("dGhlIHNhbXBsZSBub25jZQ=="))
+
+// headGap is the gap for trickling the 101 head: gap, cut down so that the
+// whole head takes at most trickleBudget of WS_HANDSHAKE_MS.
+func headGap(gap time.Duration) time.Duration {
+	return min(gap, time.Duration(trickleBudget*float64(eaWSHandshake))/time.Duration(upgradeHeadLen))
+}
+
+// checkGap rejects a -gap that would not split the bytes across the EA's
+// reads, or under which the trickled INFO (scenario a, framed short INFO)
+// would not fit in trickleBudget of NATS_TIMEOUT_MS.
+func checkGap(gap time.Duration) error {
+	if gap <= eaTimer {
+		return fmt.Errorf("-gap %s: must be longer than the EA's poll period (InpTimerMs %s)", gap, eaTimer)
+	}
+	info := len(natsfake.Frame(true, natsfake.OpBinary, natsfake.InfoShort(1<<20)))
+	if limit := time.Duration(trickleBudget * float64(eaNATSStep)); time.Duration(info)*gap > limit {
+		return fmt.Errorf("-gap %s: the %d-byte trickled INFO would take %s, more than %s of the EA's NATS_TIMEOUT_MS %s",
+			gap, info, time.Duration(info)*gap, limit, eaNATSStep)
+	}
+	return nil
+}
 
 type config struct {
 	tcp, ws       string
@@ -156,7 +197,9 @@ func run(args []string, stdout io.Writer) int {
 	fs.StringVar(&cfg.pass, "pass", "", "password the EA must send in CONNECT (FAKENATS_PASS if empty)")
 	fs.StringVar(&cfg.only, "only", "", "comma-separated scenario ids (default: all, in the fixed order g,c,b,a,e,d,f,h)")
 	fs.StringVar(&cfg.out, "out", "", "directory for results.json and events.log")
-	fs.DurationVar(&cfg.gap, "gap", 30*time.Millisecond, "pause after each trickled byte (longer than the EA's timer period)")
+	fs.DurationVar(&cfg.gap, "gap", 30*time.Millisecond, "pause after each trickled byte (scenario a): above the EA's InpTimerMs (10ms); "+
+		"the framed INFO (59 bytes) must fit in 60% of NATS_TIMEOUT_MS (5s), so at most 50ms; "+
+		"the 101 head (129 bytes) uses a shorter gap if needed to fit in 60% of WS_HANDSHAKE_MS (5s)")
 	fs.DurationVar(&cfg.step, "step", 15*time.Second, "deadline for one step")
 	fs.DurationVar(&cfg.first, "first", 10*time.Minute, "deadline for the EA's first connection (terminal start, allow-list)")
 	fs.DurationVar(&cfg.settle, "settle", 3*time.Minute, "after the EA's first connection, how long setup waits for one complete handshake")
@@ -169,6 +212,10 @@ func run(args []string, stdout io.Writer) int {
 		cfg.pass = os.Getenv("FAKENATS_PASS")
 	}
 	cfg.reconnectWait = cfg.reconnect + 3*cfg.step
+	if err := checkGap(cfg.gap); err != nil {
+		fmt.Fprintln(os.Stderr, "fakenats:", err)
+		return 2
+	}
 	todo, err := pick(cfg.only)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fakenats:", err)
@@ -191,61 +238,17 @@ func run(args []string, stdout io.Writer) int {
 	fmt.Fprintf(stdout, "fakenats: tcp %s, ws %s, node %q, scenarios %s; waiting up to %s for the EA\n",
 		srv.TCPAddr(), srv.WSAddr(), cfg.node, ids(todo), cfg.first)
 
-	// The first complete handshake proves the EA is up. It is held for a
-	// few heartbeats, so that the container's allow-list helper sees an
-	// established connection and stops clicking. While that helper confirms
-	// the allow-list, the terminal can invalidate a socket the EA has just
-	// opened (error 5270), so failed handshakes are retried for -settle after
-	// the first connection; each failure is noted.
 	ctx := context.Background()
-	setup := &result{ID: "setup", Title: "first connection from the EA", Start: time.Now().UTC()}
-	r.mu.Lock()
-	r.cur = setup
-	r.mu.Unlock()
-	fctx, cancel := context.WithTimeout(ctx, cfg.first)
-	defer cancel()
-	for n := 0; ; n++ {
-		c, err := srv.Next(fctx)
-		if err != nil {
-			if n == 0 {
-				fmt.Fprintf(stdout, "FAIL setup: no connection from the EA within %s\n", cfg.first)
-				setup.Error, setup.End = "no connection from the EA", time.Now().UTC()
-				writeResults(cfg.out, []result{*setup})
-				return 1
-			}
-			break // setup.Error holds the last handshake failure
-		}
-		if n == 0 {
-			fmt.Fprintf(stdout, "fakenats: first connection from the EA (%s) at %s\n", c.Transport, c.Opened.Format("15:04:05.000"))
-			var settle context.CancelFunc
-			fctx, settle = context.WithTimeout(fctx, cfg.settle)
-			defer settle()
-		}
-		r.track(c)
-		s, err := r.handshake(ctx, c, 0, 0)
-		if err == nil {
-			err = r.quiet(ctx, s, 3)
-		}
-		c.Close()
-		r.conns = nil
-		setup.Error = errString(err)
-		if err == nil {
-			break
-		}
-		r.notef("connection %d: %v; waiting for another", c.ID, err)
-	}
-	r.flushTrace("setup")
-	setup.End = time.Now().UTC()
-	results := []result{}
+	setup := r.setup(ctx)
+	results := []result{*setup}
 	fails := 0
-	if setup.Error != "" {
+	switch {
+	case setup.Error == "no connection from the EA":
+		writeResults(cfg.out, results)
+		return 1
+	case !setup.OK:
 		fails++
-		fmt.Fprintf(stdout, "FAIL setup: %s\n", setup.Error)
-	} else {
-		setup.OK = true
-		fmt.Fprintf(stdout, "ok   setup: %s\n", setup.Title)
 	}
-	results = append(results, *setup)
 
 	for _, sc := range todo {
 		res := &result{ID: sc.id, Title: sc.title, Start: time.Now().UTC()}
@@ -278,6 +281,67 @@ func run(args []string, stdout io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "fakenats: all %d scenarios ok\n", len(todo))
 	return 0
+}
+
+// setup waits for the EA's first connection and one complete handshake.
+// The first complete handshake proves the EA is up. It is held for a few
+// heartbeats, so that the container's allow-list helper sees an established
+// connection and stops clicking. While that helper confirms the allow-list,
+// the terminal can invalidate a socket the EA has just opened (error 5270),
+// so a handshake that fails because the connection ended or a step timed out
+// is retried for -settle after the first connection; each failure is noted.
+// A contract violation (natsfake.ErrContract) is never retried: it fails
+// setup at once.
+func (r *runner) setup(ctx context.Context) *result {
+	cfg, stdout := r.cfg, r.out
+	setup := &result{ID: "setup", Title: "first connection from the EA", Start: time.Now().UTC()}
+	r.mu.Lock()
+	r.cur = setup
+	r.mu.Unlock()
+	fctx, cancel := context.WithTimeout(ctx, cfg.first)
+	defer cancel()
+	for n := 0; ; n++ {
+		c, err := r.srv.Next(fctx)
+		if err != nil {
+			if n == 0 {
+				fmt.Fprintf(stdout, "FAIL setup: no connection from the EA within %s\n", cfg.first)
+				setup.Error, setup.End = "no connection from the EA", time.Now().UTC()
+				return setup
+			}
+			break // setup.Error holds the last handshake failure
+		}
+		if n == 0 {
+			fmt.Fprintf(stdout, "fakenats: first connection from the EA (%s) at %s\n", c.Transport, c.Opened.Format("15:04:05.000"))
+			var settle context.CancelFunc
+			fctx, settle = context.WithTimeout(fctx, cfg.settle)
+			defer settle()
+		}
+		r.track(c)
+		s, err := r.handshake(ctx, c, 0, 0)
+		if err == nil {
+			err = r.quiet(ctx, s, 3)
+		}
+		c.Close()
+		r.conns = nil
+		setup.Error = errString(err)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, natsfake.ErrContract) {
+			setup.Error = fmt.Sprintf("connection %d: %v (a contract violation: not retried)", c.ID, err)
+			break
+		}
+		r.notef("connection %d: %v; waiting for another", c.ID, err)
+	}
+	r.flushTrace("setup")
+	setup.End = time.Now().UTC()
+	if setup.Error != "" {
+		fmt.Fprintf(stdout, "FAIL setup: %s\n", setup.Error)
+	} else {
+		setup.OK = true
+		fmt.Fprintf(stdout, "ok   setup: %s\n", setup.Title)
+	}
+	return setup
 }
 
 func pick(only string) ([]scenario, error) {

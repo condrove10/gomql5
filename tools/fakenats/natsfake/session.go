@@ -47,6 +47,25 @@ func RPCSubject(node string) string { return "gomql5." + node + ".rpc" }
 // ErrClosed is returned when the connection ends while a step waits.
 var ErrClosed = errors.New("connection closed")
 
+// ErrContract marks an error that is the EA's fault: it broke
+// docs/protocol.md, the NATS client protocol or RFC 6455 (bad CONNECT or
+// hello, hello before its SUBs, a publish nobody asked for, an oversized PUB,
+// a frame the server rejects). Test with errors.Is(err, ErrContract). A
+// connection that ended or a deadline is not one: whoever retries a
+// connection (setup) may retry those, never these.
+var ErrContract = errors.New("contract violation")
+
+type contractError struct{ err error }
+
+func (e contractError) Error() string        { return e.err.Error() }
+func (e contractError) Unwrap() error        { return e.err }
+func (e contractError) Is(target error) bool { return target == ErrContract }
+
+// Contractf is an error that errors.Is reports as ErrContract.
+func Contractf(format string, args ...any) error {
+	return contractError{fmt.Errorf(format, args...)}
+}
+
 var sessionRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // Session is one EA connection as seen by a scenario: the events read so
@@ -82,7 +101,7 @@ func (s *Session) Next(ctx context.Context) (Event, error) {
 		s.Seen = append(s.Seen, e)
 		switch e.Kind {
 		case KindError:
-			return e, fmt.Errorf("protocol error from the EA: %s", e.Err)
+			return e, Contractf("protocol error from the EA: %s", e.Err)
 		case KindClosed:
 			return e, fmt.Errorf("%w (%s)", ErrClosed, e.Err)
 		}
@@ -101,7 +120,7 @@ func (s *Session) Until(ctx context.Context, what string, pred func(Event) bool)
 			return e, fmt.Errorf("waiting for %s: %w", what, err)
 		}
 		if e.Kind == KindPub && e.Err != "" {
-			return e, fmt.Errorf("waiting for %s: %s (subject %s)", what, e.Err, e.Subject)
+			return e, Contractf("waiting for %s: %s (subject %s)", what, e.Err, e.Subject)
 		}
 		if pred(e) {
 			return e, nil
@@ -141,7 +160,7 @@ func Handshake(ctx context.Context, c *Conn, o Opts) (*Session, error) {
 		return s, err
 	}
 	if err := json.Unmarshal(e.Data, &s.Connect); err != nil {
-		return s, fmt.Errorf("CONNECT is not JSON: %v (%q)", err, e.Data)
+		return s, Contractf("CONNECT is not JSON: %v (%q)", err, e.Data)
 	}
 	if err := CheckConnect(s.Connect, o.User, o.Pass); err != nil {
 		return s, err
@@ -166,17 +185,17 @@ func Handshake(ctx context.Context, c *Conn, o Opts) (*Session, error) {
 			s.DiscSid = e.Sid
 		case e.Kind == KindPub && e.Subject == SubjHello:
 			if s.RPCSid == "" || s.DiscSid == "" {
-				return s, errors.New("hello published before both SUBs")
+				return s, Contractf("hello published before both SUBs")
 			}
 			if err := json.Unmarshal(e.Data, &s.Hello); err != nil {
-				return s, fmt.Errorf("hello is not JSON: %v (%q)", err, e.Data)
+				return s, Contractf("hello is not JSON: %v (%q)", err, e.Data)
 			}
 			s.HelloSize = e.Size
 			if err := CheckHello(s.Hello, o.Node, c.Transport); err != nil {
 				return s, err
 			}
 		default:
-			return s, fmt.Errorf("unexpected %s before the first hello", e)
+			return s, Contractf("unexpected %s before the first hello", e)
 		}
 	}
 	c.SetAutoPong(true)
@@ -196,7 +215,7 @@ func CheckConnect(m map[string]any, user, pass string) error {
 		}
 	}
 	if len(bad) > 0 {
-		return errors.New("CONNECT: " + strings.Join(bad, ", "))
+		return Contractf("CONNECT: %s", strings.Join(bad, ", "))
 	}
 	return nil
 }
@@ -220,7 +239,7 @@ func CheckHello(h Hello, node, transport string) error {
 		bad = append(bad, "hello carries a token")
 	}
 	if len(bad) > 0 {
-		return errors.New("hello: " + strings.Join(bad, ", "))
+		return Contractf("hello: %s", strings.Join(bad, ", "))
 	}
 	return nil
 }
@@ -239,13 +258,13 @@ func (s *Session) Reply(ctx context.Context, reply string) (Response, Event, err
 	}
 	var r Response
 	if err := json.Unmarshal(e.Data, &r); err != nil {
-		return r, e, fmt.Errorf("reply on %s is not JSON: %v (%.200q)", reply, err, e.Data)
+		return r, e, Contractf("reply on %s is not JSON: %v (%.200q)", reply, err, e.Data)
 	}
 	if e.Reply != "" {
-		return r, e, fmt.Errorf("reply PUB carries a reply subject %q", e.Reply)
+		return r, e, Contractf("reply PUB carries a reply subject %q", e.Reply)
 	}
 	if r.Type != "res" {
-		return r, e, fmt.Errorf("reply type %q", r.Type)
+		return r, e, Contractf("reply type %q", r.Type)
 	}
 	return r, e, nil
 }
@@ -259,7 +278,7 @@ func (s *Session) Quiet(ctx context.Context, n int) error {
 			return err
 		}
 		if e.Subject != SubjHello {
-			return fmt.Errorf("unexpected publish: %s", e)
+			return Contractf("unexpected publish: %s", e)
 		}
 		got++
 	}

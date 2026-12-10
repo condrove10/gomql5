@@ -75,6 +75,26 @@ var (
 	reTooLarge  = regexp.MustCompile(`GoBridge: response to request (\d+) not sent: payload of (\d+) bytes exceeds the server's max_payload (\d+)`)
 )
 
+// Substrings of EA lines; TestEAStrings pins each to mql5/.
+const (
+	msgDisconnected = "GoBridge: disconnected from NATS ("
+	msgStale        = "stale connection (no PONG)"
+	msgClose1001    = "server closed the connection (1001 t3 going away)"
+)
+
+// factTime reads a time fact written by the scenario (runner.factTime).
+func factTime(res result, k string) (time.Time, error) {
+	v, ok := res.Facts[k]
+	if !ok {
+		return time.Time{}, fmt.Errorf("results.json has no %q fact for %s (written by an older fakenats run?)", k, res.ID)
+	}
+	t, err := time.Parse(time.RFC3339Nano, v)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("fact %s=%q: %v", k, v, err)
+	}
+	return t, nil
+}
+
 // logCheck checks the EA's own account of one scenario.
 type logCheck func(res result, in []logLine, cfg checkCfg) (string, error)
 
@@ -91,11 +111,39 @@ var logChecks = map[string]logCheck{
 		}
 		return "no handshake timeout while bytes were trickled", nil
 	},
+	// c: the connection must survive the three server PINGs and the
+	// WebSocket ping: no disconnect (stale or any other) logged between the
+	// connection of c's session and the moment the server checked the last
+	// pong (fact c_done). The connection before c and c's own teardown fall
+	// outside that span.
 	"c": func(res result, in []logLine, _ checkCfg) (string, error) {
-		if l, ok := find(in, "stale connection"); ok {
-			return "", fmt.Errorf("%s", l)
+		done, err := factTime(res, "c_done")
+		if err != nil {
+			return "", err
 		}
-		return "no stale-connection drop", nil
+		if len(res.Sessions) == 0 {
+			return "", fmt.Errorf("results.json lists no session for c")
+		}
+		sess, _, _ := strings.Cut(res.Sessions[0], " ")
+		var from time.Time
+		for _, l := range in {
+			if sm := reConnected.FindStringSubmatch(l.Msg); sm != nil && sm[3] == sess {
+				from = l.At
+				break
+			}
+		}
+		if from.IsZero() {
+			return "", fmt.Errorf("no 'connected to NATS' line for session %s in the c window", sess)
+		}
+		for _, l := range in {
+			if l.At.Before(from) || l.At.After(done) {
+				continue
+			}
+			if strings.Contains(l.Msg, msgDisconnected) || strings.Contains(l.Msg, msgStale) {
+				return "", fmt.Errorf("the EA dropped the connection while the server pinged it: %s", l)
+			}
+		}
+		return fmt.Sprintf("connection kept from %s to %s (no disconnect)", from.Format("15:04:05.000"), done.Format("15:04:05.000")), nil
 	},
 	"d": func(res result, in []logLine, cfg checkCfg) (string, error) {
 		var at []time.Time
@@ -118,22 +166,38 @@ var logChecks = map[string]logCheck{
 		}
 		return fmt.Sprintf("%d auth failures logged, %s apart", len(at), strings.Join(gaps, ", ")), nil
 	},
+	// e: each of the three ends (facts end_<x>, then accept_<x> for the
+	// reconnection) must be logged as exactly one disconnect in
+	// [end - 500ms, accept]; the 1001 one with the server's code and reason.
+	// The previous scenario's teardown and e's own final close fall outside
+	// those slots.
 	"e": func(res result, in []logLine, _ checkCfg) (string, error) {
-		n := 0
-		var codes bool
-		for _, l := range in {
-			if strings.Contains(l.Msg, "GoBridge: disconnected from NATS") {
-				n++
-				codes = codes || strings.Contains(l.Msg, "server closed the connection (1001 t3 going away)")
+		var notes []string
+		for _, end := range []string{"fin", "1001", "rst"} {
+			from, err := factTime(res, "end_"+end)
+			if err != nil {
+				return "", err
 			}
+			to, err := factTime(res, "accept_"+end)
+			if err != nil {
+				return "", err
+			}
+			var got []logLine
+			for _, l := range in {
+				if !l.At.Before(from.Add(-500*time.Millisecond)) && !l.At.After(to) && strings.Contains(l.Msg, msgDisconnected) {
+					got = append(got, l)
+				}
+			}
+			if len(got) != 1 {
+				return "", fmt.Errorf("end %s: %d disconnect lines between %s and the reconnection at %s, want 1 %v",
+					end, len(got), from.Format("15:04:05.000"), to.Format("15:04:05.000"), got)
+			}
+			if end == "1001" && !strings.Contains(got[0].Msg, msgClose1001) {
+				return "", fmt.Errorf("end 1001: the disconnect does not report the server's close code and reason: %s", got[0])
+			}
+			notes = append(notes, end+" at "+got[0].At.Format("15:04:05.000"))
 		}
-		if n < 3 {
-			return "", fmt.Errorf("%d disconnects logged, want 3", n)
-		}
-		if !codes {
-			return "", fmt.Errorf("no disconnect logged with the server's close code 1001 and reason")
-		}
-		return fmt.Sprintf("%d disconnects logged, close code 1001 reported", n), nil
+		return "one disconnect logged per end (" + strings.Join(notes, ", ") + "), close code 1001 reported", nil
 	},
 	"f": func(res result, in []logLine, _ checkCfg) (string, error) {
 		for i, l := range in {

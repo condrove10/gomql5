@@ -48,6 +48,9 @@ func (r *runner) accept(ctx context.Context, want string) (*natsfake.Conn, error
 				drained = true
 			}
 		}
+		if len(why) == 0 {
+			return c, fmt.Errorf("EA connected over %s, want %s", c.Transport, want)
+		}
 		return c, fmt.Errorf("EA connected over %s, want %s %v", c.Transport, want, why)
 	}
 	return c, nil
@@ -93,6 +96,16 @@ func (r *runner) quiet(ctx context.Context, s *natsfake.Session, hellos int) err
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(hellos+2)*r.cfg.heartbeat+r.cfg.step)
 	defer cancel()
 	return s.Quiet(ctx, hellos)
+}
+
+// promptly bounds how long the EA may take to act on something the server
+// did (drop a connection after -ERR); well under the EA's 5 s step deadline
+// (NATS_TIMEOUT_MS), so waiting for that deadline instead is caught.
+const promptly = time.Second
+
+// factTime records t as a fact (RFC 3339, UTC) for checklog.
+func (r *runner) factTime(k string, t time.Time) {
+	r.fact(k, t.UTC().Format(time.RFC3339Nano))
 }
 
 func wantOK(res natsfake.Response) error {
@@ -184,28 +197,31 @@ func scenarioC(ctx context.Context, r *runner) error {
 	for i := 1; i <= 3; i++ {
 		t0 := time.Now()
 		if err := s.Write([]byte("PING\r\n"), 0); err != nil {
-			return err
+			return fmt.Errorf("c/nats: %w", err)
 		}
 		sctx, cancel := context.WithTimeout(ctx, r.cfg.step)
 		_, err := s.Until(sctx, fmt.Sprintf("PONG for server PING %d", i), func(e natsfake.Event) bool { return e.Kind == natsfake.KindPong })
 		cancel()
 		if err != nil {
-			return err
+			return fmt.Errorf("c/nats: %w", err)
 		}
-		r.notef("server PING %d answered in %s", i, time.Since(t0).Round(time.Millisecond))
+		r.notef("c/nats: server PING %d answered in %s", i, time.Since(t0).Round(time.Millisecond))
 	}
 	if err := c.WriteRaw(natsfake.Frame(true, natsfake.OpPing, []byte("t3-c"))); err != nil {
-		return err
+		return fmt.Errorf("c/ws: %w", err)
 	}
 	sctx, cancel := context.WithTimeout(ctx, r.cfg.step)
 	defer cancel()
 	e, err := s.Until(sctx, "WebSocket pong", func(e natsfake.Event) bool { return e.Kind == natsfake.KindWSPong })
 	if err != nil {
-		return err
+		return fmt.Errorf("c/ws: %w", err)
 	}
 	if string(e.Data) != "t3-c" {
-		return fmt.Errorf("WebSocket pong payload %q, want %q", e.Data, "t3-c")
+		return fmt.Errorf("c/ws: WebSocket pong payload %q, want %q", e.Data, "t3-c")
 	}
+	r.notef("c/ws: WebSocket ping answered with its payload")
+	// checklog: the connection must have survived up to here (log-c).
+	r.factTime("c_done", time.Now())
 	return nil
 }
 
@@ -224,7 +240,7 @@ func scenarioB(ctx context.Context, r *runner) error {
 	defer c.Close()
 	s, err := r.handshakeOpts(ctx, c, natsfake.Opts{InfoSent: true})
 	if err != nil {
-		return fmt.Errorf("101 head and INFO in one write: %w", err)
+		return fmt.Errorf("b0: 101 head and INFO in one write: %w", err)
 	}
 	frag := func(msg []byte, cuts ...int) [][]byte {
 		var fs [][]byte
@@ -252,7 +268,7 @@ func scenarioB(ctx context.Context, r *runner) error {
 		}
 	}
 	if err := c.WriteRaw(one); err != nil {
-		return err
+		return fmt.Errorf("b1: %w", err)
 	}
 	sctx, cancel := context.WithTimeout(ctx, r.cfg.step)
 	defer cancel()
@@ -264,10 +280,10 @@ func scenarioB(ctx context.Context, r *runner) error {
 		return e.Kind == natsfake.KindPub && e.Subject == "_INBOX.t3b.1"
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("b1: one MSG in 4 fragments with a ping between them: %w", err)
 	}
 	if !bytes.Contains(e.Data, []byte(`"id":7101,`)) {
-		return fmt.Errorf("reply 7101: %.200q", e.Data)
+		return fmt.Errorf("b1: reply 7101: %.200q", e.Data)
 	}
 	// b2: two MSGs cut into 3 fragments that straddle the message boundary,
 	// each fragment in its own write.
@@ -276,7 +292,7 @@ func scenarioB(ctx context.Context, r *runner) error {
 	both := append(append([]byte{}, m2...), m3...)
 	for _, f := range frag(both, len(m2)-3, len(m2)+7) {
 		if err := c.WriteRaw(f); err != nil {
-			return err
+			return fmt.Errorf("b2: %w", err)
 		}
 		time.Sleep(r.cfg.gap) // fault shaping: each fragment in its own read
 	}
@@ -289,15 +305,15 @@ func scenarioB(ctx context.Context, r *runner) error {
 			return e.Kind == natsfake.KindPub && strings.HasPrefix(e.Subject, "_INBOX.t3b.")
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("b2: two MSGs in 3 fragments across the message boundary: %w", err)
 		}
 		if got[e.Subject] || e.Subject == "_INBOX.t3b.1" {
-			return fmt.Errorf("second reply on %s", e.Subject)
+			return fmt.Errorf("b2: second reply on %s", e.Subject)
 		}
 		got[e.Subject] = true
 	}
 	if !pong {
-		return fmt.Errorf("no pong for the ping between fragments")
+		return fmt.Errorf("b1: no pong for the ping between fragments")
 	}
 	r.notef("101 head + INFO in one write accepted; 3 fragmented requests answered, ping between fragments answered")
 	return nil
@@ -307,13 +323,16 @@ func scenarioB(ctx context.Context, r *runner) error {
 // and MSG falls between two reads of the EA.
 func scenarioA(ctx context.Context, r *runner) error {
 	gap := r.cfg.gap
-	// a/ws: the 101 head, then INFO, PONG and MSG frames, trickled byte by byte.
-	r.srv.SetUpgradeTrickle(gap)
+	// a/ws: the 101 head, then INFO, PONG and MSG frames, trickled byte by
+	// byte. The head's gap is cut down to fit the EA's WS_HANDSHAKE_MS.
+	hg := headGap(gap)
+	r.srv.SetUpgradeTrickle(hg)
 	c, err := r.accept(ctx, natsfake.TransportWS)
 	r.srv.SetUpgradeTrickle(0)
 	if err != nil {
 		return fmt.Errorf("a/ws: %w", err)
 	}
+	r.notef("a/ws: 101 head (%d bytes) trickled at %s, %s in all", upgradeHeadLen, hg, time.Duration(upgradeHeadLen)*hg)
 	s, err := r.handshake(ctx, c, 0, gap)
 	if err != nil {
 		c.Close()
@@ -374,11 +393,11 @@ func scenarioE(ctx context.Context, r *runner) error {
 	}
 	prev := s.Hello.Session
 	ends := []struct {
-		name string
-		end  func(*natsfake.Session) error
+		name, fact string
+		end        func(*natsfake.Session) error
 	}{
-		{"close (FIN)", func(s *natsfake.Session) error { s.C.Close(); return nil }},
-		{"WebSocket close 1001", func(s *natsfake.Session) error {
+		{"close (FIN)", "fin", func(s *natsfake.Session) error { s.C.Close(); return nil }},
+		{"WebSocket close 1001", "1001", func(s *natsfake.Session) error {
 			if err := s.C.WriteRaw(natsfake.CloseFrame(1001, "t3 going away")); err != nil {
 				return err
 			}
@@ -395,10 +414,13 @@ func scenarioE(ctx context.Context, r *runner) error {
 			s.C.Close()
 			return nil
 		}},
-		{"reset (RST)", func(s *natsfake.Session) error { s.C.Reset(); return nil }},
+		{"reset (RST)", "rst", func(s *natsfake.Session) error { s.C.Reset(); return nil }},
 	}
+	// checklog (log-e) looks for exactly one disconnect line between each
+	// end_<fact> and the following accept_<fact>.
 	for _, end := range ends {
 		t0 := time.Now()
+		r.factTime("end_"+end.fact, t0)
 		if err := end.end(s); err != nil {
 			return fmt.Errorf("%s: %w", end.name, err)
 		}
@@ -406,6 +428,7 @@ func scenarioE(ctx context.Context, r *runner) error {
 		if err != nil {
 			return fmt.Errorf("after %s: %w", end.name, err)
 		}
+		r.factTime("accept_"+end.fact, c.Opened)
 		s, err = r.handshake(ctx, c, 0, 0)
 		if err != nil {
 			c.Close()
@@ -424,9 +447,10 @@ func scenarioE(ctx context.Context, r *runner) error {
 
 // d: CONNECT rejected with -ERR 'Authorization Violation' three times (the
 // first two leave the socket open, the third closes it at once, as
-// nats-server does); the EA must give up each connection at once and wait
-// InpReconnectMs between attempts, then succeed when the server accepts it
-// again.
+// nats-server does). Where the socket stays open the EA must drop it within
+// `promptly` of the -ERR, not when its NATS_TIMEOUT_MS (5 s) runs out. It
+// must wait InpReconnectMs between attempts, and no more than `promptly`
+// beyond it, then succeed when the server accepts it again.
 func scenarioD(ctx context.Context, r *runner) error {
 	const rejects = 3
 	var opened []time.Time
@@ -455,6 +479,7 @@ func scenarioD(ctx context.Context, r *runner) error {
 			c.Close()
 			return err
 		}
+		errAt := time.Now()
 		if i == rejects {
 			// The last time, close at once, as nats-server does after
 			// an authorization error.
@@ -475,14 +500,24 @@ func scenarioD(ctx context.Context, r *runner) error {
 		case e.Kind != natsfake.KindClosed:
 			return fmt.Errorf("attempt %d: %w", i, err)
 		}
+		held := e.At.Sub(errAt)
+		r.notef("attempt %d: EA closed the connection %s after -ERR", i, held.Round(time.Millisecond))
+		if held > promptly {
+			return fmt.Errorf("attempt %d: EA held the connection %s after -ERR 'Authorization Violation' (want <= %s): it did not treat the -ERR as fatal",
+				i, held.Round(time.Millisecond), promptly)
+		}
 	}
-	min := time.Duration(float64(r.cfg.reconnect) * 0.75)
+	min, max := time.Duration(float64(r.cfg.reconnect)*0.75), r.cfg.reconnect+promptly
 	for i := 1; i < len(opened); i++ {
 		gap := opened[i].Sub(opened[i-1])
 		r.notef("attempt %d -> %d: %s", i, i+1, gap.Round(time.Millisecond))
 		if gap < min {
 			return fmt.Errorf("attempt %d came %s after attempt %d, want >= %s (InpReconnectMs %s): tight reconnect loop",
 				i+1, gap.Round(time.Millisecond), i, min, r.cfg.reconnect)
+		}
+		if gap > max {
+			return fmt.Errorf("attempt %d came %s after attempt %d, want <= %s (InpReconnectMs %s + %s): not a plain backoff",
+				i+1, gap.Round(time.Millisecond), i, max, r.cfg.reconnect, promptly)
 		}
 	}
 	// The server lets it in again.
@@ -492,8 +527,12 @@ func scenarioD(ctx context.Context, r *runner) error {
 	}
 	defer c.Close()
 	gap := c.Opened.Sub(opened[len(opened)-1])
+	r.notef("attempt %d -> %d: %s", rejects, rejects+1, gap.Round(time.Millisecond))
 	if gap < min {
 		return fmt.Errorf("attempt %d came %s after attempt %d: tight reconnect loop", rejects+1, gap.Round(time.Millisecond), rejects)
+	}
+	if gap > max {
+		return fmt.Errorf("attempt %d came %s after attempt %d, want <= %s: not a plain backoff", rejects+1, gap.Round(time.Millisecond), rejects, max)
 	}
 	if _, err := r.handshake(ctx, c, 0, 0); err != nil {
 		return fmt.Errorf("after the rejections: %w", err)

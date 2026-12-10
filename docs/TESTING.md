@@ -180,7 +180,7 @@ This leaves the terminal running afterwards, for use with `mt5ctl.sh`.
 ## 3a. EA NATS client against a scripted fake server (`make fakenats-ea`)
 
 ```bash
-scripts/fakenats-ea.sh [--only a,c] [--mql5 DIR] [--keep]
+scripts/fakenats-ea.sh [--only a,c] [--mql5 DIR] [--gap 30ms] [--keep]
 ```
 
 `tools/fakenats` is a fake NATS server written for this test. It serves NATS
@@ -195,20 +195,32 @@ The fake server checks what reaches the wire:
 
 | id | fault | the EA must |
 |---|---|---|
-| a | the 101 head, INFO, PONG and MSG written one byte per write (WebSocket and TCP), and a MSG sent as one WebSocket frame per byte | reassemble across timer pumps and answer |
-| b | the 101 head and the INFO frame in one write; MSGs fragmented over continuation frames, with a ping in between | parse the frame that came with the handshake, and answer every request and the ping |
-| c | server `PING` and a WebSocket ping | send `PONG` and a pong with the same payload |
-| d | `-ERR 'Authorization Violation'` after CONNECT, 3 times | close at once and wait about `InpReconnectMs` between attempts |
+| a | the 101 head, INFO, PONG and MSG written one byte per write (`a/ws`, then `a/tcp`), and a MSG sent as one WebSocket frame per byte | reassemble across timer pumps and answer |
+| b | `b0`: the 101 head and the INFO frame in one write; `b1`: a MSG in 4 continuation fragments with a ping in between; `b2`: two MSGs in 3 fragments across the message boundary | parse the frame that came with the handshake, answer every request once and the ping |
+| c | `c/nats`: server `PING` 3 times; `c/ws`: a WebSocket ping | send `PONG` and a pong with the same payload |
+| d | `-ERR 'Authorization Violation'` after CONNECT, 3 times | close within 1 s of the -ERR (not at its 5 s step deadline) and wait `InpReconnectMs` (0.75x to +1 s) between attempts |
 | e | FIN, close frame 1001, RST | echo the close code, reconnect, and announce a new session |
 | f | upgrade answered `400 Bad Request` | fall back to `nats://` within the same attempt (hello `transport=nats-tcp`) |
 | g | 3 pipelined requests plus one without a reply subject | send exactly one reply per reply subject, with the same id, and nothing for the 4th |
 | h | INFO `max_payload` below the size of a `terminal_info` reply | send an error reply that names `max_payload`, never an oversized `PUB` |
 
+A failure names the step (`a/ws`, `b1`, `c/ws`, ...). The trickle gap
+(`--gap`, default 30ms) must exceed the EA's 10 ms timer and fit the trickled
+INFO in 60% of its 5 s `NATS_TIMEOUT_MS`, so at most 50ms; the 101 head uses a
+shorter gap where needed to fit 60% of `WS_HANDSHAKE_MS`. Setup retries a
+first handshake that fails because the connection ended or timed out (the
+terminal invalidates sockets while the allow-list is confirmed), never one
+where the EA broke the contract.
+
 Then `fakenats checklog` reads the EA's Experts log (`MQL5/Logs`). Every
 session the server accepted must appear there with its transport. No runtime
-error and no EA-side protocol complaint is allowed. Scenarios d, e, f and h
-must also leave their own lines: the auth failures and their spacing, the
-close code, the fallback reason, and the max_payload refusal.
+error and no EA-side protocol complaint is allowed. Scenarios a, c, d, e, f
+and h must also leave their own account: no step timeout while bytes were
+trickled (a), no disconnect while the server pinged (c), the auth failures
+and their spacing (d), exactly one disconnect per server-side end, the 1001
+one with its code and reason (e), the fallback reason (f), and the
+max_payload refusal (h). `go test ./tools/fakenats` pins every EA message and
+deadline these checks rely on to `mql5/`.
 
 * **Output:** one `ok`/`FAIL` line per scenario and per log check, then
   `PASS`/`FAIL`.

@@ -18,6 +18,9 @@
 #   --id ID          prefix of the network and container names (default t3-<time>)
 #   --out DIR        evidence directory (default e2e-out/fakenats-<time>)
 #   --timeout S      seconds to wait for the EA's first connection (default 600)
+#   --gap DUR        the fake server's -gap, the pause after each trickled byte
+#                    in scenario a (Go duration, default 30ms; fakenats rejects
+#                    one that does not fit the EA's deadlines)
 #   --keep           leave the containers and the network in place
 #
 # Exit 0 = every scenario and every log check passed; 1 = a check failed or the
@@ -28,7 +31,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 
-ONLY="" MQL5="$ROOT/mql5" IMAGE=${E2E_IMAGE:-gomql5/mt5:local} BUILD=0 KEEP=0 TIMEOUT=600 OUT="" ID=""
+GAP="" ONLY="" MQL5="$ROOT/mql5" IMAGE=${E2E_IMAGE:-gomql5/mt5:local} BUILD=0 KEEP=0 TIMEOUT=600 OUT="" ID=""
 while [ $# -gt 0 ]; do
   case $1 in
     --only) ONLY=$2; shift ;;
@@ -38,6 +41,7 @@ while [ $# -gt 0 ]; do
     --id) ID=$2; shift ;;
     --out) OUT=$2; shift ;;
     --timeout) TIMEOUT=$2; shift ;;
+    --gap) GAP=$2; shift ;;
     --keep) KEEP=1 ;;
     -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "fakenats-ea: unknown option $1" >&2; exit 2 ;;
@@ -89,7 +93,7 @@ trap cleanup EXIT
 docker network create "$NET" >/dev/null
 docker run -d --name "$FAKE" --network "$NET" --user "$(id -u):$(id -g)" \
   -v "$OUT:/out" -e FAKENATS_PASS="$PASS" --entrypoint /out/fakenats "$IMAGE" \
-  run -out /out -node "$NODE" -user ea -first "${TIMEOUT}s" ${ONLY:+-only "$ONLY"} >/dev/null
+  run -out /out -node "$NODE" -user ea -first "${TIMEOUT}s" ${ONLY:+-only "$ONLY"} ${GAP:+-gap "$GAP"} >/dev/null
 docker logs -f "$FAKE" 2>&1 | tee "$OUT/fakenats.log" &
 FOLLOW=$!
 docker run -d --name "$MT5" --network "$NET" --shm-size 512m \
