@@ -94,6 +94,48 @@ This matches the Python package. `mt5.ServerTime` decodes them. When Go
 sends a `time.Time`, it sends that time's wall-clock reading in whatever
 zone it carries.
 
+## NATS transport
+
+Instead of dialling Go, the EA can connect to a NATS server
+(`InpTransport=nats`). Go connects to the same server with `nats.go`
+(package `mt5/natsbridge`). The JSON objects are the same as above; only the
+framing and the routing change.
+
+* **Connection.** The EA tries `ws://<InpNatsHost>:<InpNatsWsPort>` first (a
+  RFC 6455 client: masked binary frames, no compression) and falls back to
+  `nats://<InpNatsHost>:<InpNatsPort>` (plain TCP) when the WebSocket
+  handshake fails. Both carry the NATS client protocol (`INFO`, `CONNECT`,
+  `PING`/`PONG`, `SUB`, `PUB`, `MSG`, `+OK`, `-ERR`). The NATS host must be on
+  the terminal's allow-list, like the Go host in direct mode.
+* **Auth.** NATS users replace the bridge token: the EA sends `user`/`pass`
+  in `CONNECT`. The server config limits each user to its subjects.
+* **Node.** Each terminal has a node id, `InpNode`, or the account login
+  when it is empty and the terminal is logged in, else `default`. It must be
+  one subject token: letters, digits, `-` and `_`.
+* **Payload size.** One message holds one JSON object. nats-server's default
+  `max_payload` is 1 MB; the bundled config raises it to 32 MiB to match
+  `MAX_FRAME`. A larger response fails like an oversized frame.
+
+| Subject | Direction | Payload |
+|---|---|---|
+| `gomql5.hello` | EA → Go | The `hello` object without `token`, plus `node`, `session` (a new random value per EA connection) and `transport` (`nats-ws` or `nats-tcp`). Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
+| `gomql5.discover` | Go → EA | `{}`. Every EA answers by publishing its hello at once, so a restarted Go side finds running terminals |
+| `gomql5.<node>.rpc` | Go → EA | A request object, sent as a NATS request (with a reply subject) |
+| reply subject | EA → Go | The response object |
+| `gomql5.<node>.evt.<event>` | EA → Go | An event object, e.g. `gomql5.12345678.evt.tick` |
+| `gomql5.bye` | EA → Go | `{"node":…,"session":…}` on a clean EA shutdown |
+
+Lifecycle, as seen from Go:
+
+* A hello with a new `(node, session)` pair is a new `*mt5.Terminal`
+  (`natsbridge.Server.Accept`). A new session for a known node closes the old
+  terminal with `ErrClosed` first, as a reconnect does in direct mode, and
+  subscriptions must be renewed the same way.
+* A terminal whose heartbeats stop for 3 × `InpHeartbeatMs`, or that sends
+  `bye`, is closed with `ErrClosed`.
+* A request with no subscriber (NATS "no responders") fails at once with
+  `ErrClosed`. Request ids stay unique per Go client.
+
 ## Methods
 
 | method | params | result |
