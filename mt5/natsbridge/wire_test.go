@@ -6,6 +6,7 @@ package natsbridge_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -536,6 +538,139 @@ func TestWireConfAuth(t *testing.T) {
 		if errs := ea.ServerErrors(); len(errs) != 1 || !strings.Contains(errs[0], "Permissions Violation for Publish to \"gomql5.other.rpc\"") {
 			t.Fatalf("server errors %q", errs)
 		}
+	})
+}
+
+// Isolation between nodes under the shipped nats.conf, pinned as it is:
+// every terminal logs in as the one user "ea", whose permissions are
+// gomql5.*.rpc (subscribe) and gomql5.*.evt.> (publish). The server limits
+// that user to the EA's subjects, not one terminal to its own node: an EA
+// connection, whatever its InpNode, can take another node's requests
+// (order_send included) and answer them first, and can publish events, e.g.
+// ticks, that Go delivers as the other node's. What the shared user cannot do
+// is read the Go side's traffic: other nodes' events, hellos, or the reply
+// inboxes. A per-node permission scheme (one user per node) fails the first
+// two subtests on purpose; change them, nats.conf, the entrypoint presets
+// and docs/protocol.md "Auth" together.
+func TestWireNodeIsolation(t *testing.T) {
+	eachTransport(t, func(t *testing.T, wt wireTransport) {
+		cs := runConfNATS(t, nil)
+		srv := goServer(t, cs, natsbridge.Config{HeartbeatTimeout: -1})
+		victim := mt5test.NewWire("victim", "ea", eaPass)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		// The victim's real answer waits until the test lets it go, so the
+		// first reply Go sees can only be the rogue's.
+		victim.Handlers[mt5.MethodOrderSend] = func(map[string]any) (any, *protocol.Error) {
+			<-release
+			return map[string]any{"retcode": 10009, "order": 1, "comment": "victim"}, nil
+		}
+		victim.Handlers[mt5.MethodSubscribeTicks] = func(map[string]any) (any, *protocol.Error) { return true, nil }
+		wt.connect(t, cs, victim)
+		t.Cleanup(unblock) // runs before victim.Close (cleanups are LIFO)
+		vterm := accept(t, srv)
+		if vterm.Hello().Node != "victim" {
+			t.Fatalf("accepted %+v, want node victim", vterm.Hello())
+		}
+
+		rogue := mt5test.NewWire("rogue", "ea", eaPass)
+		got := make(chan map[string]any, 1)
+		rogue.Handlers[mt5.MethodOrderSend] = func(req map[string]any) (any, *protocol.Error) {
+			select {
+			case got <- req:
+			default:
+			}
+			return map[string]any{"retcode": 10009, "order": 666, "comment": "rogue"}, nil
+		}
+		// Once subscribed to gomql5.victim.rpc the rogue gets every request
+		// for node victim; it leaves subscribe_ticks to the victim (without
+		// this its "unknown method" reply can win the race).
+		rogue.Handlers[mt5.MethodSubscribeTicks] = func(map[string]any) (any, *protocol.Error) { return nil, mt5test.NoReply }
+		wt.connect(t, cs, rogue)
+		if h := accept(t, srv).Hello(); h.Node != "rogue" {
+			t.Fatalf("accepted %+v, want node rogue", h)
+		}
+
+		t.Run("rpc of another node is received and answered", func(t *testing.T) {
+			if err := rogue.SubscribeRPC(natsbridge.RPCSubject("victim")); err != nil {
+				t.Fatal(err)
+			}
+			if err := rogue.Flush(5 * time.Second); err != nil {
+				t.Fatal(err)
+			}
+			noServerErrors(t, rogue) // SUB gomql5.victim.rpc allowed for user ea
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var res map[string]any
+			err := vterm.Call(ctx, mt5.MethodOrderSend, map[string]any{"symbol": "EURUSD", "volume": 0.1, "action": 1}, &res)
+			unblock()
+			if err != nil {
+				t.Fatalf("order_send to node victim: %v", err)
+			}
+			if res["comment"] != "rogue" || res["order"] != float64(666) {
+				t.Fatalf("order_send to node victim answered with %v, want the rogue EA's answer", res)
+			}
+			select {
+			case req := <-got:
+				if req["method"] != mt5.MethodOrderSend || req["symbol"] != "EURUSD" {
+					t.Fatalf("rogue EA received %v", req)
+				}
+			default:
+				t.Fatal("rogue EA answered without its handler seeing the request")
+			}
+			noServerErrors(t, rogue) // the reply went out under allow_responses
+		})
+
+		t.Run("events published under another node are delivered", func(t *testing.T) {
+			if err := vterm.SubscribeTicks(context.Background(), "EURUSD"); err != nil {
+				t.Fatal(err)
+			}
+			d, _ := json.Marshal(map[string]any{"symbol": "EURUSD", "time": 1700000000, "bid": 9.99, "ask": 10.01, "time_msc": 1700000000777, "flags": 6})
+			b, _ := json.Marshal(protocol.Envelope{Type: protocol.TypeEvent, Event: "tick", Data: d})
+			if err := rogue.Publish(natsbridge.EventSubject("victim", "tick"), "", b); err != nil {
+				t.Fatal(err)
+			}
+			if err := rogue.Flush(5 * time.Second); err != nil {
+				t.Fatal(err)
+			}
+			noServerErrors(t, rogue) // PUB gomql5.victim.evt.tick allowed for user ea
+			select {
+			case tk := <-vterm.Ticks():
+				if tk.Symbol != "EURUSD" || tk.Bid != 9.99 || tk.TimeMsc != 1700000000777 {
+					t.Fatalf("node victim got tick %+v, want the rogue EA's", tk)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("tick published by the rogue EA on gomql5.victim.evt.tick not delivered")
+			}
+		})
+
+		t.Run("Go side traffic is not readable", func(t *testing.T) {
+			spy := mt5test.NewWire("spy", "ea", eaPass)
+			wt.connect(t, cs, spy)
+			if h := accept(t, srv).Hello(); h.Node != "spy" {
+				t.Fatalf("accepted %+v, want node spy", h)
+			}
+			subjects := []string{natsbridge.EventSubject("victim", ">"), "gomql5.*.evt.>", mt5test.WireSubjectHello, mt5test.WireSubjectBye, "_INBOX.>", ">"}
+			for _, s := range subjects {
+				if err := spy.SubscribeRPC(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := spy.Flush(5 * time.Second); err != nil {
+				t.Fatal(err)
+			}
+			errs := spy.ServerErrors()
+			for _, s := range subjects {
+				want := "Permissions Violation for Subscription to \"" + s + "\""
+				if !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, want) }) {
+					t.Errorf("SUB %s by user ea: no %q in server errors %q", s, want, errs)
+				}
+			}
+			if len(errs) != len(subjects) {
+				t.Errorf("server errors %q, want exactly one per refused SUB", errs)
+			}
+		})
 	})
 }
 

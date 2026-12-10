@@ -85,6 +85,8 @@ type WireEA struct {
 	closeSent  bool
 	closeCode  int // status code of the server's close frame, -1 if none
 	isReady    bool
+	nextSid    int          // next SUB sid (Nats.mqh numbers them from 1)
+	rpcSids    map[int]bool // sids added by SubscribeRPC
 }
 
 // Constants of Ws.mqh and Nats.mqh.
@@ -156,6 +158,7 @@ func (w *WireEA) Connect(host string, wsPort, tcpPort int) error {
 	w.maxPayload = natsDefaultMaxPL
 	w.ready, w.done, w.changed = make(chan struct{}), make(chan struct{}), make(chan struct{})
 	w.closeCode = -1
+	w.nextSid, w.rpcSids = sidDiscover+1, map[int]bool{}
 	cto := w.ConnectTimeout
 	if cto <= 0 {
 		cto = 3 * time.Second
@@ -447,6 +450,22 @@ func (w *WireEA) Publish(subject, reply string, payload []byte) error {
 	msg := make([]byte, 0, len(head)+len(payload)+2)
 	msg = append(append(append(msg, head...), payload...), '\r', '\n')
 	return w.send(msg)
+}
+
+// SubscribeRPC sends SUB <subject> <sid> with the next sid (Nats.mqh numbers
+// subscriptions from 1; rpc and discover hold 1 and 2) and answers every
+// message on it with Handlers, like a request on the EA's own rpc subject.
+// The EA itself subscribes only gomql5.<its node>.rpc: this is what a
+// terminal set up, or compromised, to take another node's requests would
+// send. Whether the server allowed it shows after Flush, as a ServerErrors
+// entry ("Permissions Violation for Subscription to ...") when it did not.
+func (w *WireEA) SubscribeRPC(subject string) error {
+	w.mu.Lock()
+	sid := w.nextSid
+	w.nextSid++
+	w.rpcSids[sid] = true
+	w.mu.Unlock()
+	return w.sendStr("SUB " + subject + " " + strconv.Itoa(sid) + "\r\n")
 }
 
 // Flush sends PING and waits up to timeout for its PONG.
@@ -818,10 +837,14 @@ func (w *WireEA) connectLine() string {
 }
 
 // onMsg dispatches a received message like NatsTimer: rpc requests are
-// answered on the reply subject, discover is answered with the hello.
+// answered on the reply subject (also on SubscribeRPC's sids), discover is
+// answered with the hello.
 func (w *WireEA) onMsg(sid int, reply string, data []byte) error {
-	switch sid {
-	case sidRPC:
+	w.mu.Lock()
+	rpc := sid == sidRPC || w.rpcSids[sid]
+	w.mu.Unlock()
+	switch {
+	case rpc:
 		out, ok, err := w.ea.answer(data)
 		if err != nil || !ok || reply == "" {
 			return nil
@@ -837,7 +860,7 @@ func (w *WireEA) onMsg(sid int, reply string, data []byte) error {
 				mqlQuote(WireTooLarge+why) + "}}")
 		}
 		return w.Publish(reply, "", out)
-	case sidDiscover:
+	case sid == sidDiscover:
 		return w.PublishHello()
 	}
 	return nil
