@@ -7,7 +7,12 @@
 #   * the merged config runs nats:2.15.3 with docker/nats/nats.conf, points the
 #     EA at it (GOBRIDGE_TRANSPORT=nats, NATS_HOST=nats, passwords, WS port) and
 #     runs the app with -transport nats
+#   * nats, mt5 and app share one network (the EA and the app reach "nats")
+#   * the EA's default WebSocket port is the one docker/nats/nats.conf opens
 #   * MT5_IMAGE / APP_IMAGE pick the images (scripts/e2e.sh --compose uses them)
+# --env-file /dev/null: compose would otherwise read $root/.env, so the result
+# would depend on the developer's settings (and the passwords a filled-in .env
+# holds would hide a :? guard that the direct setup trips over).
 # Run: bash docker/mt5/test/compose_nats_test.sh
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,10 +26,20 @@ cfg() { # env assignments... -- compose files... -> config as JSON on stdout, er
   local f=()
   for x in "$@"; do f+=(-f "$root/$x"); done
   env -i PATH="$PATH" HOME="$HOME" "${envs[@]}" \
-    docker compose --project-directory "$root" -p cfgtest "${f[@]}" config --format json
+    docker compose --project-directory "$root" --env-file /dev/null -p cfgtest "${f[@]}" config --format json
 }
-# query JSON EXPR: print the value of a Python expression over the config `c`.
-query() { python3 -I -c 'import json,sys; c=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
+# query JSON EXPR: print the value of a Python expression over the config `c`
+# (or, when compose printed an error instead of JSON, that error's last line).
+query() {
+  python3 -I -c '
+import json, sys
+s = sys.stdin.read()
+try:
+    c = json.loads(s)
+except ValueError:
+    sys.exit("not JSON: " + (s.strip().splitlines() or [""])[-1])
+print(eval(sys.argv[1]))' "$1"
+}
 check() { # name, got, want
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got [$2] want [$3]"; fail=1; fi
 }
@@ -58,6 +73,12 @@ check "EA on nats" "$(query "' '.join(k+'='+${m}[k] for k in ['GOBRIDGE_TRANSPOR
   "GOBRIDGE_TRANSPORT=nats NATS_HOST=nats NATS_WS_PORT=8080 NATS_PORT=4222 NATS_EA_USER=ea NATS_EA_PASS=e"
 check "app on nats" "$(query "' '.join(${a}['command'])+' '+${a}['environment']['NATS_GO_USER']+' '+${a}['environment']['NATS_GO_PASS']" <<<"$out" 2>&1)" \
   "-transport nats -nats-url nats://nats:4222 -symbol EURUSD -ticks 0 go g"
+check "one network for nats, mt5 and app" "$(query "[sorted(c['services'][s]['networks']) for s in ['nats','mt5','app']]" <<<"$out" 2>&1)" \
+  "[['bridge'], ['bridge'], ['bridge']]"
+# The port nats.conf's websocket block opens (the EA's first choice).
+wsport=$(sed -n '/^websocket {/,/^}/s/^ *port: *//p' "$root/docker/nats/nats.conf")
+check "nats.conf has a websocket port" "$(grep -cx '[0-9][0-9]*' <<<"$wsport")" 1
+check "EA WebSocket port defaults to nats.conf's" "$(query "${m}['NATS_WS_PORT']" <<<"$out" 2>&1)" "$wsport"
 check "depends on nats" "$(query "sorted(c['services']['mt5']['depends_on'])+sorted(${a}['depends_on'])" <<<"$out" 2>&1)" "['app', 'nats', 'nats']"
 out=$(cfg GOBRIDGE_TOKEN=t NATS_EA_PASS=e NATS_GO_PASS=g NATS_WS_PORT=8081 -- docker-compose.yml docker-compose.nats.yml 2>&1)
 check "NATS_WS_PORT override" "$(query "${m}['NATS_WS_PORT']" <<<"$out" 2>&1)" "8081"

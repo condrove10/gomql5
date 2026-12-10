@@ -3,9 +3,16 @@
 # --id and --compose without a terminal: a fake `docker` and a fake `go` on
 # PATH record every call. The fake terminal (docker run of the mt5 image)
 # decides the EA's transport the way the real EA does (GOBRIDGE_TRANSPORT=nats:
-# WebSocket port 8080 open -> nats-ws, any other port -> nats-tcp) and hands it
-# to the fake Go app through a FIFO, which then prints the hello, the NATS
-# line and a tick like examples/basic.
+# NATS_WS_PORT = the websocket port docker/nats/nats.conf opens -> nats-ws,
+# any other port -> nats-tcp) and hands it to the fake Go app through a FIFO,
+# which then prints the hello, the NATS line and a tick like examples/basic.
+# The fake daemon knows which containers exist (docker logs/inspect/port of
+# anything else fail, as for real) and only answers `docker port` for a port
+# published with -p 127.0.0.1::4222. Failure modes:
+#   FAKE_FORCE_TRANSPORT=T  the EA reports T (none: an empty transport)
+#   FAKE_HANG=T / FAKE_EXIT=T  the app, once the EA reports T, never ticks / exits 1
+#   FAKE_DEAD="names"       docker inspect reports these containers stopped
+#   FAKE_NATS_READY_AFTER=N the nats log says "Server is ready" from the N+1th read
 # Run: bash docker/mt5/test/e2e_transport_test.sh
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -25,6 +32,9 @@ echo "2026/12/10 10:00:00 waiting"
 IFS= read -r ea <"$FAKE_DIR/feed" # blocks until the fake terminal starts
 echo "2026/12/10 10:00:01 EA 0.1.0 connected: login=0 server=\"Fake\" build=1"
 [ "$ea" = direct ] || echo "2026/12/10 10:00:01 NATS node=default session=s1 transport=$ea"
+if [ -n "${FAKE_EXIT:-}" ] && [ "$ea" = "$FAKE_EXIT" ]; then echo "2026/12/10 10:00:01 fake app error"; exit 1; fi
+# Nobody writes "never": blocks until e2e.sh kills the app.
+if [ -n "${FAKE_HANG:-}" ] && [ "$ea" = "$FAKE_HANG" ]; then read -r _ <"$FAKE_DIR/never"; fi
 echo "tick EURUSD 10:00:02.000 bid=1.1 ask=1.2"
 APP
 chmod +x "$3"
@@ -32,23 +42,29 @@ FAKE
 
 cat >"$tmp/bin/docker" <<'FAKE'
 #!/bin/bash
-calls=$FAKE_DIR/calls
+calls=$FAKE_DIR/calls live=$FAKE_DIR/live
+# The port nats.conf's websocket block opens; the EA's WebSocket works only there.
+wsopen=$(sed -n '/^websocket {/,/^}/s/^ *port: *//p' "$ROOT/docker/nats/nats.conf")
 ea_transport() { # GOBRIDGE_TRANSPORT NATS_WS_PORT -> what the EA would report
-  if [ -n "${FAKE_FORCE_TRANSPORT:-}" ]; then echo "$FAKE_FORCE_TRANSPORT"
+  if [ "${FAKE_FORCE_TRANSPORT:-}" = none ]; then echo ""
+  elif [ -n "${FAKE_FORCE_TRANSPORT:-}" ]; then echo "$FAKE_FORCE_TRANSPORT"
   elif [ "$1" != nats ]; then echo direct
-  elif [ "$2" = 8080 ]; then echo nats-ws
+  elif [ -n "$wsopen" ] && [ "$2" = "$wsopen" ]; then echo nats-ws
   else echo nats-tcp; fi
 }
+exists() { grep -qxF -- "$1" "$live" 2>/dev/null; }
+nosuch() { echo "Error response from daemon: No such container: $1" >&2; exit 1; }
 case $1 in
   run)
     shift
-    name="" net="" envs="" img="" gt="" ws=""
+    name="" net="" envs="" img="" gt="" ws="" pub=""
     while [ $# -gt 0 ]; do
       case $1 in
         -d) ;;
         --name) name=$2; shift ;;
         --network) net=$2; shift ;;
-        --shm-size | -p | -v) shift ;;
+        -p) pub=$2; shift ;;
+        --shm-size | -v) shift ;;
         -e)
           kv=$2; shift
           case $kv in *=*) ;; *) kv="$kv=${!kv:-}" ;; esac # -e VAR takes the caller's value
@@ -59,29 +75,58 @@ case $1 in
       shift
     done
     echo "run name=$name net=$net image=$img env:$envs args:$*" >>"$calls"
+    echo "$name" >>"$live"
+    printf '%s\n' "$pub" >"$FAKE_DIR/pub-$name"
     if [ "$img" = "$E2E_IMAGE" ]; then
       ea=$(ea_transport "$gt" "$ws")
       timeout 10 bash -c 'echo "$1" >"$2"' _ "$ea" "$FAKE_DIR/feed" || exit 1
     fi
     echo "cid-$name" ;;
-  logs) case $2 in *nats*) echo "[1] Server is ready" ;; *) echo "fake terminal" ;; esac ;;
-  port) echo "127.0.0.1:49222" ;;
-  inspect) echo true ;;
-  stop | rm | network) echo "$*" >>"$calls" ;;
+  logs)
+    exists "$2" || nosuch "$2"
+    echo "logs $2" >>"$calls"
+    case $2 in
+      *-nats | *-nats-1)
+        n=$(($(cat "$FAKE_DIR/reads-$2" 2>/dev/null || echo 0) + 1))
+        echo "$n" >"$FAKE_DIR/reads-$2"
+        echo "[1] Starting nats-server"
+        [ "$n" -le "${FAKE_NATS_READY_AFTER:-0}" ] || echo "[1] Server is ready" ;;
+      *) echo "fake terminal" ;;
+    esac ;;
+  port) # port NAME 4222/tcp: only what run -p published
+    exists "$2" || nosuch "$2"
+    [ "$(cat "$FAKE_DIR/pub-$2" 2>/dev/null)" = 127.0.0.1::4222 ] && [ "$3" = 4222/tcp ] ||
+      { echo "Error: No public port '$3' published for $2" >&2; exit 1; }
+    echo "127.0.0.1:49222" ;;
+  inspect) # inspect -f '{{.State.Running}}' NAME
+    exists "$4" || nosuch "$4"
+    case " ${FAKE_DEAD:-} " in *" $4 "*) echo false ;; *) echo true ;; esac ;;
+  stop) echo "$*" >>"$calls" ;;
+  rm)
+    echo "$*" >>"$calls"
+    grep -vxF -- "$3" "$live" >"$live.new"; mv "$live.new" "$live" ;;
+  network) echo "$*" >>"$calls" ;;
   compose)
     echo "$*" >>"$calls"
-    envf="" ; args=("$@")
-    for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" = --env-file ] && envf=${args[i + 1]}; done
+    envf="" proj="" ; args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      case ${args[i]} in --env-file) envf=${args[i + 1]} ;; -p) proj=${args[i + 1]} ;; esac
+    done
     case " $* " in
       *" up "*)
         sed 's/^/envfile /' "$envf" >>"$calls"
+        # Unset: the overlay's default.
         ws=$(sed -n 's/^NATS_WS_PORT=//p' "$envf")
+        [ -n "$ws" ] || ws=$(sed -n 's/.*\${NATS_WS_PORT:-\([0-9]*\)}.*/\1/p' "$ROOT/docker-compose.nats.yml")
         gt=direct; case " $* " in *" -f docker-compose.nats.yml "*) gt=nats ;; esac
+        printf '%s\n' "$proj-mt5-1" "$proj-app-1" >>"$live"
+        [ $gt = direct ] || echo "$proj-nats-1" >>"$live"
         ea=$(ea_transport "$gt" "$ws")
         { echo "2026/12/10 10:00:01 EA 0.1.0 connected: login=0 server=\"Fake\" build=1"
           [ "$ea" = direct ] || echo "2026/12/10 10:00:01 NATS node=default session=s1 transport=$ea"
           echo "tick EURUSD 10:00:02.000 bid=1.1 ask=1.2"; } >"$FAKE_DIR/compose-app.log" ;;
       *" logs "*) cat "$FAKE_DIR/compose-app.log" ;;
+      *" down "*) grep -v -- "^$proj-[a-z0-9]*-1\$" "$live" >"$live.new"; mv "$live.new" "$live" ;;
     esac ;;
   *) ;; # build, image inspect, exec, cp: succeed silently
 esac
@@ -97,10 +142,11 @@ e2e() { # env assignments... -- e2e args...
   shift
   rm -rf "$tmp/fake" "$tmp/out"
   mkdir -p "$tmp/fake"
-  mkfifo "$tmp/fake/feed"
+  mkfifo "$tmp/fake/feed" "$tmp/fake/never"
   : >"$tmp/fake/calls"
+  : >"$tmp/fake/live"
   OUTPUT=$(cd "$root" && env -i PATH="$tmp/bin:$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" \
-    FAKE_DIR="$tmp/fake" E2E_POLL=0.1 E2E_IMAGE=fake/mt5:t "${envs[@]}" \
+    FAKE_DIR="$tmp/fake" ROOT="$root" E2E_POLL=0.1 E2E_IMAGE=fake/mt5:t "${envs[@]}" \
     timeout 60 bash scripts/e2e.sh --out "$tmp/out" "$@" 2>&1)
   RC=$?
 }
@@ -129,6 +175,18 @@ usage "repeated transport"      "'nats-ws' given twice" --transport nats-ws,nats
 usage "--transport needs value" "--transport needs a value" --transport
 usage "--id is validated"       "--id 'Bad.ID'" --id Bad.ID
 usage "--app-token not on nats" "direct transport only" --transport direct,nats-tcp --app-token other
+
+# --- nats-tcp's closed port ---------------------------------------------------
+# nats-tcp only tests the fallback if the WebSocket port e2e.sh gives the EA is
+# one nats.conf leaves closed (neither its websocket nor its client port).
+name="NATS_CLOSED_WS_PORT is closed in nats.conf"
+conf="$root/docker/nats/nats.conf"
+closed=$(sed -n 's/^NATS_CLOSED_WS_PORT=//p' "$root/scripts/e2e.sh")
+open_ports=$(sed -n -e '/^websocket {/,/^}/s/^ *port: *//p' -e 's/^port: *//p' "$conf" | sort -u | tr '\n' ' ')
+if ! grep -qx '[0-9][0-9]*' <<<"$closed"; then bad "$name" "NATS_CLOSED_WS_PORT not found in scripts/e2e.sh: [$closed]"
+elif [ "$(wc -w <<<"$open_ports")" != 2 ]; then bad "$name" "want nats.conf's client and websocket ports, got [$open_ports]"
+elif has " $open_ports" " $closed "; then bad "$name" "$closed is open in nats.conf (ports: $open_ports)"
+else ok "$name"; fi
 
 # --- default: direct only ----------------------------------------------------
 name="default is direct"
@@ -170,6 +228,8 @@ if expect_rc "$name" 0; then
   elif [ "$created" != "$removed" ] || [ "$(wc -l <<<"$created")" != 2 ]; then bad "$name" "networks created [$created] removed [$removed]"
   elif [ "$started" != "$rmd" ]; then bad "$name" "containers started [$started] removed [$rmd]"
   elif grep -v '^t4stub-' <<<"$started$(printf '\n%s' $created)" | grep -q .; then bad "$name" "name without the id prefix: $started $created"
+  elif [ "$(cat "$tmp/out/nats-ws/container.log")" != "fake terminal" ]; then bad "$name" "container.log: $(cat "$tmp/out/nats-ws/container.log")"
+  elif ! grep -q 'Server is ready' "$tmp/out/nats-tcp/nats.log"; then bad "$name" "nats.log: $(cat "$tmp/out/nats-tcp/nats.log")"
   else ok "$name"; fi
 fi
 
@@ -182,6 +242,17 @@ if expect_rc "$name" 1; then
   elif ! has "$OUTPUT" '[e2e] summary: passed: nats-ws; failed: nats-tcp'; then bad "$name" "summary"
   else ok "$name"; fi
 fi
+# The hello must carry the transport asked for: no transport at all (an EA that
+# drops the field), the TCP fallback when WebSocket was asked for, and compose.
+for args in "nats-tcp nats-ws" "none nats-ws" "nats-ws nats-tcp --compose"; do
+  set -- $args
+  name="EA reports '$1' for $2${3:+ $3}"
+  e2e FAKE_FORCE_TRANSPORT="$1" -- --transport "$2" --id t4stub ${3:-}
+  if expect_rc "$name" 1; then
+    want=$1; [ "$want" != none ] || want="?"
+    if has "$OUTPUT" "[e2e] FAIL $2: EA connected via '$want', want '$2'"; then ok "$name"; else bad "$name" "no mismatch FAIL"; fi
+  fi
+done
 
 # --- compose -----------------------------------------------------------------
 name="compose nats-tcp"
@@ -190,7 +261,9 @@ if expect_rc "$name" 0; then
   c=$(calls)
   if ! has "$OUTPUT" '[e2e] PASS nats-tcp: EA 0.1.0 connected: login=0 server="Fake" build=1 [node=default session=s1 transport=nats-tcp]; tick'; then bad "$name" "PASS line"
   elif ! grep -q '^compose -p t4c-nats-tcp -f docker-compose.yml -f docker-compose.nats.yml --env-file .* up -d --no-build' <<<"$c"; then bad "$name" "compose up: $(grep '^compose' <<<"$c")"
-  elif ! grep -qx 'envfile NATS_WS_PORT=8081' <<<"$c" || ! grep -qx 'envfile MT5_IMAGE=fake/mt5:t' <<<"$c" || ! grep -q '^envfile NATS_EA_PASS=.' <<<"$c" || ! grep -q '^envfile NATS_GO_PASS=.' <<<"$c"; then bad "$name" "env file: $(grep '^envfile' <<<"$c" | tr '\n' ' ')"
+  elif ! grep -qx 'envfile NATS_WS_PORT=8081' <<<"$c" || ! grep -qx 'envfile MT5_IMAGE=fake/mt5:t' <<<"$c" || ! grep -qx 'envfile APP_IMAGE=gomql5e2e-app' <<<"$c" || ! grep -q '^envfile NATS_EA_PASS=.' <<<"$c" || ! grep -q '^envfile NATS_GO_PASS=.' <<<"$c"; then bad "$name" "env file: $(grep '^envfile' <<<"$c" | tr '\n' ' ')"
+  elif [ "$(cat "$tmp/out/nats-tcp/container.log")" != "fake terminal" ]; then bad "$name" "container.log (terminal t4c-nats-tcp-mt5-1): $(cat "$tmp/out/nats-tcp/container.log")"
+  elif ! grep -q 'Server is ready' "$tmp/out/nats-tcp/nats.log"; then bad "$name" "nats.log (t4c-nats-tcp-nats-1): $(cat "$tmp/out/nats-tcp/nats.log")"
   elif ! grep -q '^compose -p t4c-nats-tcp -f docker-compose.yml -f docker-compose.nats.yml --env-file .* down -v' <<<"$c"; then bad "$name" "no compose down"
   elif [ -e "$tmp/out/nats-tcp/compose.env" ]; then bad "$name" "compose.env (passwords) left in the evidence"
   else ok "$name"; fi
@@ -202,6 +275,59 @@ if expect_rc "$name" 0; then
   if ! has "$OUTPUT" '[e2e] PASS direct: EA 0.1.0 connected'; then bad "$name" "PASS line"
   elif ! grep -q '^compose -p t4c-direct -f docker-compose.yml --env-file .* up -d --no-build' <<<"$c"; then bad "$name" "compose up: $(grep '^compose' <<<"$c")"
   elif grep -q '^envfile NATS_' <<<"$c"; then bad "$name" "NATS settings in a direct env file"
+  elif ! grep -qx 'envfile APP_IMAGE=gomql5e2e-app' <<<"$c" || ! grep -qx 'envfile MT5_IMAGE=fake/mt5:t' <<<"$c"; then bad "$name" "env file: $(grep '^envfile' <<<"$c" | tr '\n' ' ')"
+  elif [ "$(cat "$tmp/out/direct/container.log")" != "fake terminal" ]; then bad "$name" "container.log (terminal t4c-direct-mt5-1): $(cat "$tmp/out/direct/container.log")"
   else ok "$name"; fi
 fi
+
+# --- the nats server's readiness ----------------------------------------------
+# The terminal starts only after the nats log says "Server is ready".
+name="terminal waits for the nats server"
+e2e FAKE_NATS_READY_AFTER=3 -- --transport nats-ws --id t4stub
+if expect_rc "$name" 0; then
+  # Line of the 4th read of the nats log (the first ready one) and of the terminal's run.
+  ready=$(grep -n '^logs t4stub-nats-ws-nats$' "$tmp/fake/calls" | sed -n '4s/:.*//p')
+  term=$(grep -n '^run name=t4stub-nats-ws-mt5 ' "$tmp/fake/calls" | sed 's/:.*//')
+  if [ -z "$ready" ] || [ -z "$term" ] || [ "$term" -lt "$ready" ]; then bad "$name" "terminal started at call ${term:-?}, nats ready at call ${ready:-?}"
+  else ok "$name"; fi
+fi
+
+# --- failures: reason, the next transport still runs, nothing is left -------
+cleaned() { # name -> 0 if every network and container started was removed
+  # (rm -f of a name that never started, e.g. a terminal after the nats server
+  # failed, is harmless and allowed).
+  local c created removed started rmd
+  c=$(calls)
+  created=$(grep -o '^network create [^ ]*' <<<"$c" | awk '{print $3}' | sort)
+  removed=$(grep -o '^network rm [^ ]*' <<<"$c" | awk '{print $3}' | sort)
+  started=$(grep -o '^run name=[^ ]*' <<<"$c" | sed 's/^run name=//' | sort)
+  rmd=$(grep -o '^rm -f [^ ]*' <<<"$c" | awk '{print $3}' | sort)
+  [ "$created" = "$removed" ] || { bad "$1" "networks created [$created] removed [$removed]"; return 1; }
+  [ -z "$(comm -23 <(echo "$started") <(echo "$rmd"))" ] ||
+    { bad "$1" "containers started [$(echo $started)] removed [$(echo $rmd)]"; return 1; }
+}
+fails() { # name, want-FAIL-line, env... -- e2e args... (each run: <failing transport>,direct)
+  local name=$1 want=$2 envs=()
+  shift 2
+  while [ "$1" != -- ]; do envs+=("$1"); shift; done
+  shift
+  # 15s: a wait that misses its exit condition reports "no tick within 15s",
+  # not the harness's 60s timeout. Later options win, so a case may lower it.
+  e2e "${envs[@]}" -- --timeout 15 "$@"
+  expect_rc "$name" 1 || return
+  has "$OUTPUT" "$want" || { bad "$name" "no '$want'"; return; }
+  has "$OUTPUT" '[e2e] PASS direct:' || { bad "$name" "direct did not run after the failure"; return; }
+  cleaned "$name" || return
+  ok "$name"
+}
+fails "nats server exits before ready" "[e2e] FAIL nats-ws: nats server exited: [1] Starting nats-server" \
+  FAKE_NATS_READY_AFTER=1000 FAKE_DEAD=t4stub-nats-ws-nats -- --transport nats-ws,direct --id t4stub
+fails "nats server dies" "[e2e] FAIL nats-ws: nats server exited" \
+  FAKE_HANG=nats-ws FAKE_DEAD=t4stub-nats-ws-nats -- --transport nats-ws,direct --id t4stub
+fails "Go app exits" "[e2e] FAIL nats-tcp: Go app exited: 2026/12/10 10:00:01 fake app error" \
+  FAKE_EXIT=nats-tcp -- --transport nats-tcp,direct --id t4stub
+fails "terminal dies" "[e2e] FAIL nats-ws: terminal container exited" \
+  FAKE_HANG=nats-ws FAKE_DEAD=t4stub-nats-ws-mt5 -- --transport nats-ws,direct --id t4stub
+fails "no tick" "[e2e] FAIL nats-tcp: no tick within 1s" \
+  FAKE_HANG=nats-tcp -- --transport nats-tcp,direct --id t4stub --timeout 1
 exit $fail
