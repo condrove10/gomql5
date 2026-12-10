@@ -112,6 +112,14 @@ int SockReadAvail(const int sock,uchar &acc[],string &err)
       int got=SocketRead(sock,tmp,avail,100);
       if(got<=0)
         {
+         // A peer that closes right after its last bytes (nats-server's
+         // -ERR 'Authorization Violation', an HTTP 400 refusing the
+         // upgrade, a close frame) makes the terminal report it readable
+         // again and then fail the read (5273). Hand over what was read
+         // first, so the caller sees the reason; the next call reports
+         // the failure.
+         if(total>0)
+            return total;
          err=StringFormat("read failed: %d",GetLastError());
          return -1;
         }
