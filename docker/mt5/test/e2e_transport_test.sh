@@ -13,6 +13,11 @@
 #   FAKE_HANG=T / FAKE_EXIT=T  the app, once the EA reports T, never ticks / exits 1
 #   FAKE_DEAD="names"       docker inspect reports these containers stopped
 #   FAKE_NATS_READY_AFTER=N the nats log says "Server is ready" from the N+1th read
+# --check large/reconnect build tools/e2eprobe; its fake prints the probe's
+# lines and, for reconnect, runs the -disrupt command (the fake `docker restart`
+# reports the container stopped until e2e.sh has looked at it once):
+#   FAKE_PROBE_FAIL=C       the probe fails check C
+#   FAKE_RECONNECT_TRANSPORT=T  the EA's new session reports transport T
 # Run: bash docker/mt5/test/e2e_transport_test.sh
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -23,8 +28,41 @@ mkdir -p "$tmp/bin"
 
 cat >"$tmp/bin/go" <<'FAKE'
 #!/bin/bash
-# go build -o OUT ./examples/basic -> a fake app at OUT
+# go build -o OUT ./examples/basic -> a fake app at OUT; ./tools/e2eprobe -> a fake probe
 [ "$1" = build ] && [ "$2" = -o ] || exit 1
+echo "go $*" >>"$FAKE_DIR/calls"
+if [ "$4" = ./tools/e2eprobe ]; then
+cat >"$3" <<'PROBE'
+#!/bin/bash
+echo "probe $* NATS_GO_USER=${NATS_GO_USER:-} NATS_GO_PASS=${NATS_GO_PASS:-} GOBRIDGE_TOKEN=${GOBRIDGE_TOKEN:-}" >>"$FAKE_DIR/calls"
+checks="" disrupt=""
+while [ $# -gt 0 ]; do
+  case $1 in -checks) checks=$2; shift ;; -disrupt) disrupt=$2; shift ;; esac
+  shift
+done
+IFS= read -r ea <"$FAKE_DIR/feed"
+echo "2026/12/10 10:00:01 EA 0.1.0 connected: login=0 server=\"Fake\" build=1"
+[ "$ea" = direct ] || echo "2026/12/10 10:00:01 NATS node=default session=s1 transport=$ea"
+echo "tick EURUSD 10:00:02.000 bid=1.1 ask=1.2"
+if [ -n "${FAKE_HANG:-}" ] && [ "$ea" = "$FAKE_HANG" ]; then read -r _ <"$FAKE_DIR/never"; fi
+IFS=, read -ra cl <<<"$checks"
+for c in "${cl[@]}"; do
+  if [ "${FAKE_PROBE_FAIL:-}" = "$c" ]; then echo "probe: FAIL $c: fake $c failure"; exit 1; fi
+  case $c in
+    large) echo "large: ok EURUSD M1 count=100000: 100000 bars, 5164058 bytes in 0.50s (attempt 1); ping ok" ;;
+    reconnect)
+      echo "reconnect: disrupt: $disrupt"
+      sh -c "$disrupt" || { echo "probe: FAIL reconnect: disrupt failed"; exit 1; }
+      echo "reconnect: disrupt done"
+      echo "reconnect: tick EURUSD 10:00:09.000 bid=1.1 ask=1.2"
+      echo "reconnect: ok node=default session s1 -> s2 transport=${FAKE_RECONNECT_TRANSPORT:-$ea}; old terminal: mt5: terminal connection closed; no tick in 3 hellos before subscribe_ticks" ;;
+  esac
+done
+echo "probe: ok"
+PROBE
+chmod +x "$3"
+exit 0
+fi
 cat >"$3" <<'APP'
 #!/bin/bash
 echo "app $* NATS_GO_USER=${NATS_GO_USER:-} NATS_GO_PASS=${NATS_GO_PASS:-} GOBRIDGE_TOKEN=${GOBRIDGE_TOKEN:-}" >>"$FAKE_DIR/calls"
@@ -64,7 +102,8 @@ case $1 in
         --name) name=$2; shift ;;
         --network) net=$2; shift ;;
         -p) pub=$2; shift ;;
-        --shm-size | -v) shift ;;
+        --shm-size) shift ;;
+        -v) echo "vol name=$name $2" >>"$calls"; shift ;;
         -e)
           kv=$2; shift
           case $kv in *=*) ;; *) kv="$kv=${!kv:-}" ;; esac # -e VAR takes the caller's value
@@ -93,14 +132,30 @@ case $1 in
         [ "$n" -le "${FAKE_NATS_READY_AFTER:-0}" ] || echo "[1] Server is ready" ;;
       *) echo "fake terminal" ;;
     esac ;;
-  port) # port NAME 4222/tcp: only what run -p published
+  port) # port NAME 4222/tcp: only what run -p published (random or fixed host port)
     exists "$2" || nosuch "$2"
-    [ "$(cat "$FAKE_DIR/pub-$2" 2>/dev/null)" = 127.0.0.1::4222 ] && [ "$3" = 4222/tcp ] ||
-      { echo "Error: No public port '$3' published for $2" >&2; exit 1; }
-    echo "127.0.0.1:49222" ;;
+    pub=$(cat "$FAKE_DIR/pub-$2" 2>/dev/null)
+    [ "$3" = 4222/tcp ] || { echo "Error: No public port '$3' published for $2" >&2; exit 1; }
+    case $pub in
+      127.0.0.1::4222) echo "127.0.0.1:49222" ;;
+      127.0.0.1:[0-9]*:4222) p=${pub#127.0.0.1:}; echo "127.0.0.1:${p%:4222}" ;;
+      *) echo "Error: No public port '$3' published for $2" >&2; exit 1 ;;
+    esac ;;
   inspect) # inspect -f '{{.State.Running}}' NAME
     exists "$4" || nosuch "$4"
+    echo "inspect $4" >>"$calls"
+    if [ -p "$FAKE_DIR/down-$4" ]; then # being restarted: wake the restart
+      echo false; timeout 10 bash -c 'echo seen >"$1"' _ "$FAKE_DIR/down-$4"; exit 0
+    fi
     case " ${FAKE_DEAD:-} " in *" $4 "*) echo false ;; *) echo true ;; esac ;;
+  restart) # restart -t N NAME: stopped until e2e.sh has inspected it once
+    n=${!#}
+    exists "$n" || nosuch "$n"
+    echo "$*" >>"$calls"
+    mkfifo "$FAKE_DIR/down-$n"
+    timeout 30 bash -c 'read -r _ <"$1"' _ "$FAKE_DIR/down-$n"; rc=$?
+    rm -f "$FAKE_DIR/down-$n"
+    [ $rc = 0 ] || { echo "fake restart: never inspected" >&2; exit 1; } ;;
   stop) echo "$*" >>"$calls" ;;
   rm)
     echo "$*" >>"$calls"
@@ -175,6 +230,12 @@ usage "repeated transport"      "'nats-ws' given twice" --transport nats-ws,nats
 usage "--transport needs value" "--transport needs a value" --transport
 usage "--id is validated"       "--id 'Bad.ID'" --id Bad.ID
 usage "--app-token not on nats" "direct transport only" --transport direct,nats-tcp --app-token other
+usage "unknown check"           "unknown check 'huge'" --check large,huge
+usage "repeated check"          "'large' given twice" --check large,reconnect,large
+usage "empty check"             "empty item" --check large,
+usage "--check needs value"     "--check needs a value" --check
+usage "reconnect needs nats"    "reconnect needs a nats-* transport" --check reconnect
+usage "probe checks host only"  "host mode only" --check large --compose --transport nats-ws
 
 # --- nats-tcp's closed port ---------------------------------------------------
 # nats-tcp only tests the fallback if the WebSocket port e2e.sh gives the EA is
@@ -330,4 +391,55 @@ fails "terminal dies" "[e2e] FAIL nats-ws: terminal container exited" \
   FAKE_HANG=nats-ws FAKE_DEAD=t4stub-nats-ws-mt5 -- --transport nats-ws,direct --id t4stub
 fails "no tick" "[e2e] FAIL nats-tcp: no tick within 1s" \
   FAKE_HANG=nats-tcp -- --transport nats-tcp,direct --id t4stub --timeout 1
+# --- --check large,reconnect (tools/e2eprobe) ------------------------------
+name="E2E_MQL5 needs an EA"
+e2e E2E_MQL5="$tmp" -- --id t4stub
+if expect_rc "$name" 2; then
+  if ! has "$OUTPUT" "E2E_MQL5=$tmp: no Experts/GoBridge/GoBridge.mq5"; then bad "$name" "message"
+  elif [ -s "$tmp/fake/calls" ]; then bad "$name" "docker/app called: $(calls | head -1)"
+  else ok "$name"; fi
+fi
+
+name="--check large,reconnect over direct,nats-ws"
+e2e E2E_MQL5=mql5 -- --transport direct,nats-ws --check large,reconnect --id t4stub
+if expect_rc "$name" 0; then
+  c=$(calls)
+  hp=$(cat "$tmp/fake/pub-t4stub-nats-ws-nats")
+  hp=${hp#127.0.0.1:}; hp=${hp%:4222}
+  pdirect=$(grep '^probe .*-listen' <<<"$c")
+  pnats=$(grep '^probe .*-transport nats' <<<"$c")
+  restart_line=$(grep -n '^restart ' <<<"$c" | sed 's/:.*//')
+  # e2e.sh looked at the nats container while it was down (the fake restart
+  # waits for that) and did not fail the run.
+  if ! grep -qx 'go build -o .*/e2eprobe ./tools/e2eprobe' <<<"$c" || grep -q 'examples/basic' <<<"$c"; then bad "$name" "builds: $(grep '^go ' <<<"$c")"
+  elif ! has "$pdirect" "-listen 127.0.0.1:7788 -tick-wait 60s -checks large NATS_GO_USER= NATS_GO_PASS= GOBRIDGE_TOKEN=e2e-token"; then bad "$name" "direct probe: $pdirect"
+  elif ! has "$OUTPUT" "[e2e] direct: --check reconnect is for nats-*"; then bad "$name" "no note that direct skips reconnect"
+  elif ! grep -qx '[0-9][0-9]*' <<<"$hp"; then bad "$name" "nats port not fixed: $(cat "$tmp/fake/pub-t4stub-nats-ws-nats")"
+  elif ! has "$pnats" "-transport nats -nats-url nats://127.0.0.1:$hp -tick-wait 60s -checks large,reconnect -disrupt docker restart -t 10 t4stub-nats-ws-nats NATS_GO_USER=go "; then bad "$name" "nats probe: $pnats"
+  elif [ -z "$restart_line" ] || ! grep -qx 'restart -t 10 t4stub-nats-ws-nats' <<<"$c"; then bad "$name" "no nats restart: $(grep '^restart' <<<"$c")"
+  elif ! has "$OUTPUT" '[e2e] PASS direct: EA 0.1.0 connected: login=0 server="Fake" build=1; tick EURUSD 10:00:02.000 bid=1.1 ask=1.2'; then bad "$name" "direct PASS line"
+  elif ! has "$OUTPUT" "[e2e]       large: ok EURUSD M1 count=100000: 100000 bars, 5164058 bytes"; then bad "$name" "no large line"
+  elif [ "$(grep -c '^\[e2e\]       large: ok' <<<"$OUTPUT")" != 2 ]; then bad "$name" "want a large line per transport"
+  elif ! has "$OUTPUT" "[e2e]       reconnect: ok node=default session s1 -> s2 transport=nats-ws"; then bad "$name" "no reconnect line"
+  elif [ "$(grep -c '^\[e2e\]       reconnect: ok' <<<"$OUTPUT")" != 1 ]; then bad "$name" "reconnect ran for direct"
+  elif ! grep -qx "vol name=t4stub-direct-mt5 $root/mql5:/opt/gobridge/mql5:ro" <<<"$c" || ! grep -qx "vol name=t4stub-nats-ws-mt5 $root/mql5:/opt/gobridge/mql5:ro" <<<"$c"; then bad "$name" "E2E_MQL5 mounts: $(grep '^vol' <<<"$c")"
+  else cleaned "$name" && ok "$name"; fi
+fi
+
+name="no E2E_MQL5: the image's EA"
+e2e -- --transport nats-tcp --check large --id t4stub
+if expect_rc "$name" 0; then
+  if grep -q '^vol name=t4stub-nats-tcp-mt5 .*/opt/gobridge' "$tmp/fake/calls"; then bad "$name" "terminal mounts an EA tree"
+  elif [ "$(cat "$tmp/fake/pub-t4stub-nats-tcp-nats")" != 127.0.0.1::4222 ]; then bad "$name" "fixed port without reconnect"
+  elif grep -q '\-disrupt' "$tmp/fake/calls"; then bad "$name" "-disrupt without reconnect"
+  else ok "$name"; fi
+fi
+
+fails "probe check fails" "[e2e] FAIL nats-ws: Go app exited: probe: FAIL reconnect: fake reconnect failure" \
+  FAKE_PROBE_FAIL=reconnect -- --transport nats-ws,direct --check reconnect --id t4stub
+fails "EA reconnects over another transport" "[e2e] FAIL nats-ws: EA reconnected via 'nats-tcp', want 'nats-ws'" \
+  FAKE_RECONNECT_TRANSPORT=nats-tcp -- --transport nats-ws,direct --check reconnect --id t4stub
+fails "probe never finishes" "[e2e] FAIL nats-tcp: probe not done within 1s (last: tick EURUSD 10:00:02.000 bid=1.1 ask=1.2)" \
+  FAKE_HANG=nats-tcp -- --transport nats-tcp,direct --check large --id t4stub --timeout 1
+
 exit $fail

@@ -18,6 +18,21 @@
 #                      nats-tcp  the same, but the EA's WebSocket port points at a
 #                                closed port, so it must fall back to plain TCP
 #                    nats-*: the transport the EA reports in its hello must match.
+#   --check LIST     what each transport must pass, a comma list (host mode only):
+#                      tick       the first tick after subscribe_ticks (default;
+#                                 always checked)
+#                      large      copy_rates_from_pos EURUSD M1 count=100000: a
+#                                 result over 1 MiB (about 5 MB) within 30s,
+#                                 decoded, then a ping. Catches a quadratic
+#                                 response builder and a max_payload (nats.conf)
+#                                 or MAX_FRAME below the response
+#                      reconnect  nats-* only (direct: see goldrec-e2e.sh
+#                                 --restart): the nats server is restarted; the
+#                                 old Terminal must close, the EA come back as a
+#                                 new session, send no tick for 3 hellos (its tick
+#                                 subscriptions are gone) and tick again once the
+#                                 Go side subscribes on the new Terminal
+#                    large/reconnect run tools/e2eprobe instead of examples/basic.
 #   --compose        run docker-compose.yml (plus docker-compose.nats.yml for nats-*)
 #                    instead of host mode
 #   --id ID          prefix of every container, network and compose project the run
@@ -27,7 +42,9 @@
 #   --app-token T    token the Go app expects (default: same; set differently to test
 #                    rejection; direct transport in host mode only)
 #   --port P         Go server port, direct host mode (default 7788)
-#   --timeout S      seconds to wait for the first tick, per transport (default 300)
+#   --timeout S      seconds to wait for the first tick (with --check large or
+#                    reconnect: for every check), per transport (default 300; 600
+#                    with large/reconnect)
 #   --out DIR        evidence directory (default e2e-out/<timestamp>), one
 #                    subdirectory per transport
 #
@@ -35,7 +52,8 @@
 # networking and dials 127.0.0.1:P. nats-*: the terminal and the nats server
 # share the network <id>-<transport>-net; the EA reaches the server by its
 # container name (the entrypoint resolves it), the app through a port published
-# on 127.0.0.1. The NATS passwords are random for every run.
+# on 127.0.0.1 (with --check reconnect a fixed free port, which a restart keeps).
+# The NATS passwords are random for every run.
 #
 # Build-time environment (all optional, for proxies/rate limits):
 #   E2E_CA_CERT=path  CA bundle passed as the ca_cert build secret
@@ -45,8 +63,11 @@
 # E2E_IMAGE=tag (default gomql5/mt5:local): image to build (--build) and run
 #   (--compose passes it as MT5_IMAGE).
 # E2E_POLL=S (default 5): seconds between checks while waiting for the tick.
+# E2E_MQL5=dir (host mode): mount this mql5/ tree over the image's
+#   /opt/gobridge/mql5, so the terminal compiles that EA at start (test an EA
+#   change, or inject a fault, without rebuilding the image).
 #
-# Exit 0 = a tick over every transport; 1 = failure (reasons printed, evidence
+# Exit 0 = a tick (and every --check) over every transport; 1 = failure (reasons printed, evidence
 # in --out); 2 = bad usage.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -60,13 +81,14 @@ APP_IMAGE=gomql5e2e-app
 usage_err() { echo "e2e: $*" >&2; exit 2; }
 val() { [ -n "${2:-}" ] || usage_err "$1 needs a value"; }
 
-IMAGE_ONLY=0 BUILD=0 COMPOSE=0 KEEP=0 TOKEN=e2e-token APP_TOKEN="" PORT=7788 TIMEOUT=300 OUT=""
-TRANSPORTS=direct ID=""
+IMAGE_ONLY=0 BUILD=0 COMPOSE=0 KEEP=0 TOKEN=e2e-token APP_TOKEN="" PORT=7788 TIMEOUT="" OUT=""
+TRANSPORTS=direct ID="" CHECKS=tick
 while [ $# -gt 0 ]; do
   case $1 in
     --build) BUILD=1 ;;
     --image-only) IMAGE_ONLY=1 ;;
     --transport) val "$1" "${2:-}"; TRANSPORTS=$2; shift ;;
+    --check) val "$1" "${2:-}"; CHECKS=$2; shift ;;
     --compose) COMPOSE=1 ;;
     --id) val "$1" "${2:-}"; ID=$2; shift ;;
     --keep) KEEP=1 ;;
@@ -95,6 +117,31 @@ for t in "${TLIST[@]}"; do
   case $seen in *",$t,"*) usage_err "--transport: '$t' given twice" ;; esac
   seen="$seen$t,"
 done
+
+# --check: the same rules.
+case ",$CHECKS," in *,,*) usage_err "--check '$CHECKS': empty item" ;; esac
+IFS=, read -ra CLIST <<<"$CHECKS"
+seen="," LARGE=0 RECONNECT=0
+for c in "${CLIST[@]}"; do
+  case $c in
+    tick) ;;
+    large) LARGE=1 ;;
+    reconnect) RECONNECT=1 ;;
+    *) usage_err "--check: unknown check '$c' (want tick, large or reconnect)" ;;
+  esac
+  case $seen in *",$c,"*) usage_err "--check: '$c' given twice" ;; esac
+  seen="$seen$c,"
+done
+PROBE=$((LARGE | RECONNECT))
+if [ $PROBE = 1 ] && [ $COMPOSE = 1 ]; then usage_err "--check large/reconnect: host mode only"; fi
+if [ $RECONNECT = 1 ] && [ $HAS_NATS = 0 ]; then usage_err "--check reconnect needs a nats-* transport"; fi
+MQL5_MOUNT=()
+if [ -n "${E2E_MQL5:-}" ]; then
+  [ $COMPOSE = 0 ] || usage_err "E2E_MQL5 is host mode only"
+  [ -f "$E2E_MQL5/Experts/GoBridge/GoBridge.mq5" ] || usage_err "E2E_MQL5=$E2E_MQL5: no Experts/GoBridge/GoBridge.mq5"
+  MQL5_MOUNT=(-v "$(cd "$E2E_MQL5" && pwd):/opt/gobridge/mql5:ro")
+fi
+if [ -z "$TIMEOUT" ]; then TIMEOUT=300; [ $PROBE = 0 ] || TIMEOUT=600; fi
 
 TS=$(date +%Y%m%d-%H%M%S)
 ID="${ID:-gomql5-e2e-$TS}"
@@ -140,7 +187,9 @@ if [ $IMAGE_ONLY = 1 ]; then
 fi
 
 # The app, built once for every transport.
-if [ $COMPOSE = 0 ]; then
+if [ $PROBE = 1 ]; then
+  go build -o "$OUT/e2eprobe" ./tools/e2eprobe
+elif [ $COMPOSE = 0 ]; then
   go build -o "$OUT/basic" ./examples/basic
 else
   mapfile -t BA < <(build_args)
@@ -149,11 +198,32 @@ else
 fi
 
 randhex() { od -An -N12 -tx1 /dev/urandom | tr -d ' \n'; }
+# A local port nothing listens on (bash connects to it: refused = free).
+free_port() {
+  local p
+  for _ in $(seq 1 20); do
+    p=$((20000 + RANDOM % 20000))
+    if ! (: <"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+# app_cmd transport: the Go side's program (APP) and the arguments that end its
+# command line (APP_ARGS).
+app_cmd() {
+  if [ $PROBE = 0 ]; then
+    APP=("$OUT/basic") APP_ARGS=(-ticks 1)
+    return
+  fi
+  local c=""
+  [ $LARGE = 0 ] || c=large
+  [ $RECONNECT = 0 ] || [ "$1" = direct ] || c="${c:+$c,}reconnect"
+  APP=("$OUT/e2eprobe") APP_ARGS=(-tick-wait 60s -checks "$c")
+}
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]; }
 
 # State of the transport being run; cleanup_one undoes what it names.
 T="" TOUT="" CONTAINER="" NATS_C="" NET="" PROJECT="" ENVF="" APP_PID=""
-CFILES=()
+CFILES=() APP=() APP_ARGS=()
 
 app_log() {
   if [ -n "$PROJECT" ]; then
@@ -201,20 +271,27 @@ trap cleanup_one EXIT
 trap 'exit 130' INT TERM
 
 start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER, NATS_C, NET, APP_PID
-  local t=$1 ws=$2 eap=$3 gop=$4 addr="" deadline
+  local t=$1 ws=$2 eap=$3 gop=$4 addr="" deadline pub=127.0.0.1::4222 hp
   CONTAINER="$ID-$t-mt5"
   if [ "$t" = direct ]; then
     say "$t: Go app on 127.0.0.1:$PORT, terminal $CONTAINER (host network)"
-    GOBRIDGE_TOKEN="$APP_TOKEN" "$OUT/basic" -listen "127.0.0.1:$PORT" -ticks 1 >"$TOUT/app.log" 2>&1 &
+    app_cmd "$t"
+    [ $RECONNECT = 0 ] || say "$t: --check reconnect is for nats-* (direct: scripts/goldrec-e2e.sh --restart)"
+    GOBRIDGE_TOKEN="$APP_TOKEN" "${APP[@]}" -listen "127.0.0.1:$PORT" "${APP_ARGS[@]}" >"$TOUT/app.log" 2>&1 &
     APP_PID=$!
-    docker run -d --name "$CONTAINER" --network host --shm-size 512m \
+    docker run -d --name "$CONTAINER" --network host --shm-size 512m "${MQL5_MOUNT[@]}" \
       -e GOBRIDGE_TOKEN="$TOKEN" -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT="$PORT" "$IMAGE" >/dev/null ||
       { START_ERR="docker run $CONTAINER failed"; return 1; }
     return 0
   fi
   NET="$ID-$t-net" NATS_C="$ID-$t-nats"
+  if [ $RECONNECT = 1 ]; then
+    # docker restart gives a port published as 127.0.0.1::4222 a new number.
+    hp=$(free_port) || { START_ERR="no free local port for the nats server"; return 1; }
+    pub="127.0.0.1:$hp:4222"
+  fi
   docker network create "$NET" >/dev/null || { START_ERR="docker network create $NET failed"; return 1; }
-  NATS_EA_PASS=$eap NATS_GO_PASS=$gop docker run -d --name "$NATS_C" --network "$NET" -p 127.0.0.1::4222 \
+  NATS_EA_PASS=$eap NATS_GO_PASS=$gop docker run -d --name "$NATS_C" --network "$NET" -p "$pub" \
     -e NATS_EA_PASS -e NATS_GO_PASS -v "$(pwd)/docker/nats/nats.conf:/etc/nats/nats.conf:ro" \
     "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null || { START_ERR="docker run $NATS_C failed"; return 1; }
   deadline=$((SECONDS + 60))
@@ -226,9 +303,11 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
   addr=$(docker port "$NATS_C" 4222/tcp | head -1)
   [ -n "$addr" ] || { START_ERR="no published port for $NATS_C 4222"; return 1; }
   say "$t: nats $NATS_C (app: nats://$addr), terminal $CONTAINER on $NET, EA WebSocket port $ws"
-  NATS_GO_USER=go NATS_GO_PASS=$gop "$OUT/basic" -transport nats -nats-url "nats://$addr" -ticks 1 >"$TOUT/app.log" 2>&1 &
+  app_cmd "$t"
+  [ $RECONNECT = 0 ] || APP_ARGS+=(-disrupt "docker restart -t 10 $NATS_C")
+  NATS_GO_USER=go NATS_GO_PASS=$gop "${APP[@]}" -transport nats -nats-url "nats://$addr" "${APP_ARGS[@]}" >"$TOUT/app.log" 2>&1 &
   APP_PID=$!
-  NATS_EA_PASS=$eap docker run -d --name "$CONTAINER" --network "$NET" --shm-size 512m \
+  NATS_EA_PASS=$eap docker run -d --name "$CONTAINER" --network "$NET" --shm-size 512m "${MQL5_MOUNT[@]}" \
     -e GOBRIDGE_TRANSPORT=nats -e NATS_HOST="$NATS_C" -e NATS_WS_PORT="$ws" -e NATS_EA_PASS "$IMAGE" >/dev/null ||
     { START_ERR="docker run $CONTAINER failed"; return 1; }
 }
@@ -252,15 +331,21 @@ start_compose() { # transport, ws port, EA password, Go password -> sets PROJECT
     { START_ERR="compose up: $(tail -3 "$TOUT/compose-up.log" | tr '\n' ' ')"; return 1; }
 }
 
+restarting_nats() { # app log -> 0 between the probe's disrupt lines
+  grep -q '^reconnect: disrupt: ' <<<"$1" && ! grep -q '^reconnect: disrupt done$' <<<"$1"
+}
+
 wait_tick() { # -> RESULT=pass|fail, REASON
-  local deadline=$((SECONDS + TIMEOUT)) alive log
+  local deadline=$((SECONDS + TIMEOUT)) alive log done_re='^tick '
+  # The probe exits after its last check.
+  [ $PROBE = 0 ] || done_re='^probe: ok$'
   RESULT="" REASON=""
   while :; do
     # Liveness before the log: a log read after the app exited is complete.
     alive=1
     if [ -n "$APP_PID" ] && ! kill -0 "$APP_PID" 2>/dev/null; then alive=0; fi
     log=$(app_log || true)
-    if grep -q '^tick ' <<<"$log"; then RESULT=pass; return; fi
+    if grep -q "$done_re" <<<"$log"; then RESULT=pass; return; fi
     if grep -q 'handshake rejected' <<<"$log"; then
       RESULT=fail REASON="Go server rejected the EA: $(grep -o 'handshake rejected[^"]*' <<<"$log" | head -1)"; return
     fi
@@ -269,8 +354,15 @@ wait_tick() { # -> RESULT=pass|fail, REASON
       RESULT=fail REASON="container: $(docker logs "$CONTAINER" 2>&1 | grep -E 'compilation failed|cannot resolve' | head -1)"; return
     fi
     running "$CONTAINER" || { RESULT=fail REASON="terminal container exited"; return; }
-    if [ -n "$NATS_C" ] && ! running "$NATS_C"; then RESULT=fail REASON="nats server exited"; return; fi
-    [ $SECONDS -lt $deadline ] || { RESULT=fail REASON="no tick within ${TIMEOUT}s"; return; }
+    # Down on purpose while the reconnect check restarts it.
+    if [ -n "$NATS_C" ] && ! running "$NATS_C" && ! restarting_nats "$log"; then
+      RESULT=fail REASON="nats server exited"; return
+    fi
+    if [ $SECONDS -ge $deadline ]; then
+      RESULT=fail REASON="no tick within ${TIMEOUT}s"
+      [ $PROBE = 0 ] || REASON="probe not done within ${TIMEOUT}s (last: $(tail -1 <<<"$log"))"
+      return
+    fi
     sleep "$POLL"
   done
 }
@@ -297,6 +389,10 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
   if [ "$RESULT" = pass ] && [ -n "$want" ]; then
     got=$(grep -m1 -o ' NATS node=.* transport=[a-z-]*' <<<"$log" | sed 's/.*transport=//' || true)
     [ "$got" = "$want" ] || RESULT=fail REASON="EA connected via '${got:-?}', want '$want'"
+    if [ "$RESULT" = pass ] && [ $RECONNECT = 1 ]; then
+      got=$(grep -m1 -o '^reconnect: ok .* transport=[a-z-]*' <<<"$log" | sed 's/.*transport=//' || true)
+      [ "$got" = "$want" ] || RESULT=fail REASON="EA reconnected via '${got:-?}', want '$want'"
+    fi
   fi
   cleanup_one
   if [ "$RESULT" = pass ]; then
@@ -304,6 +400,7 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     node=$(grep -m1 ' NATS node=' <<<"$log" | sed 's/^.* NATS //' || true)
     tick=$(grep -m1 '^tick ' <<<"$log" || true)
     say "PASS $t: $conn${node:+ [$node]}; $tick"
+    while IFS= read -r l; do say "      $l"; done < <(grep -E '^(large|reconnect): ok ' <<<"$log" || true)
     PASSED+=("$t")
   else
     say "FAIL $t: $REASON"
