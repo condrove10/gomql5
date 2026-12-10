@@ -4,35 +4,24 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| CODEX session-6 review: diff + claim parity | Done: R1-R7, nits, R5 option C, R6 option B merged into local `main` | ATTENDED | On | 2026-12-03 |
+| CODEX session-6 review: diff + claim parity | Done: R1-R7, nits, R5 option C, R6 option B on `main` (pushed, default branch); cleanup done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
 ## Worktrees
 
 ```mermaid
 gitGraph
-  commit id: "7f80b85"
-  branch "e2e/live-hardening"
-  commit id: "536ec8f (30 commits)"
-  branch "review/codex-session6"
-  commit id: "015768c codex as delivered"
-  commit id: "7acef5f status"
-  commit id: "bacc51f R4"
-  commit id: "1836f78 R1-R3"
-  checkout "e2e/live-hardening"
-  merge "review/codex-session6"
-  branch main
+  commit id: "536ec8f e2e/live-hardening (30 commits)"
+  commit id: "7a5057a CODEX + R1-R4"
+  commit id: "a76f66c R7 + nits"
+  commit id: "2b038e6 R5 + R6"
 ```
 
 | Worktree path | Branch | Task | Stage | Last commit | Next step | Tier |
 |---|---|---|---|---|---|---|
-| /home/condrove10/github/gomql5 | claude/blissful-pascal-1g9ubj | (default branch, untouched) | - | 7f80b85 Merge pull request #8 | - | - |
-| /home/condrove10/github/gomql5-codex-review | e2e/live-hardening (local; `review/codex-session6` merged at 1836f78) | CODEX review | Merged | merge commit (this one) | Staging nits on `staging/codex-nits` | top |
-| (no worktree) | main (local, = e2e/live-hardening, no upstream) | - | Created | 7a5057a | User sets upstream | - |
-| /home/condrove10/github/gomql5-staging | staging/codex-nits | R7 + nits | Merged (a76f66c) | cd695f4 | - | top |
-| /home/condrove10/github/gomql5-ledger | fix/ledger-repair | R5 + R6 | Merged | 8e52b83 maps: ledger repair symbols | User sets upstream for main | top |
+| /home/condrove10/github/gomql5 | main (tracks origin/main; remote default) | - | Done | see `git log -1` | Next ROADMAP item | - |
 
-Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on this host; git wins.
+All other branches (local and on origin) had no commits outside `main` and were deleted on 2026-12-10; their worktrees were removed.
 
 ## Tasks
 
@@ -79,6 +68,7 @@ Prior-session worktrees (`../gomql5-claude-blissful-pascal-1g9ubj*`) are not on 
 | 2026-12-02 | Create local `main` at merged `e2e/live-hardening`; upstream handled later with the user | Answer 4 | User (tip choice: agent) |
 | 2026-12-03 | Merge staging; implement R5 option C and R6 option B | "yes and go ahead" | User |
 | 2026-12-03 | R5 escalation: 3 consecutive failed polls OR 5 min unusable, whichever first; named constants, no flag | User did not choose; restart is cheap and runs the repair | Agent choice, reported |
+| 2026-12-10 | Delete every branch with no commits outside `main` (local + origin), remove worktrees, scratch copies and `gomql5/mt5:local` | User: "cleanup, get rid of the other branches" | User |
 | 2026-12-02 | Commits use repo committer identity via `-c user.*` (no git identity configured) | Host has no global identity | Agent choice, reported |
 
 ## Assumptions
