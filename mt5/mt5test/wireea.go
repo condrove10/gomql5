@@ -108,6 +108,29 @@ const (
 	sidDiscover = 2
 )
 
+// The EA's wire literals that WireEA sends, spelled out here (not taken from
+// mt5/natsbridge) so the mirror stays independent of the Go side.
+// natsbridge's TestEAWireMatchesContract parses them out of GoBridge.mq5 and
+// Nats.mqh and compares the three: EA source, these, natsbridge.
+const (
+	WireSubjectHello    = "gomql5.hello"    // GoBridge.mq5 SUBJ_HELLO
+	WireSubjectBye      = "gomql5.bye"      // GoBridge.mq5 SUBJ_BYE
+	WireSubjectDiscover = "gomql5.discover" // GoBridge.mq5 SUBJ_DISCOVER
+	WireTransportTCP    = "nats-tcp"        // Nats.mqh CTcpStream::Transport
+	WireTransportWS     = "nats-ws"         // Nats.mqh CWsStream::Transport
+	// WireTooLarge prefixes the E_FAIL message of NatsRpc's oversize reply.
+	WireTooLarge = "response too large: "
+)
+
+// WireByeKeys are the keys of GoBridge.mq5 ByeJson, in order.
+var WireByeKeys = []string{"node", "session"}
+
+// WireRPCSubject is the subject NatsOnReady subscribes first (sid 1).
+func WireRPCSubject(node string) string { return "gomql5." + node + ".rpc" }
+
+// WireEventSubject is the subject NatsEvent publishes event on.
+func WireEventSubject(node, event string) string { return "gomql5." + node + ".evt." + event }
+
 // NewWire returns a wire-level fake EA for node that authenticates as
 // user/pass, with the same default hello and handlers as New.
 func NewWire(node, user, pass string) *WireEA {
@@ -141,7 +164,7 @@ func (w *WireEA) Connect(host string, wsPort, tcpPort int) error {
 	if wsPort > 0 {
 		c, r, err := wsDial(host, wsPort, cto)
 		if err == nil {
-			w.conn, w.ws, w.transport, rest = c, true, "nats-ws", r
+			w.conn, w.ws, w.transport, rest = c, true, WireTransportWS, r
 		} else {
 			w.fallback = err.Error()
 		}
@@ -151,7 +174,7 @@ func (w *WireEA) Connect(host string, wsPort, tcpPort int) error {
 		if err != nil {
 			return fmt.Errorf("tcp: %w", err)
 		}
-		w.conn, w.transport = c, "nats-tcp"
+		w.conn, w.transport = c, WireTransportTCP
 	}
 	w.Hello.Transport = w.transport
 	go w.readLoop(rest)
@@ -166,10 +189,10 @@ func (w *WireEA) Connect(host string, wsPort, tcpPort int) error {
 		<-w.done
 		return errors.New("mt5test: nats handshake: no INFO/PONG in time")
 	}
-	if err := w.sendStr("SUB gomql5." + w.Hello.Node + ".rpc " + strconv.Itoa(sidRPC) + "\r\n"); err != nil {
+	if err := w.sendStr("SUB " + WireRPCSubject(w.Hello.Node) + " " + strconv.Itoa(sidRPC) + "\r\n"); err != nil {
 		return err
 	}
-	if err := w.sendStr("SUB gomql5.discover " + strconv.Itoa(sidDiscover) + "\r\n"); err != nil {
+	if err := w.sendStr("SUB " + WireSubjectDiscover + " " + strconv.Itoa(sidDiscover) + "\r\n"); err != nil {
 		return err
 	}
 	return w.PublishHello()
@@ -256,7 +279,7 @@ func WSAccept(key string) string {
 	return base64.StdEncoding.EncodeToString(h[:])
 }
 
-// Transport is "nats-ws" or "nats-tcp" once connected.
+// Transport is WireTransportWS or WireTransportTCP once connected.
 func (w *WireEA) Transport() string { return w.transport }
 
 // Fallback is why the WebSocket was not used ("" when it was, or not tried).
@@ -378,7 +401,7 @@ func (w *WireEA) PublishHello() error {
 		`,"node":` + mqlQuote(h.Node) +
 		`,"session":` + mqlQuote(h.Session) +
 		`,"transport":` + mqlQuote(h.Transport) + "}"
-	return w.Publish("gomql5.hello", "", []byte(b))
+	return w.Publish(WireSubjectHello, "", []byte(b))
 }
 
 // SendEvent publishes an event object on gomql5.<node>.evt.<event> (NatsEvent).
@@ -388,14 +411,22 @@ func (w *WireEA) SendEvent(event string, data any) error {
 		return err
 	}
 	b, _ := json.Marshal(protocol.Envelope{Type: protocol.TypeEvent, Event: event, Data: d})
-	return w.Publish("gomql5."+w.Hello.Node+".evt."+event, "", b)
+	return w.Publish(WireEventSubject(w.Hello.Node, event), "", b)
 }
 
 // Bye publishes {"node","session"} on gomql5.bye and waits for the server to
 // have it (NatsShutdown: Publish, then Flush(1000)). It does not disconnect.
 func (w *WireEA) Bye() error {
-	b := `{"node":` + mqlQuote(w.Hello.Node) + `,"session":` + mqlQuote(w.Hello.Session) + "}"
-	if err := w.Publish("gomql5.bye", "", []byte(b)); err != nil {
+	vals := map[string]string{"node": w.Hello.Node, "session": w.Hello.Session}
+	b := "{"
+	for i, k := range WireByeKeys {
+		if i > 0 {
+			b += ","
+		}
+		b += mqlQuote(k) + ":" + mqlQuote(vals[k])
+	}
+	b += "}"
+	if err := w.Publish(WireSubjectBye, "", []byte(b)); err != nil {
 		return err
 	}
 	return w.Flush(time.Second)
@@ -802,8 +833,8 @@ func (w *WireEA) onMsg(sid int, reply string, data []byte) error {
 			}
 			_ = json.Unmarshal(data, &req)
 			why := fmt.Sprintf("payload of %d bytes exceeds the server's max_payload %d", len(out), w.MaxPayload())
-			out = []byte(`{"type":"res","id":` + strconv.FormatInt(req.ID, 10) + `,"ok":false,"error":{"code":-1,"message":` +
-				mqlQuote("response too large: "+why) + "}}")
+			out = []byte(`{"type":"res","id":` + strconv.FormatInt(req.ID, 10) + `,"ok":false,"error":{"code":` + strconv.Itoa(protocol.ErrCodeFail) + `,"message":` +
+				mqlQuote(WireTooLarge+why) + "}}")
 		}
 		return w.Publish(reply, "", out)
 	case sidDiscover:

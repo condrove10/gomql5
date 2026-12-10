@@ -27,16 +27,43 @@ func TestWireEAMatchesMQL5Source(t *testing.T) {
 	ws := readSrc(t, "../../mql5/Include/GoBridge/Ws.mqh")
 	nats := readSrc(t, "../../mql5/Include/GoBridge/Nats.mqh")
 
-	// Ws.mqh Connect: req="GET "+path+" HTTP/1.1\r\n"; req+="Name: ...\r\n"
+	// Ws.mqh Connect builds the request in one block, from the request line
+	// to StrToBytes: every line of it must be the request line, one strict
+	// req+="Name: value\r\n"; header line, or the last of those with the
+	// blank line. Anything else fails, so a header added in another style
+	// (e.g. an Origin) cannot slip past the comparison below.
+	const reqLine = `string req="GET "+path+" HTTP/1.1\r\n";`
+	start, end := strings.Index(ws, reqLine), strings.Index(ws, "StrToBytes(req")
+	if start < 0 || end < start || strings.Count(ws, reqLine) != 1 || !strings.Contains(nats, `m_ws.Connect(host,port,"/",timeout_ms)`) {
+		t.Fatal("Ws.mqh request line changed")
+	}
+	headRe := regexp.MustCompile(`^req\+="([A-Za-z-]+): ([^"\\]*|"\+[^;]*\+")\\r\\n(\\r\\n)?";$`)
 	var mqlHeads []string
-	for _, m := range regexp.MustCompile(`req\+="([A-Za-z-]+): ([^"]*?)(?:"\+[^;]*)?\\r\\n(?:\\r\\n)?";`).FindAllStringSubmatch(ws, -1) {
-		mqlHeads = append(mqlHeads, m[1]+": "+m[2])
+	ended := false
+	for _, l := range strings.Split(ws[start+len(reqLine):end], "\n") {
+		l = strings.TrimSpace(l)
+		switch {
+		case l == "" || l == "uchar b[];" || l == "int n=":
+			continue
+		case ended:
+			t.Fatalf("Ws.mqh request block: %q after the terminating blank line", l)
+		}
+		m := headRe.FindStringSubmatch(l)
+		if m == nil {
+			t.Fatalf("Ws.mqh request block: %q is not a req+=\"Name: value\\r\\n\"; line", l)
+		}
+		v := m[2]
+		if strings.HasPrefix(v, `"+`) { // computed (Host, Sec-WebSocket-Key)
+			v = ""
+		}
+		mqlHeads = append(mqlHeads, m[1]+": "+v)
+		ended = m[3] != ""
+	}
+	if !ended || strings.Count(ws[start:end], `\r\n`) != len(mqlHeads)+2 {
+		t.Fatalf("Ws.mqh request block: %d header lines %q, terminator found %v", len(mqlHeads), mqlHeads, ended)
 	}
 	if len(mqlHeads) != 5 {
 		t.Fatalf("found %d header lines in Ws.mqh: %q", len(mqlHeads), mqlHeads)
-	}
-	if !strings.Contains(ws, `string req="GET "+path+" HTTP/1.1\r\n";`) || !strings.Contains(nats, `m_ws.Connect(host,port,"/",timeout_ms)`) {
-		t.Fatal("Ws.mqh request line changed")
 	}
 
 	srv := newScripted(t)
@@ -102,12 +129,26 @@ func TestWireEAMatchesMQL5Source(t *testing.T) {
 	if err := json.Unmarshal([]byte(obj), &cm); err != nil {
 		t.Fatalf("CONNECT object %q: %v", obj, err)
 	}
-	for _, m := range regexp.MustCompile(`\\"([a-z_]+)\\":(false|true|\d+|\\"mql5\\")`).FindAllStringSubmatch(fn, -1) {
+	// Every value that is a literal in Nats.mqh (bool, number, or a string
+	// not concatenated with a variable) is compared; the rest must be the
+	// four values taken from Open's arguments.
+	literal := map[string]bool{}
+	for _, m := range regexp.MustCompile(`\\"([a-z_]+)\\":(false|true|-?\d+|\\"[^\\"]*\\")`).FindAllStringSubmatch(fn, -1) {
+		literal[m[1]] = true
 		want := strings.ReplaceAll(m[2], `\"`, `"`)
 		b, _ := json.Marshal(cm[m[1]])
 		if string(b) != want {
 			t.Errorf("CONNECT %s = %s, Nats.mqh %s", m[1], b, want)
 		}
+	}
+	var computed []string
+	for _, k := range mqlKeys {
+		if !literal[k] {
+			computed = append(computed, k)
+		}
+	}
+	if !slices.Equal(computed, []string{"user", "pass", "name", "version"}) {
+		t.Errorf("CONNECT keys without a literal value in Nats.mqh: %q, want user, pass, name, version", computed)
 	}
 	if cm["user"] != "ea" || cm["pass"] != "p\"w\\" || cm["name"] != "gomql5-ea-n1" || cm["version"] != "test" {
 		t.Errorf("CONNECT %v", cm)
@@ -212,7 +253,11 @@ func TestWireEADecodesServerFrames(t *testing.T) {
 	if got := c.readFrame(t); got.op != 0x8 || !bytes.Equal(got.data, []byte{0x03, 0xE9}) {
 		t.Fatalf("close echo %+v", got)
 	}
-	<-w.Done()
+	select {
+	case <-w.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("connection still open after the server's close frame")
+	}
 	if !strings.Contains(w.Err().Error(), "server closed the connection (1001 bye)") || w.CloseCode() != 1001 {
 		t.Fatalf("err %v, code %d", w.Err(), w.CloseCode())
 	}

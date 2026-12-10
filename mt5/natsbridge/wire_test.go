@@ -128,9 +128,15 @@ func (wt wireTransport) connect(t *testing.T, cs confServer, ea *mt5test.WireEA)
 	}
 }
 
-// wireSetup: nats.conf server, Go side, then the wire EA (its connect hello is accepted).
+// wireSetup: nats.conf server, Go side, then the wire EA (its connect hello
+// is accepted). WireEA sends no periodic hello, so the heartbeat timeout is
+// disabled unless cfg sets one: no wire test is about heartbeats, and a
+// terminal closed by it would pass for one closed by the bye.
 func wireSetup(t *testing.T, wt wireTransport, ea *mt5test.WireEA, cfg natsbridge.Config) (confServer, *natsbridge.Server, *mt5.Terminal) {
 	t.Helper()
+	if cfg.HeartbeatTimeout == 0 {
+		cfg.HeartbeatTimeout = -1
+	}
 	cs := runConfNATS(t, nil)
 	srv := goServer(t, cs, cfg)
 	wt.connect(t, cs, ea)
@@ -237,7 +243,7 @@ func TestWireBye(t *testing.T) {
 		if err := ea.Bye(); err != nil {
 			t.Fatal(err)
 		}
-		waitDone(t, term, 5*time.Second)
+		waitDone(t, term, 30*time.Second) // only the bye can close it (no heartbeat timeout)
 		noServerErrors(t, ea)
 		// The EA then closes; on a WebSocket the server answers the close frame.
 		if err := ea.Close(); err != nil {
@@ -357,7 +363,7 @@ func TestWireFragmentedFrames(t *testing.T) {
 			if err := ea.Bye(); err != nil {
 				t.Fatal(err)
 			}
-			waitDone(t, term, 5*time.Second)
+			waitDone(t, term, 30*time.Second) // only the bye can close it (no heartbeat timeout)
 			noServerErrors(t, ea)
 			if ea.ContinuationFrames() == 0 {
 				t.Fatal("no continuation frames were sent: the messages were not fragmented")
@@ -642,6 +648,183 @@ func TestNATSConfMatchesContract(t *testing.T) {
 				t.Fatalf("err = %v, want an error naming %s", err, v)
 			}
 		})
+	}
+}
+
+// What GoBridge.mq5 and Nats.mqh put on the wire is the docs/protocol.md
+// contract: the subjects (and the SUB order that gives sids 1 and 2), the
+// bye keys, the transport names and NatsRpc's oversize E_FAIL message. Each
+// value is parsed out of the EA source and compared with natsbridge (or the
+// contract table where Go has no constant) and with mt5test.WireEA's literals,
+// so neither the EA nor the mirror can drift unnoticed.
+func TestEAWireMatchesContract(t *testing.T) {
+	ea := readFile(t, "../../mql5/Experts/GoBridge/GoBridge.mq5")
+	natsh := readFile(t, "../../mql5/Include/GoBridge/Nats.mqh")
+	agree := func(what, src, wire, want string) {
+		t.Helper()
+		if src != want {
+			t.Errorf("EA %s %q, want %q", what, src, want)
+		}
+		if wire != want {
+			t.Errorf("WireEA %s %q, want %q", what, wire, want)
+		}
+	}
+	one := func(src, re string) []string {
+		t.Helper()
+		ms := regexp.MustCompile(re).FindAllStringSubmatch(src, -1)
+		if len(ms) != 1 {
+			t.Fatalf("%d matches for %s, want 1", len(ms), re)
+		}
+		return ms[0]
+	}
+
+	// The subject defines; their values also feed the expressions below.
+	vars := map[string]string{"g_node": "N", "event": "E", "reply": "<reply>"}
+	for _, d := range []struct{ name, wire, want string }{
+		{"SUBJ_HELLO", mt5test.WireSubjectHello, natsbridge.SubjectHello},
+		{"SUBJ_BYE", mt5test.WireSubjectBye, natsbridge.SubjectBye},
+		{"SUBJ_DISCOVER", mt5test.WireSubjectDiscover, natsbridge.SubjectDiscover},
+	} {
+		v := one(ea, `#define `+d.name+`\s+"([^"]*)"`)[1]
+		vars[d.name] = v
+		agree(d.name, v, d.wire, d.want)
+	}
+
+	// NatsOnReady subscribes rpc, then discover: sids 1 and 2, because
+	// Nats.mqh numbers SUBs from 1 on every connection.
+	var subIDs, subSubj []string
+	for _, m := range regexp.MustCompile(`(\w+)=g_nats\.Subscribe\(`).FindAllStringSubmatchIndex(ea, -1) {
+		subIDs = append(subIDs, ea[m[2]:m[3]])
+		subSubj = append(subSubj, mqlEval(t, mqlArg(t, ea[m[1]:]), vars))
+	}
+	if !slices.Equal(subIDs, []string{"g_sid_rpc", "g_sid_discover"}) || strings.Count(ea, ".Subscribe(") != 2 {
+		t.Fatalf("EA subscribes %q, want g_sid_rpc then g_sid_discover and nothing else", subIDs)
+	}
+	agree("rpc subject", subSubj[0], mt5test.WireRPCSubject("N"), natsbridge.RPCSubject("N"))
+	agree("discover subject", subSubj[1], mt5test.WireSubjectDiscover, natsbridge.SubjectDiscover)
+	for _, s := range []string{`m_next_sid(1)`, `m_next_sid=1;`, `int sid=m_next_sid++;`} {
+		if strings.Count(natsh, s) != 1 {
+			t.Errorf("Nats.mqh: %q not found once; SUB sids no longer count from 1", s)
+		}
+	}
+
+	// Every Publish in the EA goes to one of the contract's EA -> Go subjects.
+	pubs := map[string]string{} // subject -> first payload argument seen
+	for _, m := range regexp.MustCompile(`\.Publish\(`).FindAllStringIndex(ea, -1) {
+		args := ea[m[1]:]
+		subj := mqlArg(t, args)
+		rest := args[len(subj)+1:]
+		reply := mqlArg(t, rest)
+		payload := mqlArg(t, rest[len(reply)+1:])
+		s := mqlEval(t, subj, vars)
+		if reply != `""` {
+			t.Errorf("EA Publish(%s) with reply subject %s", subj, reply)
+		}
+		if _, ok := pubs[s]; !ok {
+			pubs[s] = payload
+		}
+	}
+	evt := natsbridge.EventSubject("N", "E")
+	wantPubs := []string{natsbridge.SubjectHello, natsbridge.SubjectBye, evt, "<reply>"}
+	if got := slices.Sorted(maps.Keys(pubs)); !slices.Equal(got, slices.Sorted(slices.Values(wantPubs))) {
+		t.Errorf("EA publishes to %q, want %q", got, slices.Sorted(slices.Values(wantPubs)))
+	}
+	natsEvent := one(ea, `(?s)void NatsEvent\(const string event,const string json\)\s*\{(.*?)\n  \}`)[1]
+	evtArg := mqlArg(t, natsEvent[strings.Index(natsEvent, "g_nats.Publish(")+len("g_nats.Publish("):])
+	agree("event subject", mqlEval(t, evtArg, vars), mt5test.WireEventSubject("N", "E"), evt)
+	if p, ok := pubs[natsbridge.SubjectBye]; ok && p != "ByeJson()" {
+		t.Errorf("EA publishes %s on the bye subject, want ByeJson()", p)
+	}
+
+	// ByeJson: {"node","session"} (docs/protocol.md; natsbridge onBye).
+	bye := one(ea, `(?s)string ByeJson\(\)\s*\{(.*?)\n  \}`)[1]
+	var byeKeys []string
+	for _, m := range regexp.MustCompile(`w\.K[A-Za-z]+\("([a-z_]+)"`).FindAllStringSubmatch(bye, -1) {
+		byeKeys = append(byeKeys, m[1])
+	}
+	agree("ByeJson keys", strings.Join(byeKeys, ","), strings.Join(mt5test.WireByeKeys, ","), "node,session")
+
+	// Transport names: docs/protocol.md hello.transport.
+	for _, c := range []struct{ class, wire, want string }{
+		{"CTcpStream", mt5test.WireTransportTCP, "nats-tcp"},
+		{"CWsStream", mt5test.WireTransportWS, "nats-ws"},
+	} {
+		body := one(natsh, `(?s)\nclass `+c.class+` [^{]*\{(.*?)\n  \};`)[1]
+		agree(c.class+" transport", one(body, `virtual string\s+Transport\(void\)\s*\{\s*return "([^"]*)";\s*\}`)[1], c.wire, c.want)
+	}
+
+	// NatsRpc: a response over max_payload is answered with E_FAIL.
+	rpc := one(ea, `(?s)void NatsRpc\(const string reply,const string data\)\s*\{(.*?)\n  \}`)[1]
+	agree("oversize message", one(rpc, `g_nats\.Publish\(reply,"",ErrorJson\(id,E_FAIL,"([^"]*)"\+why\)\);`)[1], mt5test.WireTooLarge, "response too large: ")
+	if code := one(ea, `#define E_FAIL\s+(-?\d+)`)[1]; code != strconv.Itoa(protocol.ErrCodeFail) {
+		t.Errorf("EA E_FAIL %s, protocol.ErrCodeFail %d", code, protocol.ErrCodeFail)
+	}
+}
+
+// mqlArg returns the first call argument in s (which starts just after "(" or
+// a ","): everything up to the next top-level "," or ")", outside strings.
+func mqlArg(t *testing.T, s string) string {
+	t.Helper()
+	depth, inStr := 0, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inStr && c == '\\':
+			i++
+		case c == '"':
+			inStr = !inStr
+		case inStr:
+		case c == '(':
+			depth++
+		case c == ')' && depth == 0, c == ',' && depth == 0:
+			return s[:i]
+		case c == ')':
+			depth--
+		}
+	}
+	t.Fatalf("unterminated argument list: %.60q", s)
+	return ""
+}
+
+// mqlEval evaluates an MQL5 string expression made of literals, identifiers
+// from vars and "+"; anything else fails the test.
+func mqlEval(t *testing.T, expr string, vars map[string]string) string {
+	t.Helper()
+	var out strings.Builder
+	s := strings.TrimSpace(expr)
+	for want := true; ; want = !want {
+		s = strings.TrimSpace(s)
+		if !want { // an operator or the end
+			if s == "" {
+				return out.String()
+			}
+			if s[0] != '+' {
+				t.Fatalf("string expression %q: unexpected %q", expr, s)
+			}
+			s = s[1:]
+			continue
+		}
+		if strings.HasPrefix(s, `"`) {
+			i := 1
+			for ; i < len(s) && s[i] != '"'; i++ {
+				if s[i] == '\\' {
+					t.Fatalf("string expression %q: escapes are not expected in a subject", expr)
+				}
+			}
+			if i == len(s) {
+				t.Fatalf("string expression %q: unterminated literal", expr)
+			}
+			out.WriteString(s[1:i])
+			s = s[i+1:]
+			continue
+		}
+		id := regexp.MustCompile(`^[A-Za-z_]\w*`).FindString(s)
+		v, ok := vars[id]
+		if !ok {
+			t.Fatalf("string expression %q: unknown operand %q", expr, s)
+		}
+		out.WriteString(v)
+		s = s[len(id):]
 	}
 }
 
