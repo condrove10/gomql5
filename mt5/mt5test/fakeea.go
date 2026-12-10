@@ -99,36 +99,49 @@ func (f *FakeEA) serve() {
 		if err != nil {
 			return
 		}
-		var req map[string]any
-		if err := json.Unmarshal(b, &req); err != nil {
+		out, reply, err := f.answer(b)
+		if err != nil {
 			return
 		}
-		f.mu.Lock()
-		f.got = append(f.got, req)
-		f.mu.Unlock()
-
-		id := uint64(req["id"].(float64))
-		method, _ := req["method"].(string)
-		h, ok := f.Handlers[method]
-		var res any
-		var perr *protocol.Error
-		if !ok {
-			perr = &protocol.Error{Code: protocol.ErrCodeUnsupported, Message: "unknown method " + method}
-		} else {
-			res, perr = h(req)
-		}
-		if perr == NoReply {
+		if !reply {
 			continue
 		}
-		env := map[string]any{"type": protocol.TypeResponse, "id": id, "ok": perr == nil}
-		if perr != nil {
-			env["error"] = perr
-		} else {
-			env["result"] = res
-		}
-		out, _ := json.Marshal(env)
 		if err := f.send(out); err != nil {
 			return
 		}
 	}
+}
+
+// answer records one request and builds its response with f.Handlers. reply
+// is false when the handler returned NoReply. Shared by FakeEA and NATSFakeEA.
+func (f *FakeEA) answer(b []byte) (out []byte, reply bool, err error) {
+	var req map[string]any
+	if err := json.Unmarshal(b, &req); err != nil {
+		return nil, false, err
+	}
+	f.mu.Lock()
+	f.got = append(f.got, req)
+	f.mu.Unlock()
+
+	id, _ := req["id"].(float64)
+	method, _ := req["method"].(string)
+	h, ok := f.Handlers[method]
+	var res any
+	var perr *protocol.Error
+	if !ok {
+		perr = &protocol.Error{Code: protocol.ErrCodeUnsupported, Message: "unknown method " + method}
+	} else {
+		res, perr = h(req)
+	}
+	if perr == NoReply {
+		return nil, false, nil
+	}
+	env := map[string]any{"type": protocol.TypeResponse, "id": uint64(id), "ok": perr == nil}
+	if perr != nil {
+		env["error"] = perr
+	} else {
+		env["result"] = res
+	}
+	out, err = json.Marshal(env)
+	return out, err == nil, err
 }
