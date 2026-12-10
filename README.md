@@ -77,6 +77,19 @@ On start, the `mt5` container:
 Use `docker stop -t 30` so the terminal can shut down cleanly. Details and
 caveats are in [docs/docker.md](docs/docker.md).
 
+To have the EA and the app meet on a NATS server instead
+([docs/protocol.md](docs/protocol.md), "NATS transport"), set `NATS_EA_PASS`
+and `NATS_GO_PASS` in `.env` and add the overlay:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.nats.yml up --build
+```
+
+The overlay adds a `nats` service (`nats:2.15.3`, `docker/nats/nats.conf`)
+and switches the EA (`GOBRIDGE_TRANSPORT=nats`) and the app
+(`-transport nats`) to it. The NATS passwords are needed only with the
+overlay, so a plain `docker compose up` does not ask for them.
+
 > **No account, no live data.** Without `MT5_*` the terminal shows only its
 > bundled history and cached quotes (`TerminalInfo.Connected == false`). The
 > first "tick" you see is the cached quote, not the market.

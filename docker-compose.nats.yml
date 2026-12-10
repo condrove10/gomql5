@@ -1,0 +1,43 @@
+# Overlay for docker-compose.yml: the EA and the Go app meet on a NATS server
+# instead of the EA dialling the app (docs/protocol.md, "NATS transport").
+#
+#   docker compose -f docker-compose.yml -f docker-compose.nats.yml up --build
+#
+# Needs, besides GOBRIDGE_TOKEN (still required by docker-compose.yml, unused here):
+#   NATS_EA_PASS  password of NATS user "ea" (the EA)
+#   NATS_GO_PASS  password of NATS user "go" (the app)
+# Optional:
+#   NATS_WS_PORT  the EA's WebSocket port (default 8080, nats.conf's). Any other
+#                 port is closed on the nats service, so the EA falls back to
+#                 TCP 4222 (scripts/e2e.sh --transport nats-tcp uses 8081).
+# The passwords live in this overlay only, so plain `docker compose up` (direct
+# transport) does not ask for them.
+services:
+  nats:
+    image: nats:2.15.3
+    command: ["-c", "/etc/nats/nats.conf"]
+    environment:
+      # nats.conf reads both as $NATS_EA_PASS / $NATS_GO_PASS.
+      NATS_EA_PASS: ${NATS_EA_PASS:?set NATS_EA_PASS in .env}
+      NATS_GO_PASS: ${NATS_GO_PASS:?set NATS_GO_PASS in .env}
+    volumes:
+      - ./docker/nats/nats.conf:/etc/nats/nats.conf:ro
+    networks: [bridge]
+    restart: unless-stopped
+
+  mt5:
+    environment:
+      GOBRIDGE_TRANSPORT: nats
+      NATS_HOST: nats # resolved to an IP by the entrypoint (the allow-list rejects single-label names)
+      NATS_WS_PORT: ${NATS_WS_PORT:-8080}
+      NATS_PORT: "4222"
+      NATS_EA_USER: ea
+      NATS_EA_PASS: ${NATS_EA_PASS:?set NATS_EA_PASS in .env}
+    depends_on: [nats]
+
+  app:
+    environment:
+      NATS_GO_USER: go
+      NATS_GO_PASS: ${NATS_GO_PASS:?set NATS_GO_PASS in .env}
+    command: ["-transport", "nats", "-nats-url", "nats://nats:4222", "-symbol", "${MT5_SYMBOL:-EURUSD}", "-ticks", "0"]
+    depends_on: [nats]

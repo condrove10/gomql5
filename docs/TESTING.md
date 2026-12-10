@@ -31,7 +31,7 @@ Every command quoted here was run in sessions 1–2 (2026-11-04) against MT5 bui
 | Go fuzz | `make fuzz` (or `go test -run '^$' -fuzz '^FuzzX$' -fuzztime 60s ./pkg`) | panics/hangs on hostile frames, request flattening, tick/rate decoding, vendor bodies, ledger files | 20 s per target |
 | Container shell helpers | `for t in docker/mt5/test/*_test.sh; do bash "$t"; done` | entrypoint/lib logic (`/proc` parsing, name resolution, UI lock) | seconds |
 | MQL5 compile | runs inside every container start; `scripts/mt5ctl.sh logs compile` | MQL5 syntax/API errors (e.g. `TERMINAL_TRADEAPI_DISABLED` doesn't exist in MQL5) | in e2e |
-| End to end | `scripts/e2e.sh [--build] [--compose]` | everything between Go and the real terminal | 1–2 min (+~6 min build) |
+| End to end | `scripts/e2e.sh [--build] [--compose] [--transport direct,nats-ws,nats-tcp]` | everything between Go and the real terminal, over each transport | 1–2 min per transport (+~6 min build) |
 | Visual walkthrough | `scripts/mt5ctl.sh goto …` / `shot` | UI state, dialogs, EA log lines that never reach disk | seconds per screen |
 | Broker / trading | `examples/basic -trade` on a demo account | real trade-server behaviour | **not run yet** |
 
@@ -44,6 +44,9 @@ Proving a check can fail: examples from sessions 1–2, each with a matching tes
 | `docker/mt5/test/resolve_host_test.sh` | dropping `\|\| true` after `getent` |
 | `docker/mt5/test/ui_lock_test.sh` | replacing `flock` with `:` (output: `A1 B1 A2 …`) |
 | `scripts/e2e.sh` | `--app-token` mismatch → `FAIL: … bad token`; `UI_OPTIONS_OK="10 10"` → `FAIL: no tick within 180s` |
+| `docker/mt5/test/e2e_transport_test.sh` | nats-tcp's WebSocket port set to the open 8080 → `FAIL direct,nats-ws,nats-tcp` (the fake EA reports nats-ws); the transport comparison removed → `FAIL transport mismatch fails …` |
+| `docker/mt5/test/transport_test.sh` | preset writing `InpNatsHost=$NATS_HOST` (the unresolved service name) → `FAIL nats defaults` |
+| `docker/mt5/test/compose_nats_test.sh` | `${NATS_EA_PASS:-}` instead of the `:?` guard → `FAIL overlay without NATS_EA_PASS fails` |
 
 ## 2a. One-command sessions (`make session`)
 
@@ -165,10 +168,36 @@ scripts/e2e.sh --keep
 
 This leaves the terminal running afterwards, for use with `mt5ctl.sh`.
 
-* **Pass/fail:** the output is `PASS` plus the hello and tick lines, or
-  `FAIL: <reason>`. The script fails fast on a token mismatch, a compile
-  failure, an unresolvable host or a dead container.
-* **Evidence, always collected** into `e2e-out/<timestamp>/`:
+```bash
+scripts/e2e.sh --transport direct,nats-ws,nats-tcp
+```
+
+This runs the check once per transport, one after the other
+(`docs/protocol.md`, "NATS transport"):
+
+* `direct`: the EA dials the Go app (the default).
+* `nats-ws`: a `nats:2.15.3` server with `docker/nats/nats.conf` sits
+  between them. The Go example runs with `-transport nats`, and the EA must
+  connect over WebSocket.
+* `nats-tcp`: the same, but the EA's WebSocket port is 8081, which is closed
+  on the server, so the EA must fall back to TCP 4222.
+
+For `nats-*`, the transport the EA reports in its hello must match, or the
+run fails. In host mode the terminal and the server share the network
+`<id>-<transport>-net`, and the app reaches the server through a port
+published on `127.0.0.1`. With `--compose` the run adds
+`docker-compose.nats.yml`. The NATS passwords are random for every run.
+`--id` sets the prefix of every container, network and compose project
+(default `gomql5-e2e-<timestamp>`).
+
+* **Pass/fail:** each transport prints its own line,
+  `PASS <transport>: <hello> [node=… session=… transport=…]; tick …` or
+  `FAIL <transport>: <reason>`, and a list ends with a summary. The exit
+  code is 0 only when every transport passed. The script fails fast on a
+  token mismatch, a compile failure, an unresolvable host, a dead container,
+  a dead Go app or a dead nats server.
+* **Evidence, always collected** into `e2e-out/<timestamp>/<transport>/`
+  (plus `nats.log` for `nats-*`):
   * `container.log`, `app.log.final`, `status.txt`
   * `terminal.log` (Journal), `compile.log`
   * `screen.png` (whole screen), `experts-log.png` (EA output)
