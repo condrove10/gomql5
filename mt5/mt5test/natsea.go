@@ -29,11 +29,17 @@ type NATSFakeEA struct {
 	// HeartbeatInterval is the hello period (InpHeartbeatMs). 0 sends no
 	// periodic hello.
 	HeartbeatInterval time.Duration
+	// SingleThreaded makes the periodic hello and the reply to discover wait
+	// while a request handler runs, as on the EA, where requests, hellos and
+	// ticks share the one MQL5 thread: a handler that blocks also stops the
+	// heartbeat, and the hello that was due goes out right after it returns.
+	SingleThreaded bool
 
 	ea     *FakeEA // request recording and dispatch
 	nc     *nats.Conn
 	rpc    *nats.Subscription
 	mu     sync.Mutex
+	thread sync.Mutex // the MQL5 thread when SingleThreaded
 	stopHB chan struct{}
 	hbDone chan struct{}
 }
@@ -64,6 +70,7 @@ func (f *NATSFakeEA) Connect(url string, opts ...nats.Option) error {
 	}
 	f.nc = nc
 	rpc, err := nc.Subscribe("gomql5."+f.Hello.Node+".rpc", func(m *nats.Msg) {
+		defer f.onThread()()
 		out, reply, err := f.ea.answer(m.Data)
 		if err != nil || !reply {
 			return
@@ -80,7 +87,10 @@ func (f *NATSFakeEA) Connect(url string, opts ...nats.Option) error {
 		return err
 	}
 	f.rpc = rpc
-	if _, err := nc.Subscribe("gomql5.discover", func(*nats.Msg) { _ = f.PublishHello() }); err != nil {
+	if _, err := nc.Subscribe("gomql5.discover", func(*nats.Msg) {
+		defer f.onThread()()
+		_ = f.PublishHello()
+	}); err != nil {
 		nc.Close()
 		return err
 	}
@@ -108,9 +118,21 @@ func (f *NATSFakeEA) heartbeat(every time.Duration, stop, done chan struct{}) {
 		case <-stop:
 			return
 		case <-tk.C:
+			release := f.onThread()
 			_ = f.PublishHello()
+			release()
 		}
 	}
+}
+
+// onThread takes the EA's single thread when SingleThreaded and returns
+// the func that releases it.
+func (f *NATSFakeEA) onThread() func() {
+	if !f.SingleThreaded {
+		return func() {}
+	}
+	f.thread.Lock()
+	return f.thread.Unlock
 }
 
 // PublishHello publishes the hello once.

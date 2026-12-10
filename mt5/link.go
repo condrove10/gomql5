@@ -145,10 +145,12 @@ func (t *Terminal) callLink(ctx context.Context, method string, params map[strin
 
 	b, err := t.link.RoundTrip(rctx, payload)
 	if err != nil {
-		select {
-		case <-t.done:
+		// fail() sets t.err, then cancels linkDone, then calls Link.Close and
+		// only then closes t.done. A call released by that cancellation must
+		// report why the Terminal closed, not "context canceled", so test
+		// linkDone, not t.done.
+		if t.linkDone.Err() != nil {
 			return t.Err()
-		default:
 		}
 		if errors.Is(err, ErrClosed) {
 			t.fail(ErrClosed)

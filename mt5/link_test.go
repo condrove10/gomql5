@@ -16,15 +16,22 @@ import (
 
 // scriptLink is an mt5.Link whose RoundTrip is a test function.
 type scriptLink struct {
-	rt     func(ctx context.Context, req []byte) ([]byte, error)
-	closes atomic.Int32
+	rt      func(ctx context.Context, req []byte) ([]byte, error)
+	onClose func() // optional, runs inside Close
+	closes  atomic.Int32
 }
 
 func (l *scriptLink) RoundTrip(ctx context.Context, req []byte) ([]byte, error) {
 	return l.rt(ctx, req)
 }
 func (l *scriptLink) RemoteAddr() net.Addr { return &net.UnixAddr{Name: "script", Net: "script"} }
-func (l *scriptLink) Close() error         { l.closes.Add(1); return nil }
+func (l *scriptLink) Close() error {
+	l.closes.Add(1)
+	if l.onClose != nil {
+		l.onClose()
+	}
+	return nil
+}
 
 // echoOK answers every request with ok:true and result true, echoing the id.
 func echoOK(_ context.Context, req []byte) ([]byte, error) {
@@ -99,6 +106,37 @@ func TestLinkCloseFailsInFlightCall(t *testing.T) {
 	}
 	if err := term.Call(context.Background(), "x", nil, nil); !errors.Is(err, mt5.ErrClosed) {
 		t.Fatalf("call after close: %v", err)
+	}
+}
+
+// A Terminal that closes cancels the calls in flight first, then calls
+// Link.Close, then closes Done(). A call released in that window must still
+// return why the Terminal closed, not its own cancellation. Link.Close here
+// waits for the call to return, which holds the Terminal in that window.
+func TestLinkCloseFailsInFlightCallBeforeDone(t *testing.T) {
+	started := make(chan struct{})
+	errc := make(chan error, 1)
+	var got error
+	l := &scriptLink{rt: func(ctx context.Context, _ []byte) ([]byte, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	l.onClose = func() {
+		select {
+		case got = <-errc:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	term, feed := linkTerminal(t, l, mt5.Config{RequestTimeout: time.Minute})
+	go func() { errc <- term.Call(context.Background(), "x", nil, nil) }()
+	<-started
+	feed.Close(nil)
+	if got == nil {
+		t.Fatal("in-flight call did not return while the Terminal was closing")
+	}
+	if !errors.Is(got, mt5.ErrClosed) {
+		t.Fatalf("in-flight call released by Close: %v, want ErrClosed", got)
 	}
 }
 
