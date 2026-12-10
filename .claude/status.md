@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Build: N1 done; N2-N4 (Go) and N5-N7 (MQL5) running; test plan T1-T4 at gate | ATTENDED | On | 2026-12-10 |
+| NATS bridge (EA ws/tcp + Go nats.go) | Build: N1-N7 merged (67d9430; check+shell PASS); tests T1-T4 running (wf_371fc187-cca) | ATTENDED | On | 2026-12-10 |
 | CODEX session-6 review: diff + claim parity | Done: R1-R7, nits, R5 option C, R6 option B on `main` (pushed, default branch); cleanup done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
@@ -29,12 +29,12 @@ All other branches (local and on origin) had no commits outside `main` and were 
 | Number | Task | File or symbol | Check | Tier | State |
 |---|---|---|---|---|---|
 | N1 | Protocol: NATS transport section (subjects, hello/discovery, liveness, errors) | `docs/protocol.md` | review; FakeEA tests encode it | top | Done |
-| N2 | Go transport seam: `Terminal` over a transport interface, direct TCP unchanged | `mt5/server.go` | existing tests green, race | top | Planned |
-| N3 | Go NATS side in subpackage (core `mt5` stays dependency-free) | `mt5/natsbridge` (new), nats.go v1.56.0 | embedded nats-server tests | top | Planned |
-| N4 | FakeEA over NATS | `mt5/mt5test` | each test fails first | top | Planned |
-| N5 | MQL5 WebSocket client (RFC 6455, masked binary, ping/pong/close, no compression) | `mql5/Include/GoBridge/Ws.mqh` (new) | MetaEditor compile 0 errors; e2e | top | Planned |
-| N6 | MQL5 NATS client (INFO/CONNECT/PING/PONG/SUB/PUB/MSG/-ERR), ws then nats:// fallback | `mql5/Include/GoBridge/Nats.mqh` (new) | e2e nats-ws and forced fallback | top | Planned |
-| N7 | EA transport input `direct` / `nats`, node id, publish events | `GoBridge.mq5` | e2e all transports | top | Planned |
+| N2 | Go transport seam: `Terminal` over a transport interface, direct TCP unchanged | `mt5/server.go` | existing tests green, race | top | Done (merged 67d9430) |
+| N3 | Go NATS side in subpackage (core `mt5` stays dependency-free) | `mt5/natsbridge` (new), nats.go v1.56.0 | embedded nats-server tests | top | Done (merged 67d9430) |
+| N4 | FakeEA over NATS | `mt5/mt5test` | each test fails first | top | Done (merged 67d9430) |
+| N5 | MQL5 WebSocket client (RFC 6455, masked binary, ping/pong/close, no compression) | `mql5/Include/GoBridge/Ws.mqh` (new) | MetaEditor compile 0 errors; e2e | top | Done (merged 67d9430) |
+| N6 | MQL5 NATS client (INFO/CONNECT/PING/PONG/SUB/PUB/MSG/-ERR), ws then nats:// fallback | `mql5/Include/GoBridge/Nats.mqh` (new) | e2e nats-ws and forced fallback | top | Done (merged 67d9430) |
+| N7 | EA transport input `direct` / `nats`, node id, publish events | `GoBridge.mq5` | e2e all transports | top | Done (merged 67d9430) |
 | N8 | nats-server service + config (ws listener, auth), copy new .mqh, allow-list NATS host | `docker-compose.yml`, `docker/nats/`, `entrypoint.sh` | e2e | cheap | Planned |
 | N9 | e2e: `--transport direct|nats-ws|nats-tcp` | `scripts/e2e.sh`, shell tests | stub tests fail first; real PASS lines | top | Planned |
 | N10 | Docs and maps | README, `docs/docker.md`, ROADMAP, `.claude/maps` | anchors one hit | cheap | Planned |
