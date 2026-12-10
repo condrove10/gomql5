@@ -37,7 +37,7 @@ services:
       context: .
       dockerfile: examples/basic/Dockerfile
       args:
-        GO_IMAGE: ${GO_IMAGE:-golang:1.24-bookworm}
+        GO_IMAGE: ${GO_IMAGE:-golang:1.27-bookworm}
     environment:
       GOBRIDGE_TOKEN: ${GOBRIDGE_TOKEN:?set GOBRIDGE_TOKEN in .env}
     command: ["-listen", ":7788", "-symbol", "${MT5_SYMBOL:-EURUSD}", "-ticks", "0"]

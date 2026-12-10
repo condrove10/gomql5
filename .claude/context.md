@@ -14,3 +14,4 @@
 
 - Host drift: go1.26.5, docker 29.10.1, gopls v0.24.0, tree-sitter present (go grammar), shellcheck present. No `gomql5/*` image before this session.
 - Base 536ec8f (origin/e2e/live-hardening), CODEX head 015768c on `review/codex-session6`, worktree `/home/condrove10/github/gomql5-codex-review`. Mode ATTENDED, nothing off-limits beyond the hard limit.
+- 2026-12-10: host go1.27.5; go.mod `go 1.27.0`; CI and `GO_IMAGE` defaults on Go 1.27 (`golang:1.27-bookworm`).

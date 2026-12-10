@@ -467,7 +467,7 @@ make help
 
 Behind a TLS-intercepting proxy or Docker Hub rate limits, set
 `E2E_CA_CERT`, `HTTPS_PROXY`, `BASE_IMAGE=mirror.gcr.io/library/debian:trixie-slim`
-and `GO_IMAGE=mirror.gcr.io/library/golang:1.24-bookworm`.
+and `GO_IMAGE=mirror.gcr.io/library/golang:1.27-bookworm`.
 
 ## Testing
 

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-ARG GO_IMAGE=golang:1.24-bookworm
+ARG GO_IMAGE=golang:1.27-bookworm
 FROM ${GO_IMAGE} AS build
 WORKDIR /src
 COPY go.mod ./

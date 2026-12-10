@@ -9,3 +9,5 @@
 | shellcheck | Found on host (/usr/bin) | - | Shell checks |
 
 Missing: bash and perl tree-sitter grammars, a shell language server. Not installed in AFK mode: `git grep` on given paths is used for shell and MQL5.
+
+| go | Host `/usr/local/go` (upgraded outside this repo) | go1.27.5 (2026-12-10; was go1.26.5) | Module requires go 1.27.0 |

@@ -264,7 +264,7 @@ nohup dockerd > /tmp/dockerd.log 2>&1 &
 ```
 
 ```bash
-E2E_CA_CERT=/root/.ccr/ca-bundle.crt BASE_IMAGE=mirror.gcr.io/library/debian:trixie-slim GO_IMAGE=mirror.gcr.io/library/golang:1.24-bookworm scripts/e2e.sh --build
+E2E_CA_CERT=/root/.ccr/ca-bundle.crt BASE_IMAGE=mirror.gcr.io/library/debian:trixie-slim GO_IMAGE=mirror.gcr.io/library/golang:1.27-bookworm scripts/e2e.sh --build
 ```
 
 * `E2E_CA_CERT` passes the proxy CA as a build secret. When `HTTPS_PROXY` is
