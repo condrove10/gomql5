@@ -68,7 +68,12 @@ func (f *NATSFakeEA) Connect(url string, opts ...nats.Option) error {
 		if err != nil || !reply {
 			return
 		}
-		_ = m.Respond(out)
+		if err := m.Respond(out); err != nil && nc.IsConnected() {
+			// As GoBridge.mq5 NatsRpc does: a response the client refuses
+			// (over the server's max_payload) is replaced by an error
+			// response, so the call fails at once instead of timing out.
+			_ = m.Respond(tooLarge(m.Data, err))
+		}
 	})
 	if err != nil {
 		nc.Close()
@@ -119,6 +124,19 @@ func (f *NATSFakeEA) PublishHello() error {
 		return err
 	}
 	return f.nc.Publish("gomql5.hello", b)
+}
+
+// tooLarge is the EA's E_FAIL response for a response it could not publish.
+func tooLarge(req []byte, why error) []byte {
+	var r struct {
+		ID uint64 `json:"id"`
+	}
+	_ = json.Unmarshal(req, &r)
+	b, _ := json.Marshal(map[string]any{
+		"type": protocol.TypeResponse, "id": r.ID, "ok": false,
+		"error": &protocol.Error{Code: protocol.ErrCodeFail, Message: "response too large: " + why.Error()},
+	})
+	return b
 }
 
 // StopHeartbeat stops the periodic hello (the EA hangs but stays connected).

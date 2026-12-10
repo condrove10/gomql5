@@ -340,6 +340,12 @@ func TestNewSessionReplacesOld(t *testing.T) {
 	if term2.Hello().Session != ea2.Hello.Session {
 		t.Fatalf("accepted %+v", term2.Hello())
 	}
+	// The old Terminal closes before the new one is offered.
+	select {
+	case <-term1.Done():
+	default:
+		t.Fatal("new session offered by Accept while the replaced Terminal is still open")
+	}
 	waitDone(t, term1, time.Second)
 	if err := term1.Call(context.Background(), "ping", nil, nil); !errors.Is(err, mt5.ErrClosed) {
 		t.Fatalf("call on replaced terminal: %v", err)
@@ -362,8 +368,9 @@ func TestNewSessionReplacesOld(t *testing.T) {
 func TestHeartbeatTimeout(t *testing.T) {
 	ea := mt5test.NewNATS(node)
 	ea.HeartbeatInterval = 50 * time.Millisecond
-	_, _, term := setup(t, natsbridge.Config{HeartbeatTimeout: 300 * time.Millisecond}, ea)
-	time.Sleep(700 * time.Millisecond) // > 2 x timeout: hellos must keep it open
+	url, _, term := setup(t, natsbridge.Config{HeartbeatTimeout: 300 * time.Millisecond}, ea)
+	// > 2 x timeout of the EA's own heartbeats: hellos must keep it open.
+	waitHellos(t, url, ea.Hello.Session, 13, 5*time.Second)
 	assertOpen(t, term)
 	ea.StopHeartbeat()
 	waitDone(t, term, 2*time.Second)
@@ -430,10 +437,13 @@ func TestLargePayload(t *testing.T) {
 		ea.Handlers["big"] = handler
 		connectEA(t, url, ea)
 		term := accept(t, srv)
-		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		// The EA cannot publish the response and answers with an error
+		// instead (GoBridge.mq5 NatsRpc), well before the deadline.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if err := term.Call(ctx, "big", nil, nil); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want the response to be lost (DeadlineExceeded)", err)
+		var perr *protocol.Error
+		if err := term.Call(ctx, "big", nil, nil); !errors.As(err, &perr) || perr.Code != protocol.ErrCodeFail || !strings.Contains(perr.Message, "response too large") {
+			t.Fatalf("err = %v, want *protocol.Error code -1 \"response too large: ...\"", err)
 		}
 	})
 	t.Run("MaxFrame", func(t *testing.T) {

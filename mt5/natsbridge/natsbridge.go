@@ -17,7 +17,9 @@
 // tick subscriptions on it, as after a reconnect in direct mode). A Terminal
 // also closes with mt5.ErrClosed when its hellos stop for HeartbeatTimeout,
 // when the EA says bye, and when a request finds no subscriber on the node's
-// rpc subject (NATS "no responders").
+// rpc subject (NATS "no responders"). A node whose event subject the NATS
+// server refuses to the Go user is not offered: its Terminal is closed with
+// that error.
 package natsbridge
 
 import (
@@ -27,6 +29,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -84,7 +87,9 @@ type Server struct {
 
 // NewServer subscribes to gomql5.hello and gomql5.bye on nc and publishes
 // gomql5.discover, so EAs that are already running announce themselves at
-// once. The caller keeps ownership of nc: Server.Close does not close it.
+// once. It fails with an error wrapping nats.ErrPermissionViolation when the
+// NATS server refuses either subscription. The caller keeps ownership of nc:
+// Server.Close does not close it.
 func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	if nc == nil {
 		return nil, errors.New("natsbridge: nil *nats.Conn")
@@ -103,6 +108,7 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 		notify: make(chan struct{}, 1),
 		done:   make(chan struct{}),
 	}
+	prev := nc.LastError()
 	for subj, h := range map[string]nats.MsgHandler{SubjectHello: s.onHello, SubjectBye: s.onBye} {
 		sub, err := nc.Subscribe(subj, h)
 		if err != nil {
@@ -115,6 +121,12 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	if err := nc.Flush(); err != nil {
 		s.unsubscribe()
 		return nil, fmt.Errorf("natsbridge: flush: %w", err)
+	}
+	for _, subj := range []string{SubjectHello, SubjectBye} {
+		if err := subDenied(nc, prev, subj); err != nil {
+			s.unsubscribe()
+			return nil, fmt.Errorf("natsbridge: subscribe %s: %w", subj, err)
+		}
 	}
 	if err := s.Discover(); err != nil {
 		s.unsubscribe()
@@ -329,7 +341,9 @@ func (p *peer) beat() {
 }
 
 func (p *peer) subscribeEvents() error {
-	sub, err := p.s.nc.Subscribe("gomql5."+p.node+".evt.>", func(m *nats.Msg) {
+	subj := "gomql5." + p.node + ".evt.>"
+	prev := p.s.nc.LastError()
+	sub, err := p.s.nc.Subscribe(subj, func(m *nats.Msg) {
 		p.feed.Event(m.Data, time.Now().UTC())
 	})
 	if err != nil {
@@ -344,7 +358,26 @@ func (p *peer) subscribeEvents() error {
 	p.mu.Unlock()
 	// Make the subscription effective before the Terminal is offered to
 	// Accept, so no event published after Accept returns is lost.
-	return p.s.nc.FlushTimeout(flushTimeout)
+	if err := p.s.nc.FlushTimeout(flushTimeout); err != nil {
+		return err
+	}
+	return subDenied(p.s.nc, prev, subj)
+}
+
+// subDenied returns nc's last error if it is new since prev and is the NATS
+// server refusing a subscription to subject. The server answers a refused SUB
+// with -ERR before the PONG of a later flush, so after a flush the error, if
+// any, is already recorded. nats.go keeps it only as the connection's
+// LastError (and the async error callback) for an asynchronous subscription.
+func subDenied(nc *nats.Conn, prev error, subject string) error {
+	err := nc.LastError()
+	if err == nil || (prev != nil && errors.Is(err, prev)) || !errors.Is(err, nats.ErrPermissionViolation) {
+		return nil
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(`subscription to "`+subject+`"`)) {
+		return nil
+	}
+	return err
 }
 
 // flushTimeout bounds the round trip that confirms an event subscription.

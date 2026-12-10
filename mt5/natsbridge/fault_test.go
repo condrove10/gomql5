@@ -238,6 +238,34 @@ func helloBytes(t *testing.T, h protocol.Hello) []byte {
 
 func okHandler(map[string]any) (any, *protocol.Error) { return true, nil }
 
+// waitHellos waits (bounded) until a separate connection to url has seen n
+// hellos of session after this call. With the EA's heartbeat at interval,
+// that is at least (n-1) x interval of real time, measured by the EA's own
+// heartbeat instead of a sleep.
+func waitHellos(t *testing.T, url, session string, n int, within time.Duration) {
+	t.Helper()
+	nc, err := nats.Connect(url, nats.NoReconnect())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	var seen atomic.Int64
+	if _, err := nc.Subscribe(natsbridge.SubjectHello, func(m *nats.Msg) {
+		var h protocol.Hello
+		if json.Unmarshal(m.Data, &h) == nil && h.Session == session {
+			seen.Add(1)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, within, func() bool { return seen.Load() >= int64(n) }, func() string {
+		return fmt.Sprintf("saw %d hellos of session %s, want %d", seen.Load(), session, n)
+	})
+}
+
 // ------------------------------------------------ NATS server restart
 
 // The NATS server restarts while a session is up, and the EA keeps its
@@ -256,7 +284,13 @@ func TestNATSRestartSameSessionRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := natsbridge.NewServer(goNC, natsbridge.Config{HeartbeatTimeout: time.Minute})
+	// The outage is shorter than both the heartbeat timeout and the ping
+	// interval, set here explicitly so the test does not depend on defaults.
+	// An outage longer than PingInterval is TestNATSOutageLongerThanPingInterval.
+	srv, err := natsbridge.NewServer(goNC, natsbridge.Config{
+		HeartbeatTimeout: time.Minute,
+		Config:           mt5.Config{PingInterval: time.Minute},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,8 +321,9 @@ func TestNATSRestartSameSessionRecovers(t *testing.T) {
 	waitFor(t, goEv.disconnected, 5*time.Second, "Go client disconnect")
 	waitFor(t, eaEv.disconnected, 5*time.Second, "EA disconnect")
 
-	// During the outage a call fails at its deadline; the Terminal stays open
-	// (only heartbeats, bye and "no responders" close a NATS Terminal).
+	// During the outage a call fails at its deadline and does not close the
+	// Terminal: a timeout is not "no responders", and neither the heartbeat
+	// timeout nor a ping is due within this outage.
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	_, err = term.Ping(ctx)
 	cancel()
@@ -360,6 +395,60 @@ func TestNATSRestartSameSessionRecovers(t *testing.T) {
 	checkLeaks()
 }
 
+// An outage longer than PingInterval, with a heartbeat timeout far beyond
+// it. docs/protocol.md ("NATS transport", Lifecycle) names only ErrClosed
+// closures for a NATS Terminal, while mt5.Config documents that a missed ping
+// closes a Terminal, and pingLoop then closes it with "mt5: heartbeat failed:
+// ...", which is not ErrClosed. Either the ping must not close a NATS Terminal
+// (liveness comes from hellos) or that close must wrap ErrClosed; which one is
+// a design decision, so the test is skipped until it is made. It accepts both
+// outcomes: the Terminal stays open, or it closes with ErrClosed.
+func TestNATSOutageLongerThanPingInterval(t *testing.T) {
+	t.Skip("Class B divergence, unresolved: pingLoop closes a NATS Terminal during an outage with a non-ErrClosed error (see the comment)")
+	const ping = 50 * time.Millisecond
+	ns := startNATS(t, localOpts(-1))
+	url := ns.ClientURL()
+	goEv := newConnEvents()
+	goNC, err := nats.Connect(url, goEv.options()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(goNC.Close)
+	srv, err := natsbridge.NewServer(goNC, natsbridge.Config{
+		HeartbeatTimeout: time.Minute,
+		Config:           mt5.Config{PingInterval: ping},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	ea := mt5test.NewNATS(node)
+	ea.HeartbeatInterval = 20 * time.Millisecond
+	if err := ea.Connect(url, newConnEvents().options()...); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ea.Close() })
+	term := acceptNoCleanup(t, srv, 5*time.Second)
+	t.Cleanup(func() { term.Close() })
+
+	stopNATS(ns)
+	waitFor(t, goEv.disconnected, 5*time.Second, "Go client disconnect")
+	// Span several ping periods: each outage call ends at its own deadline,
+	// one ping period long (or at once, with the close error, once closed).
+	for range 6 {
+		ctx, cancel := context.WithTimeout(context.Background(), ping)
+		_, _ = term.Ping(ctx)
+		cancel()
+	}
+	select {
+	case <-term.Done():
+		if !errors.Is(term.Err(), mt5.ErrClosed) {
+			t.Fatalf("Terminal closed during the outage with %v; the NATS lifecycle names only ErrClosed", term.Err())
+		}
+	default:
+	}
+}
+
 // The NATS server restarts and the EA comes back on a new NATS connection,
 // which, like the real EA, has a new session. The old Terminal closes with
 // ErrClosed, the new one is offered by Accept, the old Terminal's event
@@ -409,6 +498,13 @@ func TestNATSRestartNewSessionReplacesOld(t *testing.T) {
 	if got := term2.Hello().Session; got != ea2.Hello.Session {
 		t.Fatalf("accepted session %s, want the new %s", got, ea2.Hello.Session)
 	}
+	// The contract orders it: the old Terminal is closed first, then the new
+	// one is offered. So it must already be closed when Accept returns.
+	select {
+	case <-term1.Done():
+	default:
+		t.Fatal("new session offered by Accept while the replaced Terminal is still open")
+	}
 	waitDone(t, term1, 5*time.Second)
 	if _, err := term1.Ping(context.Background()); !errors.Is(err, mt5.ErrClosed) {
 		t.Fatalf("Ping on replaced Terminal: %v, want ErrClosed", err)
@@ -446,16 +542,23 @@ func TestNATSRestartEAGoneClosesTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := natsbridge.NewServer(goNC, natsbridge.Config{HeartbeatTimeout: 300 * time.Millisecond})
+	const hbTimeout, hbInterval = 300 * time.Millisecond, 50 * time.Millisecond
+	srv, err := natsbridge.NewServer(goNC, natsbridge.Config{HeartbeatTimeout: hbTimeout})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ea := mt5test.NewNATS(node)
-	ea.HeartbeatInterval = 50 * time.Millisecond
+	ea.HeartbeatInterval = hbInterval
 	if err := ea.Connect(url, nats.NoReconnect()); err != nil {
 		t.Fatal(err)
 	}
 	term := acceptNoCleanup(t, srv, 5*time.Second)
+
+	// While the EA lives, its hellos keep the Terminal open for more than
+	// twice the heartbeat timeout, so the close below is caused by the EA
+	// going away, not by the Terminal's age.
+	waitHellos(t, url, ea.Hello.Session, int(2*hbTimeout/hbInterval)+1, 5*time.Second)
+	assertOpen(t, term)
 
 	stopNATS(ns)
 	waitFor(t, goEv.disconnected, 5*time.Second, "Go client disconnect")
@@ -480,7 +583,13 @@ func TestNATSRestartEAGoneClosesTerminal(t *testing.T) {
 
 // Nobody reads Ticks() while the EA floods ticks: the buffer fills, every
 // further tick is dropped and counted, calls keep working during the flood,
-// NATS never declares the Go side a slow consumer, and Close does not block.
+// and Close does not block and closes Ticks().
+//
+// This is not a NATS slow-consumer test. nats.go allows 500k pending
+// messages or 64 MiB per subscription by default, natsbridge exposes no
+// pending limits, and 5000 ticks stay far below both even with a blocked
+// callback. The Pings run on the inbox subscription's own goroutine, so they
+// succeed even if the event path blocks; DroppedTicks is what catches that.
 func TestTickFloodDropsWithoutDeadlock(t *testing.T) {
 	const buffer, n = 8, 5000
 	url := runNATS(t, 0)
@@ -533,20 +642,20 @@ func TestTickFloodDropsWithoutDeadlock(t *testing.T) {
 	eventually(t, 10*time.Second, func() bool { return term.DroppedTicks() == n-buffer }, func() string {
 		return fmt.Sprintf("DroppedTicks = %d, want %d (buffer %d holds %d)", term.DroppedTicks(), n-buffer, buffer, len(term.Ticks()))
 	})
-	select {
-	case err := <-goEv.errs:
-		t.Fatalf("NATS error on the Go connection during the flood: %v", err)
-	default:
-	}
 	if _, err := term.Ping(context.Background()); err != nil {
 		t.Fatalf("Ping after flood: %v", err)
 	}
 
 	within(t, 5*time.Second, "Terminal.Close with a full tick buffer", func() { term.Close() })
-	var got []int64
-	for tk := range term.Ticks() {
-		got = append(got, tk.TimeMsc)
-	}
+	// Ticks() must be closed with the Terminal; a missing close must fail
+	// here, not hang the package until go test's -timeout.
+	var drained []int64
+	within(t, 5*time.Second, "drain Ticks() after Close", func() {
+		for tk := range term.Ticks() {
+			drained = append(drained, tk.TimeMsc)
+		}
+	})
+	got := drained // within returned, so the drain is over
 	if want := []int64{0, 1, 2, 3, 4, 5, 6, 7}; !slices.Equal(got, want) {
 		t.Fatalf("buffered ticks %v, want the first %d %v", got, buffer, want)
 	}
@@ -555,9 +664,16 @@ func TestTickFloodDropsWithoutDeadlock(t *testing.T) {
 // ------------------------------------------------ max_payload
 
 // With nats-server's default max_payload (1 MB): a request that is too large
-// fails at once with nats.ErrMaxPayload, a response or event that is too
-// large never arrives, and in every case the Terminal and both NATS
-// connections stay usable.
+// fails at once with nats.ErrMaxPayload; a response that is too large is
+// replaced by the EA's "response too large" error, so the call fails at once;
+// and in every case the Terminal and both NATS connections stay usable.
+//
+// /request is mostly nats.go's client-side size check (natsbridge must pass
+// the error through without closing the Terminal); /response checks the EA's
+// fallback as mirrored by NATSFakeEA. /event exercises no natsbridge code: the
+// EA's client refuses the publish (nats.go here, Nats.mqh Publish in the real
+// EA) before anything reaches the server. It documents that an oversized
+// event is lost without harm, and that the next event still arrives.
 func TestPayloadOverMaxPayload(t *testing.T) {
 	big := strings.Repeat("x", 2<<20)
 	url := runNATS(t, 0)
@@ -605,10 +721,19 @@ func TestPayloadOverMaxPayload(t *testing.T) {
 		}
 	})
 	t.Run("response", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		// The deadline is far away (and below the 6 s default heartbeat
+		// timeout of this EA without heartbeats): the error must come from
+		// the EA, not from the timeout.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		if err := term.Call(ctx, "big", nil, nil); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want DeadlineExceeded (the EA cannot publish the response)", err)
+		start := time.Now()
+		err := term.Call(ctx, "big", nil, nil)
+		var perr *protocol.Error
+		if !errors.As(err, &perr) || perr.Code != protocol.ErrCodeFail || !strings.Contains(perr.Message, "response too large") {
+			t.Fatalf("err = %v, want *protocol.Error code %d \"response too large: ...\" (GoBridge.mq5 NatsRpc)", err, protocol.ErrCodeFail)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("oversized response failed after %v, want at once", d)
 		}
 		stillUsable(t)
 	})
@@ -621,7 +746,10 @@ func TestPayloadOverMaxPayload(t *testing.T) {
 			t.Fatal(err)
 		}
 		select {
-		case tk := <-term.Ticks():
+		case tk, ok := <-term.Ticks():
+			if !ok {
+				t.Fatalf("Ticks() closed: %v", term.Err())
+			}
 			if tk.Symbol != "EURUSD" || tk.TimeMsc != 7 {
 				t.Fatalf("tick %+v", tk)
 			}
@@ -639,10 +767,11 @@ func TestPayloadOverMaxPayload(t *testing.T) {
 
 // ------------------------------------------------ malformed hello
 
-// Malformed hellos and byes are ignored: none becomes a Terminal, nothing
-// panics, and the Server keeps accepting valid hellos. All messages come from
-// one connection, so the valid hello published last is processed last: if
-// Accept returns anything else first, a malformed hello got through.
+// Malformed hellos and byes are ignored: no hello becomes a Terminal, no bye
+// closes one, nothing panics, and the Server keeps accepting valid hellos.
+// All hellos come from one connection, so the valid hello published last is
+// processed last: if Accept returns anything else first, a malformed hello
+// got through.
 func TestMalformedHelloIgnored(t *testing.T) {
 	url := runNATS(t, 0)
 	srv := newServer(t, url, natsbridge.Config{})
@@ -701,11 +830,6 @@ func TestMalformedHelloIgnored(t *testing.T) {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 	}
-	for _, b := range []string{"", "{", "null", "[]", `{"node":"good"}`, `{"session":"x"}`, `{"node":1,"session":2}`} {
-		if err := raw.Publish(natsbridge.SubjectBye, []byte(b)); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, base)); err != nil {
 		t.Fatal(err)
 	}
@@ -724,8 +848,69 @@ func TestMalformedHelloIgnored(t *testing.T) {
 	if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, next)); err != nil {
 		t.Fatal(err)
 	}
-	if h := accept(t, srv).Hello(); h.Node != "good2" || h.Session != next.Session {
+	term2 := accept(t, srv)
+	if h := term2.Hello(); h.Node != "good2" || h.Session != next.Session {
 		t.Fatalf("accepted %+v, want node good2", h)
+	}
+
+	// Malformed and foreign byes while "good" is live: none may close it. A
+	// bye without a session must not match every session, and a stale
+	// session's bye must not close the node's current Terminal. The valid bye
+	// for good2 goes last on the same connection and subject, so onBye has
+	// handled every earlier bye once term2 is closed: a barrier, no sleep.
+	for _, b := range []string{
+		"", "{", "null", "[]", `{"node":1,"session":2}`,
+		`{"node":"good"}`,
+		`{"node":"good","session":""}`,
+		`{"node":"good","session":"stale"}`,
+		`{"session":"` + base.Session + `"}`,
+		`{"node":"","session":"` + base.Session + `"}`,
+	} {
+		if err := raw.Publish(natsbridge.SubjectBye, []byte(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bye, _ := json.Marshal(map[string]string{"node": next.Node, "session": next.Session})
+	if err := raw.Publish(natsbridge.SubjectBye, bye); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, term2, 5*time.Second)
+	assertOpen(t, term)
+}
+
+// A hello with an empty session is refused even for a node whose last
+// session said bye. The bye map then holds that session, so the guard that
+// drops hellos of a session that said bye does not catch "", and only the
+// empty-session check does. A marker hello from another node, published
+// after it on the same connection, must be the next Terminal.
+func TestEmptySessionHelloAfterByeIgnored(t *testing.T) {
+	url := runNATS(t, 0)
+	srv := newServer(t, url, natsbridge.Config{})
+	ea := mt5test.NewNATS("x1")
+	connectEA(t, url, ea)
+	term := accept(t, srv)
+	if err := ea.Bye(); err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, term, 5*time.Second)
+
+	raw := dial(t, url)
+	empty := ea.Hello
+	empty.Session = ""
+	marker := mt5test.NewNATS("marker").Hello
+	for _, h := range []protocol.Hello{empty, marker} {
+		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, h)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := raw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if h := accept(t, srv).Hello(); h.Node != marker.Node || h.Session != marker.Session {
+		t.Fatalf("empty-session hello became a Terminal: %+v (want node %s first)", h, marker.Node)
 	}
 }
 
@@ -1277,4 +1462,64 @@ func TestPermissionsShippedConfig(t *testing.T) {
 		}
 		waitDone(t, term, 5*time.Second)
 	})
+}
+
+// A Go user whose subscriptions the NATS server refuses: NewServer fails when
+// it may not subscribe to gomql5.hello (instead of returning a Server whose
+// Accept can only time out), and a node whose event subject is refused is
+// never offered by Accept (its Terminal would receive no events).
+func TestSubscribePermissionDenied(t *testing.T) {
+	pub := &server.SubjectPermission{Allow: []string{natsbridge.SubjectDiscover, "gomql5.*.rpc"}}
+	perms := func(sub ...string) *server.Permissions {
+		return &server.Permissions{Publish: pub, Subscribe: &server.SubjectPermission{Allow: sub}}
+	}
+	opts := localOpts(-1)
+	opts.Users = []*server.User{
+		{Username: "ea", Password: "ea"},
+		{Username: "nohello", Password: "go", Permissions: perms(natsbridge.SubjectBye, "_INBOX.>", "gomql5.*.evt.>")},
+		{Username: "nobye", Password: "go", Permissions: perms(natsbridge.SubjectHello, "_INBOX.>", "gomql5.*.evt.>")},
+		{Username: "okevt", Password: "go", Permissions: perms(natsbridge.SubjectHello, natsbridge.SubjectBye, "_INBOX.>", "gomql5.ok.evt.>")},
+	}
+	ns := startNATS(t, opts)
+	t.Cleanup(func() { stopNATS(ns) })
+	url := ns.ClientURL()
+	conn := func(user, pass string) *nats.Conn {
+		nc, err := nats.Connect(url, newConnEvents().options(nats.UserInfo(user, pass))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(nc.Close)
+		return nc
+	}
+
+	for user, subj := range map[string]string{"nohello": natsbridge.SubjectHello, "nobye": natsbridge.SubjectBye} {
+		srv, err := natsbridge.NewServer(conn(user, "go"), natsbridge.Config{})
+		if err == nil {
+			srv.Close()
+			t.Fatalf("%s: NewServer succeeded although the subscription to %s is refused", user, subj)
+		}
+		if !errors.Is(err, nats.ErrPermissionViolation) || !strings.Contains(err.Error(), `"`+subj+`"`) {
+			t.Fatalf("%s: NewServer err = %v, want nats.ErrPermissionViolation for %q", user, err, subj)
+		}
+	}
+
+	srv, err := natsbridge.NewServer(conn("okevt", "go"), natsbridge.Config{HeartbeatTimeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	// From one connection: the refused node first, then the allowed one. The
+	// hellos are handled in order, so the allowed node must come first.
+	raw := conn("ea", "ea")
+	for _, n := range []string{"denied", "ok"} {
+		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, mt5test.NewNATS(n).Hello)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := raw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if h := accept(t, srv).Hello(); h.Node != "ok" {
+		t.Fatalf("accepted node %s, want ok: a Terminal whose events are refused was offered", h.Node)
+	}
 }
