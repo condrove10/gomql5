@@ -32,6 +32,7 @@ Every command quoted here was run in sessions 1–2 (2026-11-04) against MT5 bui
 | Container shell helpers | `for t in docker/mt5/test/*_test.sh; do bash "$t"; done` | entrypoint/lib logic (`/proc` parsing, name resolution, UI lock) | seconds |
 | MQL5 compile | runs inside every container start; `scripts/mt5ctl.sh logs compile` | MQL5 syntax/API errors (e.g. `TERMINAL_TRADEAPI_DISABLED` doesn't exist in MQL5) | in e2e |
 | End to end | `scripts/e2e.sh [--build] [--compose]` | everything between Go and the real terminal | 1–2 min (+~6 min build) |
+| EA NATS client vs. a fake server | `make fakenats-ea` (`scripts/fakenats-ea.sh`) | the compiled EA's WebSocket/NATS client under scripted faults: split frames, server PING, auth errors, socket closes, refused upgrade, max_payload (§3a) | ~3 min |
 | Visual walkthrough | `scripts/mt5ctl.sh goto …` / `shot` | UI state, dialogs, EA log lines that never reach disk | seconds per screen |
 | Broker / trading | `examples/basic -trade` on a demo account | real trade-server behaviour | **not run yet** |
 
@@ -175,6 +176,51 @@ This leaves the terminal running afterwards, for use with `mt5ctl.sh`.
 * **On failure:** open `screen.png` first. In the injected-coordinate failure
   it showed the Options dialog stuck open with `127.0.0.1` typed but not
   confirmed, so the cause was visible immediately.
+
+## 3a. EA NATS client against a scripted fake server (`make fakenats-ea`)
+
+```bash
+scripts/fakenats-ea.sh [--only a,c] [--mql5 DIR] [--keep]
+```
+
+`tools/fakenats` is a fake NATS server written for this test. It serves NATS
+over TCP and over WebSocket (server side of RFC 6455), and it only does what
+its scenario script says. The script puts the fake server and the real
+terminal on a private network, `<id>-net` (default id `t3-<time>`). The
+terminal compiles the EA from `--mql5` (default: this checkout's `mql5/`),
+which is bind-mounted over the image's copy, so a stale image doesn't matter
+for EA changes.
+
+The fake server checks what reaches the wire:
+
+| id | fault | the EA must |
+|---|---|---|
+| a | the 101 head, INFO, PONG and MSG written one byte per write (WebSocket and TCP), and a MSG sent as one WebSocket frame per byte | reassemble across timer pumps and answer |
+| b | the 101 head and the INFO frame in one write; MSGs fragmented over continuation frames, with a ping in between | parse the frame that came with the handshake, and answer every request and the ping |
+| c | server `PING` and a WebSocket ping | send `PONG` and a pong with the same payload |
+| d | `-ERR 'Authorization Violation'` after CONNECT, 3 times | close at once and wait about `InpReconnectMs` between attempts |
+| e | FIN, close frame 1001, RST | echo the close code, reconnect, and announce a new session |
+| f | upgrade answered `400 Bad Request` | fall back to `nats://` within the same attempt (hello `transport=nats-tcp`) |
+| g | 3 pipelined requests plus one without a reply subject | send exactly one reply per reply subject, with the same id, and nothing for the 4th |
+| h | INFO `max_payload` below the size of a `terminal_info` reply | send an error reply that names `max_payload`, never an oversized `PUB` |
+
+Then `fakenats checklog` reads the EA's Experts log (`MQL5/Logs`). Every
+session the server accepted must appear there with its transport. No runtime
+error and no EA-side protocol complaint is allowed. Scenarios d, e, f and h
+must also leave their own lines: the auth failures and their spacing, the
+close code, the fallback reason, and the max_payload refusal.
+
+* **Output:** one `ok`/`FAIL` line per scenario and per log check, then
+  `PASS`/`FAIL`.
+* **Evidence:** `e2e-out/fakenats-<time>/`:
+  * `fakenats.log`, `events.log` (every operation, per connection; the
+    CONNECT password is redacted)
+  * `results.json`
+  * `container.log` (MetaEditor's `Result:` line)
+  * `mql5-logs/`, `logcheck.log`
+
+**Proving a scenario can fail:** copy `mql5/`, break the copy, and pass it
+with `--mql5 <copy> --only <id>`.
 
 ## 4. Visual walkthrough (`scripts/mt5ctl.sh`)
 

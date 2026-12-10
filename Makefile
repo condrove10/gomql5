@@ -31,7 +31,7 @@ endif
 
 .DEFAULT_GOAL := help
 .PHONY: help session session-live check test shell fuzz image probe probe-net probe-api \
-	e2e e2e-goldrec e2e-live build goldrec clean clean-docker
+	e2e e2e-goldrec e2e-live build goldrec fakenats-ea clean clean-docker
 
 help: ## list targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-14s %s\n", $$1, $$2}'
@@ -88,6 +88,9 @@ build: ## build the example and the recorder into bin/
 
 goldrec: build ## run the recorder locally (replay positioning, EA on :7788); ARGS=... to override
 	GOBRIDGE_TOKEN=$${GOBRIDGE_TOKEN:-dev-token} bin/goldrec $(or $(ARGS),-source replay -interval 15s -listen :7788)
+
+fakenats-ea: ## the compiled EA against a scripted fake NATS server, scenarios a-h (ONLY=a,c MQL5=dir E2E_IMAGE=tag)
+	scripts/fakenats-ea.sh $(if $(ONLY),--only $(ONLY)) $(if $(MQL5),--mql5 $(MQL5))
 
 clean: ## remove local outputs (keeps session-out/)
 	rm -rf bin e2e-out mt5ctl-out goldrec-data

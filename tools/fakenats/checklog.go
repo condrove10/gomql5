@@ -1,0 +1,301 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf16"
+)
+
+// logLine is one line of the terminal's MQL5/Logs/YYYYMMDD.log (the Experts
+// tab): "<code>\t<level>\t<HH:MM:SS.mmm>\t<source>\t<message>". The terminal
+// writes it in the container's local time, which is UTC.
+type logLine struct {
+	At     time.Time
+	Source string
+	Msg    string
+}
+
+func (l logLine) String() string { return l.At.Format("15:04:05.000") + " " + l.Msg }
+
+// readLog decodes one Experts log (UTF-16LE with BOM, or UTF-8). The date
+// comes from the file name (YYYYMMDD.log), else from def.
+func readLog(path string, def time.Time) ([]logLine, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	text := string(raw)
+	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+		u := make([]uint16, 0, len(raw)/2)
+		for i := 2; i+1 < len(raw); i += 2 {
+			u = append(u, uint16(raw[i])|uint16(raw[i+1])<<8)
+		}
+		text = string(utf16.Decode(u))
+	}
+	text = strings.TrimPrefix(text, "\uFEFF")
+	day := time.Date(def.Year(), def.Month(), def.Day(), 0, 0, 0, 0, time.UTC)
+	if d, err := time.Parse("20060102", strings.TrimSuffix(filepath.Base(path), ".log")); err == nil {
+		day = d
+	}
+	var out []logLine
+	for _, ln := range strings.Split(strings.ReplaceAll(text, "\r", ""), "\n") {
+		f := strings.Split(ln, "\t")
+		if len(f) < 5 {
+			continue
+		}
+		tod, err := time.Parse("15:04:05.000", f[2])
+		if err != nil {
+			continue
+		}
+		at := day.Add(time.Duration(tod.Hour())*time.Hour + time.Duration(tod.Minute())*time.Minute +
+			time.Duration(tod.Second())*time.Second + time.Duration(tod.Nanosecond()))
+		out = append(out, logLine{At: at, Source: f[3], Msg: strings.Join(f[4:], "\t")})
+	}
+	return out, nil
+}
+
+var (
+	// MQL5 runtime errors stop the EA; the terminal logs them in the same tab.
+	reRuntime = regexp.MustCompile(`(?i)array out of range|zero divide|invalid pointer|stack overflow|critical runtime error|not enough memory|incorrect casting`)
+	// Lines the EA prints when it decided the server broke the protocol. The
+	// fake server never does, so each one is an EA parsing bug.
+	reParseBug  = regexp.MustCompile(`protocol line too long|bad MSG|MSG payload not followed|unexpected protocol line|ws: reserved bits|ws: continuation frame without|ws: new message inside|ws: unknown|ws: bad control frame|Sec-WebSocket-Accept mismatch`)
+	reConnected = regexp.MustCompile(`GoBridge: connected to NATS \S+ via (nats-ws|nats-tcp) as node '([^']*)' \(session ([0-9a-f]{32}), max_payload (\d+)\)`)
+	reAuthFail  = regexp.MustCompile(`GoBridge: NATS connect to \S+ failed: server: 'Authorization Violation'`)
+	reFallback  = regexp.MustCompile(`GoBridge: nats websocket handshake failed \(ws handshake: unexpected status 'HTTP/1\.1 400 Bad Request'\); falling back to nats://`)
+	reTooLarge  = regexp.MustCompile(`GoBridge: response to request (\d+) not sent: payload of (\d+) bytes exceeds the server's max_payload (\d+)`)
+)
+
+// logCheck checks the EA's own account of one scenario.
+type logCheck func(res result, in []logLine, cfg checkCfg) (string, error)
+
+type checkCfg struct {
+	reconnect time.Duration
+}
+
+var logChecks = map[string]logCheck{
+	"a": func(res result, in []logLine, _ checkCfg) (string, error) {
+		for _, bad := range []string{"no INFO from server", "no PONG after CONNECT", "no response within timeout"} {
+			if l, ok := find(in, bad); ok {
+				return "", fmt.Errorf("the EA timed out on trickled bytes: %s", l)
+			}
+		}
+		return "no handshake timeout while bytes were trickled", nil
+	},
+	"c": func(res result, in []logLine, _ checkCfg) (string, error) {
+		if l, ok := find(in, "stale connection"); ok {
+			return "", fmt.Errorf("%s", l)
+		}
+		return "no stale-connection drop", nil
+	},
+	"d": func(res result, in []logLine, cfg checkCfg) (string, error) {
+		var at []time.Time
+		for _, l := range in {
+			if reAuthFail.MatchString(l.Msg) {
+				at = append(at, l.At)
+			}
+		}
+		if len(at) < 3 {
+			return "", fmt.Errorf("%d 'Authorization Violation' connect failures logged, want 3", len(at))
+		}
+		min := time.Duration(float64(cfg.reconnect) * 0.75)
+		var gaps []string
+		for i := 1; i < len(at); i++ {
+			g := at[i].Sub(at[i-1])
+			gaps = append(gaps, g.String())
+			if g < min {
+				return "", fmt.Errorf("logged failures %s apart (want >= %s): tight loop", g, min)
+			}
+		}
+		return fmt.Sprintf("%d auth failures logged, %s apart", len(at), strings.Join(gaps, ", ")), nil
+	},
+	"e": func(res result, in []logLine, _ checkCfg) (string, error) {
+		n := 0
+		var codes bool
+		for _, l := range in {
+			if strings.Contains(l.Msg, "GoBridge: disconnected from NATS") {
+				n++
+				codes = codes || strings.Contains(l.Msg, "server closed the connection (1001 t3 going away)")
+			}
+		}
+		if n < 3 {
+			return "", fmt.Errorf("%d disconnects logged, want 3", n)
+		}
+		if !codes {
+			return "", fmt.Errorf("no disconnect logged with the server's close code 1001 and reason")
+		}
+		return fmt.Sprintf("%d disconnects logged, close code 1001 reported", n), nil
+	},
+	"f": func(res result, in []logLine, _ checkCfg) (string, error) {
+		for i, l := range in {
+			if !reFallback.MatchString(l.Msg) {
+				continue
+			}
+			for _, m := range in[i+1:] {
+				if sm := reConnected.FindStringSubmatch(m.Msg); sm != nil {
+					if sm[1] != "nats-tcp" {
+						return "", fmt.Errorf("after the fallback line the EA connected via %s: %s", sm[1], m)
+					}
+					return fmt.Sprintf("fallback logged, then connected via nats-tcp %s later", m.At.Sub(l.At)), nil
+				}
+			}
+			return "", fmt.Errorf("fallback logged but no connection after it")
+		}
+		return "", fmt.Errorf("no 'websocket handshake failed (... 400 Bad Request); falling back' line")
+	},
+	"h": func(res result, in []logLine, _ checkCfg) (string, error) {
+		want := res.Facts["max_payload"]
+		for _, l := range in {
+			if sm := reTooLarge.FindStringSubmatch(l.Msg); sm != nil && sm[1] == "7402" {
+				if sm[3] != want {
+					return "", fmt.Errorf("logged max_payload %s, the server announced %s: %s", sm[3], want, l)
+				}
+				n, _ := strconv.Atoi(sm[2])
+				m, _ := strconv.Atoi(sm[3])
+				if n <= m {
+					return "", fmt.Errorf("refused a %d-byte payload under max_payload %d", n, m)
+				}
+				return fmt.Sprintf("refusal logged: %d bytes > max_payload %d", n, m), nil
+			}
+		}
+		return "", fmt.Errorf("no 'response to request 7402 not sent: ... exceeds the server's max_payload %s' line", want)
+	},
+}
+
+func find(in []logLine, sub string) (logLine, bool) {
+	for _, l := range in {
+		if strings.Contains(l.Msg, sub) {
+			return l, true
+		}
+	}
+	return logLine{}, false
+}
+
+// checklog compares the EA's Experts log with results.json: every session the
+// fake server accepted must be logged as a connection with the same transport,
+// the log must hold no runtime error and no EA-side protocol complaint, and
+// some scenarios leave specific lines (fallback reason, auth failures and
+// their spacing, the max_payload refusal).
+func checklog(args []string, stdout io.Writer) int {
+	fs := flag.NewFlagSet("checklog", flag.ContinueOnError)
+	resultsPath := fs.String("results", "", "results.json written by fakenats run")
+	reconnect := fs.Duration("reconnect", 2*time.Second, "the EA's InpReconnectMs")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *resultsPath == "" || fs.NArg() == 0 {
+		fmt.Fprintln(os.Stderr, "usage: fakenats checklog -results results.json LOG...")
+		return 2
+	}
+	raw, err := os.ReadFile(*resultsPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fakenats:", err)
+		return 2
+	}
+	var results []result
+	if err := json.Unmarshal(raw, &results); err != nil {
+		fmt.Fprintln(os.Stderr, "fakenats: results:", err)
+		return 2
+	}
+	if len(results) == 0 {
+		fmt.Fprintln(stdout, "FAIL log: results.json lists no scenario")
+		return 1
+	}
+	var lines []logLine
+	for _, p := range fs.Args() {
+		ls, err := readLog(p, results[0].Start)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fakenats:", err)
+			return 2
+		}
+		lines = append(lines, ls...)
+	}
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].At.Before(lines[j].At) })
+	return checkLines(results, lines, checkCfg{reconnect: *reconnect}, stdout)
+}
+
+func checkLines(results []result, lines []logLine, cfg checkCfg, stdout io.Writer) int {
+	fails := 0
+	report := func(id string, note string, err error) {
+		if err != nil {
+			fails++
+			fmt.Fprintf(stdout, "FAIL log-%s: %v\n", id, err)
+			return
+		}
+		fmt.Fprintf(stdout, "ok   log-%s: %s\n", id, note)
+	}
+	var ea []logLine
+	for _, l := range lines {
+		if strings.HasPrefix(l.Source, "GoBridge") {
+			ea = append(ea, l)
+		}
+	}
+	if len(ea) == 0 {
+		report("all", "", fmt.Errorf("no GoBridge line in %d log lines", len(lines)))
+		return 1
+	}
+	first, last := results[0].Start, results[len(results)-1].End
+	var bad []string
+	for _, l := range ea {
+		if l.At.Before(first.Add(-time.Second)) || l.At.After(last.Add(5*time.Second)) {
+			continue
+		}
+		if reRuntime.MatchString(l.Msg) || reParseBug.MatchString(l.Msg) {
+			bad = append(bad, l.String())
+		}
+	}
+	if len(bad) > 0 {
+		report("all", "", fmt.Errorf("%d EA error line(s), first: %s", len(bad), bad[0]))
+	} else {
+		report("all", fmt.Sprintf("%d GoBridge lines, no runtime error, no protocol complaint", len(ea)), nil)
+	}
+	// Connections the EA logged, by session.
+	logged := map[string]string{}
+	for _, l := range ea {
+		if sm := reConnected.FindStringSubmatch(l.Msg); sm != nil {
+			logged[sm[3]] = sm[1]
+		}
+	}
+	for _, res := range results {
+		var in []logLine
+		for _, l := range ea {
+			// The terminal's clock has millisecond resolution; allow for the
+			// EA logging just before the server records the event.
+			if !l.At.Before(res.Start.Add(-500*time.Millisecond)) && !l.At.After(res.End.Add(500*time.Millisecond)) {
+				in = append(in, l)
+			}
+		}
+		var missing []string
+		for _, st := range res.Sessions {
+			sess, tr, _ := strings.Cut(st, " ")
+			if got, ok := logged[sess]; !ok || got != tr {
+				missing = append(missing, fmt.Sprintf("%s via %s (logged: %q)", sess[:8], tr, got))
+			}
+		}
+		var err error
+		note := fmt.Sprintf("%d sessions logged with their transport", len(res.Sessions))
+		if len(missing) > 0 {
+			err = fmt.Errorf("sessions the server accepted but the EA did not log: %s", strings.Join(missing, ", "))
+		} else if chk := logChecks[res.ID]; chk != nil {
+			var extra string
+			extra, err = chk(res, in, cfg)
+			note += "; " + extra
+		}
+		report(res.ID, note, err)
+	}
+	if fails > 0 {
+		fmt.Fprintf(stdout, "fakenats: %d log check(s) FAILED\n", fails)
+		return 1
+	}
+	fmt.Fprintln(stdout, "fakenats: EA log consistent with the server's view")
+	return 0
+}
