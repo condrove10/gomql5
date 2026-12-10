@@ -1,0 +1,187 @@
+package mt5test
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"github.com/condrove10/gomql5/protocol"
+)
+
+// NATSFakeEA behaves like GoBridge.mq5 with InpTransport=nats: it connects
+// to a NATS server, answers requests on gomql5.<node>.rpc with the same
+// Handlers as FakeEA, publishes its hello on gomql5.hello (on connect, every
+// HeartbeatInterval and in reply to gomql5.discover), publishes events on
+// gomql5.<node>.evt.<event> and says bye on gomql5.bye.
+//
+// The subjects are spelled out here, not taken from mt5/natsbridge, so the
+// fake checks the wire contract of docs/protocol.md independently.
+type NATSFakeEA struct {
+	// Hello is published as is, except that Token is always cleared. NewNATS
+	// fills Node, Session (random) and Transport ("nats-tcp").
+	Hello    protocol.Hello
+	Handlers map[string]Handler
+	// HeartbeatInterval is the hello period (InpHeartbeatMs). 0 sends no
+	// periodic hello.
+	HeartbeatInterval time.Duration
+
+	ea     *FakeEA // request recording and dispatch
+	nc     *nats.Conn
+	rpc    *nats.Subscription
+	mu     sync.Mutex
+	stopHB chan struct{}
+	hbDone chan struct{}
+}
+
+// NewNATS returns a NATS fake EA for node with the same default hello and
+// handlers as New and a fresh random session.
+func NewNATS(node string) *NATSFakeEA {
+	base := New("")
+	h := base.Hello
+	h.Node, h.Session, h.Transport = node, NewSession(), "nats-tcp"
+	return &NATSFakeEA{Hello: h, Handlers: base.Handlers}
+}
+
+// NewSession returns a random session value, as the EA makes per connection.
+func NewSession() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// Connect connects to url, subscribes to the rpc and discover subjects,
+// publishes the hello and starts the heartbeat.
+func (f *NATSFakeEA) Connect(url string, opts ...nats.Option) error {
+	f.ea = &FakeEA{Handlers: f.Handlers}
+	nc, err := nats.Connect(url, opts...)
+	if err != nil {
+		return err
+	}
+	f.nc = nc
+	rpc, err := nc.Subscribe("gomql5."+f.Hello.Node+".rpc", func(m *nats.Msg) {
+		out, reply, err := f.ea.answer(m.Data)
+		if err != nil || !reply {
+			return
+		}
+		_ = m.Respond(out)
+	})
+	if err != nil {
+		nc.Close()
+		return err
+	}
+	f.rpc = rpc
+	if _, err := nc.Subscribe("gomql5.discover", func(*nats.Msg) { _ = f.PublishHello() }); err != nil {
+		nc.Close()
+		return err
+	}
+	if err := f.PublishHello(); err != nil {
+		nc.Close()
+		return err
+	}
+	if err := nc.Flush(); err != nil {
+		nc.Close()
+		return err
+	}
+	if f.HeartbeatInterval > 0 {
+		f.stopHB, f.hbDone = make(chan struct{}), make(chan struct{})
+		go f.heartbeat(f.HeartbeatInterval, f.stopHB, f.hbDone)
+	}
+	return nil
+}
+
+func (f *NATSFakeEA) heartbeat(every time.Duration, stop, done chan struct{}) {
+	defer close(done)
+	tk := time.NewTicker(every)
+	defer tk.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tk.C:
+			_ = f.PublishHello()
+		}
+	}
+}
+
+// PublishHello publishes the hello once.
+func (f *NATSFakeEA) PublishHello() error {
+	f.mu.Lock()
+	h := f.Hello
+	f.mu.Unlock()
+	h.Token = ""
+	b, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	return f.nc.Publish("gomql5.hello", b)
+}
+
+// StopHeartbeat stops the periodic hello (the EA hangs but stays connected).
+func (f *NATSFakeEA) StopHeartbeat() {
+	if f.stopHB == nil {
+		return
+	}
+	close(f.stopHB)
+	<-f.hbDone
+	f.stopHB = nil
+}
+
+// StopServing drops the rpc subscription, so requests get "no responders"
+// while the connection and the heartbeat stay up.
+func (f *NATSFakeEA) StopServing() error {
+	if err := f.rpc.Unsubscribe(); err != nil {
+		return err
+	}
+	return f.nc.Flush()
+}
+
+// Requests returns every request received so far (as decoded flat objects).
+func (f *NATSFakeEA) Requests() []map[string]any {
+	if f.ea == nil {
+		return nil
+	}
+	return f.ea.Requests()
+}
+
+// SendEvent publishes an event object on gomql5.<node>.evt.<event>.
+func (f *NATSFakeEA) SendEvent(event string, data any) error {
+	d, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	b, _ := json.Marshal(protocol.Envelope{Type: protocol.TypeEvent, Event: event, Data: d})
+	return f.SendRaw(event, b)
+}
+
+// SendRaw publishes an arbitrary payload on gomql5.<node>.evt.<event>.
+func (f *NATSFakeEA) SendRaw(event string, b []byte) error {
+	return f.nc.Publish("gomql5."+f.Hello.Node+".evt."+event, b)
+}
+
+// Flush waits until the NATS server has processed everything published so far.
+func (f *NATSFakeEA) Flush() error { return f.nc.Flush() }
+
+// Bye publishes {"node","session"} on gomql5.bye, as the EA does on a clean
+// shutdown. It does not disconnect.
+func (f *NATSFakeEA) Bye() error {
+	b, _ := json.Marshal(map[string]string{"node": f.Hello.Node, "session": f.Hello.Session})
+	if err := f.nc.Publish("gomql5.bye", b); err != nil {
+		return err
+	}
+	return f.nc.Flush()
+}
+
+// Close stops the heartbeat and disconnects without a bye.
+func (f *NATSFakeEA) Close() error {
+	if f.nc == nil {
+		return errors.New("mt5test: not connected")
+	}
+	f.StopHeartbeat()
+	f.nc.Close()
+	return nil
+}

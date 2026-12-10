@@ -3,6 +3,12 @@
 // use a DEMO account.
 //
 //	GOBRIDGE_TOKEN=secret go run ./examples/basic -listen :7788 -symbol EURUSD
+//
+// With -transport nats it finds the EA through a NATS server instead
+// (docs/protocol.md, "NATS transport"); the NATS user and password come from
+// NATS_GO_USER and NATS_GO_PASS:
+//
+//	NATS_GO_USER=go NATS_GO_PASS=secret go run ./examples/basic -transport nats -nats-url nats://127.0.0.1:4222
 package main
 
 import (
@@ -14,25 +20,59 @@ import (
 	"os/signal"
 	"time"
 
+	"github.com/nats-io/nats.go"
+
 	"github.com/condrove10/gomql5/mt5"
+	"github.com/condrove10/gomql5/mt5/natsbridge"
 )
+
+// acceptor is what main needs from mt5.Server and natsbridge.Server.
+type acceptor interface {
+	Accept(ctx context.Context) (*mt5.Terminal, error)
+	Close() error
+}
 
 func main() {
 	listen := flag.String("listen", ":7788", "address the EA connects to")
 	symbol := flag.String("symbol", "EURUSD", "symbol to query")
 	trade := flag.Bool("trade", false, "open and close a min-volume position (DEMO only)")
 	ticks := flag.Int("ticks", 10, "ticks to stream before exiting (0 = until Ctrl-C)")
+	transport := flag.String("transport", "direct", "how the EA reaches Go: direct (EA dials -listen) or nats (both use -nats-url)")
+	natsURL := flag.String("nats-url", nats.DefaultURL, "NATS server for -transport nats (user/pass from NATS_GO_USER/NATS_GO_PASS)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	srv, err := mt5.Listen(*listen, mt5.Config{Token: os.Getenv("GOBRIDGE_TOKEN")})
-	if err != nil {
-		log.Fatal(err)
+	var srv acceptor
+	switch *transport {
+	case "direct":
+		s, err := mt5.Listen(*listen, mt5.Config{Token: os.Getenv("GOBRIDGE_TOKEN")})
+		if err != nil {
+			log.Fatal(err)
+		}
+		srv = s
+		log.Printf("waiting for GoBridge EA on %s", s.Addr())
+	case "nats":
+		var opts []nats.Option
+		if u := os.Getenv("NATS_GO_USER"); u != "" {
+			opts = append(opts, nats.UserInfo(u, os.Getenv("NATS_GO_PASS")))
+		}
+		nc, err := nats.Connect(*natsURL, opts...)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer nc.Close()
+		s, err := natsbridge.NewServer(nc, natsbridge.Config{})
+		if err != nil {
+			log.Fatal(err)
+		}
+		srv = s
+		log.Printf("waiting for GoBridge EA on NATS %s", nc.ConnectedUrlRedacted())
+	default:
+		log.Fatalf("-transport %q: want direct or nats", *transport)
 	}
 	defer srv.Close()
-	log.Printf("waiting for GoBridge EA on %s", srv.Addr())
 
 	term, err := srv.Accept(ctx)
 	if err != nil {
@@ -41,6 +81,9 @@ func main() {
 	defer term.Close()
 	h := term.Hello()
 	log.Printf("EA %s connected: login=%d server=%q build=%d", h.EAVersion, h.Login, h.Server, h.Build)
+	if h.Node != "" {
+		log.Printf("NATS node=%s session=%s transport=%s", h.Node, h.Session, h.Transport)
+	}
 
 	ti, err := term.TerminalInfo(ctx)
 	check(err)

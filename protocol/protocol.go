@@ -74,7 +74,8 @@ const (
 	TypeEvent    = "event"
 )
 
-// Hello is the first message the EA sends after connecting.
+// Hello is the first message the EA sends after connecting (on NATS: the
+// message it publishes on gomql5.hello).
 type Hello struct {
 	Type      string `json:"type"`
 	Proto     int    `json:"proto"`
@@ -84,6 +85,12 @@ type Hello struct {
 	Login     int64  `json:"login"`
 	Server    string `json:"server"`
 	Company   string `json:"company"`
+	// NATS transport only (docs/protocol.md "NATS transport"): the node id
+	// (one subject token), a random value per EA connection, and
+	// "nats-ws" or "nats-tcp". Empty on the direct TCP path.
+	Node      string `json:"node,omitempty"`
+	Session   string `json:"session,omitempty"`
+	Transport string `json:"transport,omitempty"`
 }
 
 // Request is sent by Go to the EA. Params must be scalars (string, bool,
