@@ -2,28 +2,43 @@
 # Tests entrypoint.sh's GOBRIDGE_TRANSPORT handling under set -euo pipefail:
 # the transport switch (required variables, PEER_HOST/PEER_PORTS) and the EA
 # preset it writes (InpTransport=nats ... or the direct-mode inputs).
+# The real resolution block runs between the two, with getent stubbed to give
+# each name its own address, so a preset that writes the unresolved service
+# name (NATS_HOST/GOBRIDGE_HOST) instead of the resolved EA_HOST fails here:
+# the terminal's allow-list rejects single-label names (entrypoint.sh).
 # Run: bash docker/mt5/test/transport_test.sh
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 ep="$here/../entrypoint.sh"
 switch=$(sed -n '/^case "\$GOBRIDGE_TRANSPORT" in/,/^esac$/p' "$ep")
 preset=$(sed -n '/^if \[ "\$GOBRIDGE_TRANSPORT" = nats \]; then/,/^fi$/p' "$ep")
+resolve=$(sed -n '/^EA_HOST="\$PEER_HOST"/,/^fi$/p' "$ep")
 [ -n "$switch" ] || { echo "FAIL: transport switch not found"; exit 1; }
 [ -n "$preset" ] || { echo "FAIL: preset block not found"; exit 1; }
+[ -n "$resolve" ] || { echo "FAIL: resolution block not found"; exit 1; }
 fail=0
 run() { # env assignments... -> "exit=<code> PEER=<host> PORTS=<ports>" and the preset lines
   env -i PATH="$PATH" "$@" bash -c '
     set -euo pipefail
     log() { echo "log: $*"; }
     write_utf16() { printf "%s\n" "$2"; }
+    sleep() { :; }
+    getent() { # ahostsv4 NAME: a distinct address per name, as Docker DNS would give
+      case $2 in
+        h1) echo "10.0.0.3 STREAM h1" ;;
+        nats) echo "10.0.0.2 STREAM nats" ;;
+        n1) echo "10.0.0.4 STREAM n1" ;;
+        *) return 2 ;;
+      esac
+    }
     GOBRIDGE_TRANSPORT="${GOBRIDGE_TRANSPORT:-direct}"
     GOBRIDGE_HOST="${GOBRIDGE_HOST:-host.docker.internal}"
     GOBRIDGE_PORT="${GOBRIDGE_PORT:-7788}"
     MT5_DIR=/x
     eval "$1"
     echo "PEER=$PEER_HOST PORTS=$PEER_PORTS"
-    EA_HOST=$PEER_HOST
-    eval "$2"' _ "$switch" "$preset" 2>&1
+    eval "$3"
+    eval "$2"' _ "$switch" "$preset" "$resolve" 2>&1
   echo "exit=$?"
 }
 check() { # name, expected-substring, env assignments...
@@ -32,14 +47,18 @@ check() { # name, expected-substring, env assignments...
   out=$(run "$@" | tr '\n' ' ')
   if [[ "$out" == *"$want"* ]]; then echo "ok   $name"; else echo "FAIL $name: $out"; fail=1; fi
 }
-check "direct is the default"            "PEER=h1 PORTS=7788 InpHost=h1 InpPort=7788 InpToken=t exit=0" \
+check "direct is the default"            "PEER=h1 PORTS=7788 log: resolved h1 -> 10.0.0.3 InpHost=10.0.0.3 InpPort=7788 InpToken=t exit=0" \
   GOBRIDGE_TOKEN=t GOBRIDGE_HOST=h1
 check "direct needs the token"           "GOBRIDGE_TOKEN is required" GOBRIDGE_TRANSPORT=direct
 check "direct without token exits 1"     "exit=1" GOBRIDGE_TRANSPORT=direct
-check "nats defaults"                    "PEER=nats PORTS=8080 4222 InpTransport=nats InpNatsHost=nats InpNatsWsPort=8080 InpNatsPort=4222 InpNatsUser=ea InpNatsPass=p InpNode= InpHeartbeatMs=2000 exit=0" \
+check "nats defaults"                    "PEER=nats PORTS=8080 4222 log: resolved nats -> 10.0.0.2 InpTransport=nats InpNatsHost=10.0.0.2 InpNatsWsPort=8080 InpNatsPort=4222 InpNatsUser=ea InpNatsPass=p InpNode= InpHeartbeatMs=2000 exit=0" \
   GOBRIDGE_TRANSPORT=nats NATS_EA_PASS=p
-check "nats overrides"                   "PEER=n1 PORTS=0 4223 InpTransport=nats InpNatsHost=n1 InpNatsWsPort=0 InpNatsPort=4223 InpNatsUser=u InpNatsPass=p InpNode=node-1 InpHeartbeatMs=500 exit=0" \
+check "nats overrides"                   "PEER=n1 PORTS=0 4223 log: resolved n1 -> 10.0.0.4 InpTransport=nats InpNatsHost=10.0.0.4 InpNatsWsPort=0 InpNatsPort=4223 InpNatsUser=u InpNatsPass=p InpNode=node-1 InpHeartbeatMs=500 exit=0" \
   GOBRIDGE_TRANSPORT=nats NATS_HOST=n1 NATS_WS_PORT=0 NATS_PORT=4223 NATS_EA_USER=u NATS_EA_PASS=p GOBRIDGE_NODE=node-1 GOBRIDGE_HEARTBEAT_MS=500
+check "nats IP host passes through"      "PEER=10.1.2.3 PORTS=8080 4222 InpTransport=nats InpNatsHost=10.1.2.3 InpNatsWsPort=8080" \
+  GOBRIDGE_TRANSPORT=nats NATS_HOST=10.1.2.3 NATS_EA_PASS=p
+check "nats unresolvable host exits 1"   "log: cannot resolve no-such-nats exit=1" \
+  GOBRIDGE_TRANSPORT=nats NATS_HOST=no-such-nats NATS_EA_PASS=p
 check "nats needs no token"              "exit=0" GOBRIDGE_TRANSPORT=nats NATS_EA_PASS=p
 check "nats needs NATS_EA_PASS"          "NATS_EA_PASS is required" GOBRIDGE_TRANSPORT=nats GOBRIDGE_TOKEN=t
 check "unknown transport exits 1"        "must be 'direct' or 'nats' (got 'grpc') exit=1" GOBRIDGE_TRANSPORT=grpc GOBRIDGE_TOKEN=t

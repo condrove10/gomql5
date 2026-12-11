@@ -1149,13 +1149,33 @@ string TrimmedNode()
    return n;
   }
 
+// The account login the node id follows. Test builds only: with
+// GOBRIDGE_E2E_LOGIN_FILE defined (scripts/e2e.sh --check node prepends the
+// #define to a copy of this file), a login written to that file in MQL5\Files
+// stands in for ACCOUNT_LOGIN, so a terminal without an account can change
+// its node id while it runs. The shipped EA has no such define.
+long NodeLogin()
+  {
+#ifdef GOBRIDGE_E2E_LOGIN_FILE
+   int h=FileOpen(GOBRIDGE_E2E_LOGIN_FILE,FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|FILE_SHARE_WRITE);
+   if(h!=INVALID_HANDLE)
+     {
+      long v=StringToInteger(FileReadString(h));
+      FileClose(h);
+      return v;
+     }
+   ResetLastError();
+#endif
+   return AccountInfoInteger(ACCOUNT_LOGIN);
+  }
+
 // InpNode, else the account login when there is one, else "default".
 string ResolveNode()
   {
    string n=TrimmedNode();
    if(n!="")
       return n;
-   long login=AccountInfoInteger(ACCOUNT_LOGIN);
+   long login=NodeLogin();
    if(login>0)
       return IntegerToString(login);
    return "default";

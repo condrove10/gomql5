@@ -31,7 +31,7 @@ Every command quoted here was run in sessions 1–2 (2026-11-04) against MT5 bui
 | Go fuzz | `make fuzz` (or `go test -run '^$' -fuzz '^FuzzX$' -fuzztime 60s ./pkg`) | panics/hangs on hostile frames, request flattening, tick/rate decoding, vendor bodies, ledger files | 20 s per target |
 | Container shell helpers | `for t in docker/mt5/test/*_test.sh; do bash "$t"; done` | entrypoint/lib logic (`/proc` parsing, name resolution, UI lock) | seconds |
 | MQL5 compile | runs inside every container start; `scripts/mt5ctl.sh logs compile` | MQL5 syntax/API errors (e.g. `TERMINAL_TRADEAPI_DISABLED` doesn't exist in MQL5) | in e2e |
-| End to end | `scripts/e2e.sh [--build] [--compose]` | everything between Go and the real terminal | 1–2 min (+~6 min build) |
+| End to end | `scripts/e2e.sh [--build] [--compose] [--transport direct,nats-ws,nats-tcp] [--check large,clients,restart,node,reconnect]` | everything between Go and the real terminal, over each transport; `--check large`: a 5 MB response from the compiled EA (through nats.conf's max_payload for nats-\*); `--check reconnect`: a nats server restart under the real EA (new session, subscriptions renewed); `clients`/`restart`/`node`: a second Go client, a Go restart and a node id change under the real EA | 1–2 min per transport (+~6 min build) |
 | EA NATS client vs. a fake server | `make fakenats-ea` (`scripts/fakenats-ea.sh`) | the compiled EA's WebSocket/NATS client under scripted faults: split frames, server PING, auth errors, socket closes, refused upgrade, max_payload, discover, a silent server, bye on deinit and shutdown; with `--ws-port 0`, `--node`: TCP only, node resolution and validation (§3a) | ~8 min |
 | Visual walkthrough | `scripts/mt5ctl.sh goto …` / `shot` | UI state, dialogs, EA log lines that never reach disk | seconds per screen |
 | Broker / trading | `examples/basic -trade` on a demo account | real trade-server behaviour | **not run yet** |
@@ -45,6 +45,13 @@ Proving a check can fail: examples from sessions 1–2, each with a matching tes
 | `docker/mt5/test/resolve_host_test.sh` | dropping `\|\| true` after `getent` |
 | `docker/mt5/test/ui_lock_test.sh` | replacing `flock` with `:` (output: `A1 B1 A2 …`) |
 | `scripts/e2e.sh` | `--app-token` mismatch → `FAIL: … bad token`; `UI_OPTIONS_OK="10 10"` → `FAIL: no tick within 180s` |
+| `docker/mt5/test/e2e_transport_test.sh` | nats-tcp's WebSocket port set to the open 8080 → `FAIL direct,nats-ws,nats-tcp` (the fake EA reports nats-ws); the transport comparison removed → `FAIL transport mismatch fails …`; an empty hello transport accepted → `FAIL EA reports 'none' for nats-ws`; each liveness check in `wait_tick`/`start_host` deleted → `FAIL nats server dies` / `Go app exits` / `terminal dies` / `nats server exits before ready`; `until true` for the readiness wait → `FAIL terminal waits for the nats server`; no `cleanup_one` after a failed transport → `containers started [… t4stub-nats-ws-mt5 …] removed [… ]`; compose `CONTAINER` without `-1` → `container.log … No such container`; `APP_IMAGE` dropped from the compose env file → `FAIL compose nats-tcp: env file`; nats.conf's websocket port moved to 8081 → `FAIL NATS_CLOSED_WS_PORT is closed in nats.conf` |
+| `scripts/e2e.sh --check` (real terminal, EA faults via `E2E_MQL5`) | `NatsConnect`/`NatsLost` keep `g_subs`/`g_sub_last` → `FAIL nats-ws: … probe: FAIL reconnect: no EURUSD tick within 1m0s of subscribe_ticks`; they keep `g_subs` and zero `g_sub_last` → `FAIL nats-tcp: … reconnect: tick from session … before Go subscribed`; `CJsonWriter.Add` never starts a new chunk (the quadratic builder) → `FAIL direct: … large: copy_rates_from_pos EURUSD M1 count=100000 after 30.06s: … context deadline exceeded`; `MAX_FRAME` 1 MiB → `FAIL direct: … large: … after 30.00s: … context deadline exceeded` (direct mode drops an oversized response without an error reply); nats.conf `max_payload: 1048576` → `FAIL nats-ws: … large: … mt5 error -1: response too large: payload of 5164057 bytes exceeds the server's max_payload 1048576`; the node-change branch of `NatsTimer` disabled → `FAIL nats-tcp: … probe: FAIL node: login 424242: no bye from node default session … within 1m0s`; discover clears `g_subs` → `FAIL nats-ws: … restart: the restarted process's subscribe_ticks EURUSD brought a tick …`; `unsubscribe_ticks("")` a no-op → `FAIL nats-tcp: … clients: first client, subscribe_ticks EURUSD after the second client's unsubscribe_ticks(all): no tick within 1m0s …` |
+| `tools/e2eprobe` tests | quiet window skipped → `FAIL TestReconnectFails/EA_keeps_tick_subscriptions`; old terminal not awaited → `…/same_session`; a short result not asked again → `FAIL TestLargeRetriesShortResult`; a timeout or "too large" retried → `TestLargeFails/slow` (`sent 17 times, want 1`) / `…/too_large`; size or bar order unchecked → `…/short` / `…/not_increasing`; `-checks reconnect` allowed without nats → `FAIL TestUsage`; the model EA (`model_test.go`, one `modelFault` per departure): per-client subscriptions, unsubscribe-all keeping the other client's, discover resetting subscriptions or reconnecting or going unanswered (`mIgnoreDiscover`, with the model heartbeat slower than the discover bound; a second case puts a heartbeat just after Dial so a probe that skips the heartbeat wait fails), node change without bye / unnoticed / keeping subscriptions / over another transport → the matching `TestClientsFails`, `TestRestartFails`, `TestNodeFails` subtest |
+| `docker/mt5/test/e2e_transport_test.sh` (`--check`) | nats liveness checked while the probe restarts it → `FAIL --check large,reconnect over direct,nats-ws: exit 1`; nats published on `127.0.0.1::4222` for reconnect → `nats port not fixed`; no `-disrupt` → `nats probe: …`; reconnect asked of direct → `direct probe: …`; the new session's transport not compared → `FAIL EA reconnects over another transport`; `^tick` as the probe's pass line → `FAIL probe check fails`; `E2E_MQL5` not mounted for nats → `E2E_MQL5 mounts`; check lines not printed → `no large line` |
+| `docker/mt5/test/transport_test.sh` | preset writing `InpNatsHost=$NATS_HOST` (the unresolved service name) → `FAIL nats defaults` |
+| `docker/mt5/test/compose_nats_test.sh` | `${NATS_EA_PASS:-}` instead of the `:?` guard → `FAIL overlay without NATS_EA_PASS fails`; a profiled `nats` service with `:?` guards in docker-compose.yml → `FAIL base needs no NATS settings` (even with the passwords in `.env`: the test reads `--env-file /dev/null`); `networks: [bridge]` deleted from the overlay's nats → `FAIL one network for nats, mt5 and app`; nats.conf's websocket port 8081 → `FAIL EA WebSocket port defaults to nats.conf's` |
+| `docker/mt5/test/app_dockerfile_test.sh` | `COPY go.mod ./` without go.sum → `FAIL build stage builds from its COPY lines: … missing go.sum entry … nats.go` |
 
 ## 2a. One-command sessions (`make session`)
 
@@ -166,16 +173,108 @@ scripts/e2e.sh --keep
 
 This leaves the terminal running afterwards, for use with `mt5ctl.sh`.
 
-* **Pass/fail:** the output is `PASS` plus the hello and tick lines, or
-  `FAIL: <reason>`. The script fails fast on a token mismatch, a compile
-  failure, an unresolvable host or a dead container.
-* **Evidence, always collected** into `e2e-out/<timestamp>/`:
+```bash
+scripts/e2e.sh --transport direct,nats-ws,nats-tcp
+```
+
+This runs the check once per transport, one after the other
+(`docs/protocol.md`, "NATS transport"):
+
+* `direct`: the EA dials the Go app (the default).
+* `nats-ws`: a `nats:2.15.3` server with `docker/nats/nats.conf` sits
+  between them. The Go example runs with `-transport nats`, and the EA must
+  connect over WebSocket.
+* `nats-tcp`: the same, but the EA's WebSocket port is 8081, which is closed
+  on the server, so the EA must fall back to TCP 4222.
+
+For `nats-*`, the transport the EA reports in its hello must match, or the
+run fails. In host mode the terminal and the server share the network
+`<id>-<transport>-net`, and the app reaches the server through a port
+published on `127.0.0.1`. With `--compose` the run adds
+`docker-compose.nats.yml`. The NATS passwords are random for every run.
+`--id` sets the prefix of every container, network and compose project
+(default `gomql5-e2e-<timestamp>`).
+
+* **Pass/fail:** each transport prints its own line,
+  `PASS <transport>: <hello> [node=… session=… transport=…]; tick …` or
+  `FAIL <transport>: <reason>`, and a list ends with a summary. The exit
+  code is 0 only when every transport passed. The script fails fast on a
+  token mismatch, a compile failure, an unresolvable host, a dead container,
+  a dead Go app or a dead nats server.
+* **Evidence, always collected** into `e2e-out/<timestamp>/<transport>/`
+  (plus `nats.log` for `nats-*`):
   * `container.log`, `app.log.final`, `status.txt`
   * `terminal.log` (Journal), `compile.log`
   * `screen.png` (whole screen), `experts-log.png` (EA output)
 * **On failure:** open `screen.png` first. In the injected-coordinate failure
   it showed the Options dialog stuck open with `127.0.0.1` typed but not
   confirmed, so the cause was visible immediately.
+
+```bash
+scripts/e2e.sh --transport direct,nats-ws,nats-tcp --check large,clients,restart,node,reconnect
+```
+
+`--check` (host mode only) runs `tools/e2eprobe` in place of the Go example.
+It prints the same hello and tick lines, then runs each check against the
+compiled EA. Every check that passes adds one line under the transport's
+`PASS` line. A failing check ends the probe with `probe: FAIL <check>:
+<reason>`, and the transport fails with that line.
+
+* **`large`:** `copy_rates_from_pos EURUSD M1 count=100000`. The terminal has
+  100000 cached bars, about 5 MB. The check needs:
+  * a result over 1 MiB, within 30 s;
+  * strictly increasing bar times;
+  * a ping afterwards.
+
+  A short result is asked for again while the history loads; a timeout is
+  final. This catches a response builder that grows quadratically again (the
+  `CJsonWriter` bug: 1.5 MB took 50 s), and a `max_payload` in
+  `docker/nats/nats.conf` or a `MAX_FRAME` in the EA below the response.
+* **`reconnect`** (nats-\* only; direct reconnects are covered by
+  `goldrec-e2e.sh --restart`):
+  1. `docker restart` of the nats server. The run publishes the server on a
+     fixed free local port, because a restart renumbers a port published as
+     `127.0.0.1::4222`.
+  2. The old `Terminal` must close with `ErrClosed`.
+  3. The node must come back with a new session.
+  4. The EA must send no tick during 3 hellos of the new session (it cleared
+     its tick subscriptions, `NatsLost`).
+  5. A tick must arrive after `subscribe_ticks` on the new `Terminal`.
+  6. The new session's transport must again be the one asked for.
+
+  With the cached quote, an EA that kept its subscriptions sends no tick
+  after the renewed `subscribe_ticks`, because the quote's time did not
+  change. With a live feed it streams during the quiet window. Either way
+  the check fails.
+* **`clients`** (nats-\* only): a second Go client (its own connection and
+  `natsbridge.Server`) must get the same node and session, from the EA's
+  reply to `gomql5.discover`: the probe waits for one heartbeat hello on the
+  new connection, then starts the Server (which publishes discover) and
+  needs the Terminal within `-discover-within` (1s). The next heartbeat is
+  `InpHeartbeatMs` (2000) away, so it cannot stand in for the reply. With
+  the cached quote, its `subscribe_ticks` brings no tick (the subscription is the EA's,
+  shared), and its `unsubscribe_ticks("")` removes the first client's
+  subscription, so the first client's next `subscribe_ticks` brings a tick,
+  which reaches both. The shared subscriptions are today's behaviour (2c),
+  pinned until fix F3 changes them.
+* **`restart`** (nats-\* only): the Go side closes its Server and connection
+  and starts new ones. `discover` must find the same session (timed as for
+  `clients`), which kept the dead process's subscription (pinned 2c); `unsubscribe_ticks("")` then
+  `subscribe_ticks` must bring a tick.
+* **`node`** (nats-\* only): the terminal has no account, so the run compiles
+  a copy of the EA tree whose `GoBridge.mq5` starts with
+  `#define GOBRIDGE_E2E_LOGIN_FILE`. That build reads its login from
+  `MQL5\Files\gobridge-e2e-login.txt` (`NodeLogin`); the shipped EA has no
+  such define. The probe writes 424242, 777001, then 0 with `docker exec`.
+  For each change: `bye` for the old node and session before the new node's
+  hello, the old `Terminal` closed with `ErrClosed` within 2 s of it, the new
+  node accepted with a new session over the same transport, no tick for 3
+  hellos, and a tick after `subscribe_ticks`.
+
+`E2E_MQL5=<dir>` mounts that `mql5/` tree over the image's copy, and the
+terminal compiles it at start. Use it to try an EA change or inject a fault
+without rebuilding the image. The compile log is in the evidence
+(`compile.log`).
 
 ## 3a. EA NATS client against a scripted fake server (`make fakenats-ea`)
 
