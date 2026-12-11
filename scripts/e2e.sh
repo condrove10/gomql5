@@ -32,7 +32,27 @@
 #                                 new session, send no tick for 3 hellos (its tick
 #                                 subscriptions are gone) and tick again once the
 #                                 Go side subscribes on the new Terminal
-#                    large/reconnect run tools/e2eprobe instead of examples/basic.
+#                      clients    nats-* only: a second Go client (its own
+#                                 connection and natsbridge.Server) gets the same
+#                                 node and session; tick subscriptions are the
+#                                 EA's, shared by both clients (pinned 2c: its
+#                                 unsubscribe_ticks("") removes the first one's)
+#                      restart    nats-* only: the Go side closes and starts
+#                                 again; discover finds the same session, which
+#                                 kept the dead process's tick subscriptions
+#                                 (pinned 2c)
+#                      node       nats-* only: the EA's node id follows the login
+#                                 while it runs (424242, 777001, then logged out):
+#                                 bye for the old node, the new node with a new
+#                                 session and no subscriptions. The terminal has
+#                                 no account, so the EA is a copy of the tree
+#                                 (E2E_MQL5 or mql5/) built with
+#                                 GOBRIDGE_E2E_LOGIN_FILE, and the probe writes
+#                                 the login to that file with docker exec
+#                    The checks run in this order on one terminal and use
+#                    tools/e2eprobe instead of examples/basic. direct skips the
+#                    nats-* only ones; clients and node need the unchanging
+#                    quote of a terminal without an account.
 #   --compose        run docker-compose.yml (plus docker-compose.nats.yml for nats-*)
 #                    instead of host mode
 #   --id ID          prefix of every container, network and compose project the run
@@ -121,20 +141,30 @@ done
 # --check: the same rules.
 case ",$CHECKS," in *,,*) usage_err "--check '$CHECKS': empty item" ;; esac
 IFS=, read -ra CLIST <<<"$CHECKS"
-seen="," LARGE=0 RECONNECT=0
+seen="," LARGE=0 RECONNECT=0 CLIENTS=0 RESTART=0 NODE=0
 for c in "${CLIST[@]}"; do
   case $c in
     tick) ;;
     large) LARGE=1 ;;
+    clients) CLIENTS=1 ;;
+    restart) RESTART=1 ;;
+    node) NODE=1 ;;
     reconnect) RECONNECT=1 ;;
-    *) usage_err "--check: unknown check '$c' (want tick, large or reconnect)" ;;
+    *) usage_err "--check: unknown check '$c' (want tick, large, clients, restart, node or reconnect)" ;;
   esac
   case $seen in *",$c,"*) usage_err "--check: '$c' given twice" ;; esac
   seen="$seen$c,"
 done
-PROBE=$((LARGE | RECONNECT))
-if [ $PROBE = 1 ] && [ $COMPOSE = 1 ]; then usage_err "--check large/reconnect: host mode only"; fi
-if [ $RECONNECT = 1 ] && [ $HAS_NATS = 0 ]; then usage_err "--check reconnect needs a nats-* transport"; fi
+for c in "${CLIST[@]}"; do
+  case $c in clients | restart | node | reconnect)
+    [ $HAS_NATS = 1 ] || usage_err "--check $c needs a nats-* transport" ;;
+  esac
+done
+PROBE=$((LARGE | CLIENTS | RESTART | NODE | RECONNECT))
+if [ $PROBE = 1 ] && [ $COMPOSE = 1 ]; then usage_err "--check other than tick: host mode only"; fi
+# The file in the terminal's MQL5\Files that the node test build reads as its
+# login (GoBridge.mq5 NodeLogin).
+E2E_LOGIN_FILE=gobridge-e2e-login.txt
 MQL5_MOUNT=()
 if [ -n "${E2E_MQL5:-}" ]; then
   [ $COMPOSE = 0 ] || usage_err "E2E_MQL5 is host mode only"
@@ -158,6 +188,19 @@ IMAGE=${E2E_IMAGE:-gomql5/mt5:local}
 POLL=${E2E_POLL:-5}
 
 say() { echo "[e2e] $*"; }
+
+# --check node: the nats-* terminals compile a copy of the EA tree whose
+# GoBridge.mq5 starts with the GOBRIDGE_E2E_LOGIN_FILE define.
+NODE_MOUNT=()
+if [ $NODE = 1 ]; then
+  NODE_MQL5="$OUT/node-mql5"
+  rm -rf "$NODE_MQL5"
+  cp -R "${E2E_MQL5:-mql5}" "$NODE_MQL5"
+  ea="$NODE_MQL5/Experts/GoBridge/GoBridge.mq5"
+  { printf '#define GOBRIDGE_E2E_LOGIN_FILE "%s" // scripts/e2e.sh --check node\n' "$E2E_LOGIN_FILE"; cat "$ea"; } >"$ea.new"
+  mv "$ea.new" "$ea"
+  NODE_MOUNT=(-v "$NODE_MQL5:/opt/gobridge/mql5:ro")
+fi
 
 build_args() {
   local a=()
@@ -216,7 +259,12 @@ app_cmd() {
   fi
   local c=""
   [ $LARGE = 0 ] || c=large
-  [ $RECONNECT = 0 ] || [ "$1" = direct ] || c="${c:+$c,}reconnect"
+  if [ "$1" != direct ]; then
+    [ $CLIENTS = 0 ] || c="${c:+$c,}clients"
+    [ $RESTART = 0 ] || c="${c:+$c,}restart"
+    [ $NODE = 0 ] || c="${c:+$c,}node"
+    [ $RECONNECT = 0 ] || c="${c:+$c,}reconnect"
+  fi
   APP=("$OUT/e2eprobe") APP_ARGS=(-tick-wait 60s -checks "$c")
 }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]; }
@@ -277,6 +325,7 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
     say "$t: Go app on 127.0.0.1:$PORT, terminal $CONTAINER (host network)"
     app_cmd "$t"
     [ $RECONNECT = 0 ] || say "$t: --check reconnect is for nats-* (direct: scripts/goldrec-e2e.sh --restart)"
+    [ $((CLIENTS | RESTART | NODE)) = 0 ] || say "$t: --check clients, restart and node are for nats-*"
     GOBRIDGE_TOKEN="$APP_TOKEN" "${APP[@]}" -listen "127.0.0.1:$PORT" "${APP_ARGS[@]}" >"$TOUT/app.log" 2>&1 &
     APP_PID=$!
     docker run -d --name "$CONTAINER" --network host --shm-size 512m "${MQL5_MOUNT[@]}" \
@@ -305,9 +354,14 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
   say "$t: nats $NATS_C (app: nats://$addr), terminal $CONTAINER on $NET, EA WebSocket port $ws"
   app_cmd "$t"
   [ $RECONNECT = 0 ] || APP_ARGS+=(-disrupt "docker restart -t 10 $NATS_C")
+  # The probe writes each login to stdin; the file is replaced whole (mv), so
+  # the EA never reads half a login.
+  [ $NODE = 0 ] || APP_ARGS+=(-set-login "docker exec -i $CONTAINER sh -c 'f=\"\$MT5_DIR/MQL5/Files/$E2E_LOGIN_FILE\"; mkdir -p \"\${f%/*}\" && cat >\"\$f.tmp\" && mv -f \"\$f.tmp\" \"\$f\"'")
   NATS_GO_USER=go NATS_GO_PASS=$gop "${APP[@]}" -transport nats -nats-url "nats://$addr" "${APP_ARGS[@]}" >"$TOUT/app.log" 2>&1 &
   APP_PID=$!
-  NATS_EA_PASS=$eap docker run -d --name "$CONTAINER" --network "$NET" --shm-size 512m "${MQL5_MOUNT[@]}" \
+  local mount=("${MQL5_MOUNT[@]}")
+  [ $NODE = 0 ] || mount=("${NODE_MOUNT[@]}")
+  NATS_EA_PASS=$eap docker run -d --name "$CONTAINER" --network "$NET" --shm-size 512m "${mount[@]}" \
     -e GOBRIDGE_TRANSPORT=nats -e NATS_HOST="$NATS_C" -e NATS_WS_PORT="$ws" -e NATS_EA_PASS "$IMAGE" >/dev/null ||
     { START_ERR="docker run $CONTAINER failed"; return 1; }
 }
@@ -400,7 +454,7 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     node=$(grep -m1 ' NATS node=' <<<"$log" | sed 's/^.* NATS //' || true)
     tick=$(grep -m1 '^tick ' <<<"$log" || true)
     say "PASS $t: $conn${node:+ [$node]}; $tick"
-    while IFS= read -r l; do say "      $l"; done < <(grep -E '^(large|reconnect): ok ' <<<"$log" || true)
+    while IFS= read -r l; do say "      $l"; done < <(grep -E '^(large|clients|restart|node|reconnect): ok ' <<<"$log" || true)
     PASSED+=("$t")
   else
     say "FAIL $t: $REASON"

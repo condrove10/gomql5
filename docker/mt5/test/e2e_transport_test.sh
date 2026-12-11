@@ -13,9 +13,12 @@
 #   FAKE_HANG=T / FAKE_EXIT=T  the app, once the EA reports T, never ticks / exits 1
 #   FAKE_DEAD="names"       docker inspect reports these containers stopped
 #   FAKE_NATS_READY_AFTER=N the nats log says "Server is ready" from the N+1th read
-# --check large/reconnect build tools/e2eprobe; its fake prints the probe's
-# lines and, for reconnect, runs the -disrupt command (the fake `docker restart`
-# reports the container stopped until e2e.sh has looked at it once):
+# --check large/clients/restart/node/reconnect build tools/e2eprobe; its fake
+# prints the probe's lines; for node it runs the -set-login command with the
+# logins 424242 and 0 (the fake `docker exec -i` runs it here with MT5_DIR set
+# to a scratch dir and records the files it leaves in MQL5/Files); for
+# reconnect it runs the -disrupt command (the fake `docker restart` reports
+# the container stopped until e2e.sh has looked at it once):
 #   FAKE_PROBE_FAIL=C       the probe fails check C
 #   FAKE_RECONNECT_TRANSPORT=T  the EA's new session reports transport T
 # Run: bash docker/mt5/test/e2e_transport_test.sh
@@ -35,9 +38,9 @@ if [ "$4" = ./tools/e2eprobe ]; then
 cat >"$3" <<'PROBE'
 #!/bin/bash
 echo "probe $* NATS_GO_USER=${NATS_GO_USER:-} NATS_GO_PASS=${NATS_GO_PASS:-} GOBRIDGE_TOKEN=${GOBRIDGE_TOKEN:-}" >>"$FAKE_DIR/calls"
-checks="" disrupt=""
+checks="" disrupt="" setlogin=""
 while [ $# -gt 0 ]; do
-  case $1 in -checks) checks=$2; shift ;; -disrupt) disrupt=$2; shift ;; esac
+  case $1 in -checks) checks=$2; shift ;; -disrupt) disrupt=$2; shift ;; -set-login) setlogin=$2; shift ;; esac
   shift
 done
 IFS= read -r ea <"$FAKE_DIR/feed"
@@ -50,6 +53,13 @@ for c in "${cl[@]}"; do
   if [ "${FAKE_PROBE_FAIL:-}" = "$c" ]; then echo "probe: FAIL $c: fake $c failure"; exit 1; fi
   case $c in
     large) echo "large: ok EURUSD M1 count=100000: 100000 bars, 5164058 bytes in 0.50s (attempt 1); ping ok" ;;
+    clients) echo "clients: ok second client on node=default session=s1; fake" ;;
+    restart) echo "restart: ok node=default session s1 found again; fake" ;;
+    node)
+      for l in 424242 0; do
+        printf '%s\n' "$l" | sh -c "$setlogin" || { echo "probe: FAIL node: set login $l failed"; exit 1; }
+        echo "node: ok login $l: fake"
+      done ;;
     reconnect)
       echo "reconnect: disrupt: $disrupt"
       sh -c "$disrupt" || { echo "probe: FAIL reconnect: disrupt failed"; exit 1; }
@@ -183,7 +193,17 @@ case $1 in
       *" logs "*) cat "$FAKE_DIR/compose-app.log" ;;
       *" down "*) grep -v -- "^$proj-[a-z0-9]*-1\$" "$live" >"$live.new"; mv "$live.new" "$live" ;;
     esac ;;
-  *) ;; # build, image inspect, exec, cp: succeed silently
+  exec) # exec -i NAME CMD...: run CMD here, MT5_DIR in a per-container dir (with a space, like the image's)
+    if [ "$2" = -i ]; then
+      exists "$3" || nosuch "$3"
+      echo "exec -i $3" >>"$calls"
+      d="$FAKE_DIR/mt5 $3"; mkdir -p "$d"
+      name=$3; shift 3
+      MT5_DIR=$d "$@"; rc=$?
+      for f in "$d"/MQL5/Files/*; do [ -f "$f" ] && echo "file name=$name ${f#"$d"/}=$(cat "$f")" >>"$calls"; done
+      exit $rc
+    fi ;;
+  *) ;; # build, image inspect, exec (mt5ctl), cp: succeed silently
 esac
 exit 0
 FAKE
@@ -235,6 +255,10 @@ usage "repeated check"          "'large' given twice" --check large,reconnect,la
 usage "empty check"             "empty item" --check large,
 usage "--check needs value"     "--check needs a value" --check
 usage "reconnect needs nats"    "reconnect needs a nats-* transport" --check reconnect
+usage "clients needs nats"      "--check clients needs a nats-* transport" --check large,clients
+usage "restart needs nats"      "--check restart needs a nats-* transport" --check restart --transport direct
+usage "node needs nats"         "--check node needs a nats-* transport" --check node
+usage "node host mode only"     "host mode only" --check node --compose --transport nats-tcp
 usage "probe checks host only"  "host mode only" --check large --compose --transport nats-ws
 
 # --- nats-tcp's closed port ---------------------------------------------------
@@ -435,6 +459,43 @@ if expect_rc "$name" 0; then
   else ok "$name"; fi
 fi
 
+name="--check clients,restart,node over direct,nats-tcp"
+e2e E2E_MQL5=mql5 -- --transport direct,nats-tcp --check large,clients,restart,node --id t4stub
+c=$(calls)
+pdirect=$(grep '^probe -listen' <<<"$c")
+pnats=$(grep '^probe -transport nats' <<<"$c")
+nt="$tmp/out/node-mql5/Experts/GoBridge/GoBridge.mq5"
+lf="file name=t4stub-nats-tcp-mt5 MQL5/Files/gobridge-e2e-login.txt"
+if expect_rc "$name" 0; then
+  if ! has "$pdirect" "-tick-wait 60s -checks large NATS_GO_USER="; then bad "$name" "direct probe: $pdirect"
+  elif ! has "$OUTPUT" "[e2e] direct: --check clients, restart and node are for nats-*"; then bad "$name" "no note that direct skips them"
+  elif ! has "$pnats" "-tick-wait 60s -checks large,clients,restart,node -set-login docker exec -i t4stub-nats-tcp-mt5 sh -c 'f=\"\$MT5_DIR/MQL5/Files/gobridge-e2e-login.txt\"; "; then bad "$name" "nats probe: $pnats"
+  elif [ "$(grep -c '^exec -i t4stub-nats-tcp-mt5$' <<<"$c")" != 2 ]; then bad "$name" "want 2 set-login execs: $(grep '^exec' <<<"$c")"
+  elif [ "$(grep '^file ' <<<"$c" | tr '\n' '|')" != "$lf=424242|$lf=0|" ]; then bad "$name" "login file: $(grep '^file ' <<<"$c")"
+  elif ! grep -qx "vol name=t4stub-nats-tcp-mt5 $tmp/out/node-mql5:/opt/gobridge/mql5:ro" <<<"$c"; then bad "$name" "nats terminal mount: $(grep '^vol' <<<"$c")"
+  elif ! grep -qx "vol name=t4stub-direct-mt5 $root/mql5:/opt/gobridge/mql5:ro" <<<"$c"; then bad "$name" "direct terminal mount: $(grep '^vol' <<<"$c")"
+  elif [ "$(head -1 "$nt")" != '#define GOBRIDGE_E2E_LOGIN_FILE "gobridge-e2e-login.txt" // scripts/e2e.sh --check node' ]; then bad "$name" "node EA starts with: $(head -1 "$nt")"
+  elif ! tail -n +2 "$nt" | cmp -s - "$root/mql5/Experts/GoBridge/GoBridge.mq5"; then bad "$name" "node EA is not the tree's GoBridge.mq5 after the define"
+  elif ! diff -rq --exclude GoBridge.mq5 "$tmp/out/node-mql5" "$root/mql5" >/dev/null; then bad "$name" "node tree differs from mql5/ beyond GoBridge.mq5"
+  elif grep -q '^#define GOBRIDGE_E2E_LOGIN_FILE' "$root/mql5/Experts/GoBridge/GoBridge.mq5"; then bad "$name" "the repository's EA was changed"
+  elif ! has "$OUTPUT" "[e2e]       clients: ok second client" || ! has "$OUTPUT" "[e2e]       restart: ok node=default" ||
+    ! has "$OUTPUT" "[e2e]       node: ok login 424242: fake" || ! has "$OUTPUT" "[e2e]       node: ok login 0: fake"; then bad "$name" "check lines missing"
+  elif [ "$(grep -c '^\[e2e\]       clients: ok' <<<"$OUTPUT")" != 1 ]; then bad "$name" "clients ran for direct"
+  else ok "$name"; fi
+fi
+
+name="without --check node: no login file, the tree as given"
+e2e -- --transport nats-ws --check clients,restart --id t4stub
+c=$(calls)
+if expect_rc "$name" 0; then
+  if ! has "$(grep '^probe' <<<"$c")" "-checks clients,restart NATS_GO_USER=go"; then bad "$name" "probe: $(grep '^probe' <<<"$c")"
+  elif grep -q -- '-set-login\|^exec -i' <<<"$c"; then bad "$name" "set-login without node"
+  elif grep -q '^vol name=t4stub-nats-ws-mt5 ' <<<"$c" || [ -e "$tmp/out/node-mql5" ]; then bad "$name" "node tree without node"
+  else ok "$name"; fi
+fi
+
+fails "node check fails" "[e2e] FAIL nats-tcp: Go app exited: probe: FAIL node: fake node failure" \
+  FAKE_PROBE_FAIL=node -- --transport nats-tcp,direct --check node --id t4stub
 fails "probe check fails" "[e2e] FAIL nats-ws: Go app exited: probe: FAIL reconnect: fake reconnect failure" \
   FAKE_PROBE_FAIL=reconnect -- --transport nats-ws,direct --check reconnect --id t4stub
 fails "EA reconnects over another transport" "[e2e] FAIL nats-ws: EA reconnected via 'nats-tcp', want 'nats-ws'" \

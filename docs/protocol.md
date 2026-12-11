@@ -135,6 +135,17 @@ Lifecycle, as seen from Go:
   `bye`, is closed with `ErrClosed`.
 * A request with no subscriber (NATS "no responders") fails at once with
   `ErrClosed`. Request ids stay unique per Go client.
+* Tick subscriptions belong to the EA, not to a Go client. Every Go client
+  of a node shares them, and an empty `unsubscribe_ticks` clears them for
+  all of them. They outlive a Go client that goes away without
+  unsubscribing: a restarted Go side finds the same session through
+  `discover`, with the old subscriptions still active. Events reach every Go
+  client subscribed to the node. An EA reconnect or node change clears the
+  subscriptions. (`tools/e2eprobe` checks `clients` and `restart` pin this.)
+* With `InpNode` empty, the node id follows the login while the EA runs. When
+  a login appears, changes or goes away, the EA sends `bye` for the old
+  `(node, session)` and reconnects as the new node with a new session (check
+  `node`).
 
 ## Methods
 

@@ -28,6 +28,9 @@ type config struct {
 	Symbol    string
 	Large     bool
 	Reconnect bool
+	Clients   bool // a second Go client on the same EA (shared subscriptions)
+	Restart   bool // the Go side restarts while the EA keeps running
+	Node      bool // the EA's node id follows the login (SetLogin)
 
 	AcceptWait time.Duration // first EA hello
 	TickWait   time.Duration // first tick after a subscribe_ticks
@@ -45,15 +48,32 @@ type config struct {
 	// nats server). Required for Reconnect.
 	Disrupt     func(ctx context.Context) error
 	DisruptDesc string
+
+	// Dial opens another Go-side NATS connection to the same server, as a
+	// second application (Clients) or a restarted one (Restart) would.
+	Dial func() (*nats.Conn, error)
+
+	// SetLogin makes the EA see this account login ("0": logged out).
+	// scripts/e2e.sh --check node writes it to the file that its build of the
+	// EA with GOBRIDGE_E2E_LOGIN_FILE reads in place of ACCOUNT_LOGIN
+	// (GoBridge.mq5 NodeLogin). Required for Node.
+	SetLogin     func(ctx context.Context, login string) error
+	SetLoginDesc string
+	NodeLogins   []string      // set in turn; each must change the node id
+	NodeWait     time.Duration // per login: bye, then the new node's Terminal
+	ByeClose     time.Duration // the old Terminal must close this soon after its bye
 }
 
 // probe runs the checks against one EA. nc is the Go side's NATS connection
-// (nil for the direct transport); it is needed by Reconnect only.
+// (nil for the direct transport); it is needed by the NATS checks only.
+// Restart replaces acc and nc with the restarted Go side's; run closes the
+// ones current at its end. bridge configures the Servers the checks create.
 type probe struct {
-	cfg config
-	acc acceptor
-	nc  *nats.Conn
-	out io.Writer
+	cfg    config
+	acc    acceptor
+	nc     *nats.Conn
+	bridge natsbridge.Config
+	out    io.Writer
 }
 
 // checkError names the check that failed.
@@ -85,13 +105,25 @@ func (p *probe) run(ctx context.Context) error {
 	if p.cfg.Reconnect && (p.nc == nil || p.cfg.Disrupt == nil) {
 		return errors.New("probe: reconnect needs the nats transport and a disrupt command")
 	}
+	if (p.cfg.Clients || p.cfg.Restart) && (p.nc == nil || p.cfg.Dial == nil) {
+		return errors.New("probe: clients and restart need the nats transport and Dial")
+	}
+	if p.cfg.Node && (p.nc == nil || p.cfg.SetLogin == nil || len(p.cfg.NodeLogins) == 0) {
+		return errors.New("probe: node needs the nats transport, SetLogin and NodeLogins")
+	}
+	defer func() {
+		p.acc.Close()
+		if p.nc != nil {
+			p.nc.Close()
+		}
+	}()
 	actx, cancel := context.WithTimeout(ctx, p.cfg.AcceptWait)
 	term, err := p.acc.Accept(actx)
 	cancel()
 	if err != nil {
 		return failf("accept", "no EA within %v: %w", p.cfg.AcceptWait, err)
 	}
-	defer term.Close()
+	defer func() { term.Close() }() // the checks below may replace term
 	p.printHello(term.Hello())
 
 	if err := p.tickAfterSubscribe(ctx, term, "tick", "tick"); err != nil {
@@ -99,6 +131,21 @@ func (p *probe) run(ctx context.Context) error {
 	}
 	if p.cfg.Large {
 		if err := p.large(ctx, term); err != nil {
+			return err
+		}
+	}
+	if p.cfg.Clients {
+		if err := p.clients(ctx, term); err != nil {
+			return err
+		}
+	}
+	if p.cfg.Restart {
+		if term, err = p.restart(ctx, term); err != nil {
+			return err
+		}
+	}
+	if p.cfg.Node {
+		if term, err = p.node(ctx, term); err != nil {
 			return err
 		}
 	}
@@ -281,4 +328,354 @@ func (p *probe) reconnect(ctx context.Context, old *mt5.Terminal) error {
 	p.printf("reconnect: ok node=%s session %s -> %s transport=%s; old terminal: %v; no tick in %d hellos before subscribe_ticks",
 		nh.Node, oh.Session, nh.Session, nh.Transport, old.Err(), hellos)
 	return nil
+}
+
+// quietHellos waits for QuietHellos hellos of the EA's (node, session) h,
+// counted on nc, and returns the first tick a or b (nil: none) receives
+// meanwhile, with the name of the Terminal that got it.
+func (p *probe) quietHellos(ctx context.Context, check string, nc *nats.Conn, h protocol.Hello, a, b *mt5.Terminal, aName, bName string) (*mt5.Tick, string, error) {
+	msgs := make(chan *nats.Msg, 256)
+	sub, err := nc.ChanSubscribe(natsbridge.SubjectHello, msgs)
+	if err != nil {
+		return nil, "", failf(check, "subscribe %s: %w", natsbridge.SubjectHello, err)
+	}
+	defer sub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		return nil, "", failf(check, "flush: %w", err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, p.cfg.TickWait)
+	defer cancel()
+	var bt <-chan mt5.Tick // nil (never ready) without b
+	if b != nil {
+		bt = b.Ticks()
+	}
+	for hellos := 0; hellos < p.cfg.QuietHellos; {
+		select {
+		case m := <-msgs:
+			var mh protocol.Hello
+			if json.Unmarshal(m.Data, &mh) == nil && mh.Node == h.Node && mh.Session == h.Session {
+				hellos++
+			}
+		case tk, ok := <-a.Ticks():
+			if !ok {
+				return nil, "", failf(check, "%s terminal closed: %v", aName, a.Err())
+			}
+			return &tk, aName, nil
+		case tk, ok := <-bt:
+			if !ok {
+				return nil, "", failf(check, "%s terminal closed: %v", bName, b.Err())
+			}
+			return &tk, bName, nil
+		case <-wctx.Done():
+			return nil, "", failf(check, "saw %d of %d hellos of node %s session %s within %v", hellos, p.cfg.QuietHellos, h.Node, h.Session, p.cfg.TickWait)
+		}
+	}
+	return nil, "", nil
+}
+
+// waitTick waits up to TickWait for a tick on term.
+func (p *probe) waitTick(ctx context.Context, term *mt5.Terminal) (mt5.Tick, error) {
+	wctx, cancel := context.WithTimeout(ctx, p.cfg.TickWait)
+	defer cancel()
+	select {
+	case tk, ok := <-term.Ticks():
+		if !ok {
+			return mt5.Tick{}, fmt.Errorf("terminal closed: %v", term.Err())
+		}
+		return tk, nil
+	case <-wctx.Done():
+		return mt5.Tick{}, fmt.Errorf("no tick within %v", p.cfg.TickWait)
+	}
+}
+
+// call runs one subscribe_ticks or unsubscribe_ticks within TickWait.
+func (p *probe) call(ctx context.Context, check, who string, term *mt5.Terminal, subscribe bool, symbol string) error {
+	cctx, cancel := context.WithTimeout(ctx, p.cfg.TickWait)
+	defer cancel()
+	var err error
+	method := mt5.MethodSubscribeTicks
+	if subscribe {
+		err = term.SubscribeTicks(cctx, symbol)
+	} else {
+		method = mt5.MethodUnsubscribeTicks
+		err = term.UnsubscribeTicks(cctx, symbol)
+	}
+	if err != nil {
+		return failf(check, "%s %s(%q): %w", who, method, symbol, err)
+	}
+	return nil
+}
+
+// clients connects a second Go client (its own NATS connection and
+// natsbridge.Server, as a second application would) to the EA the first
+// client (a, subscribed to Symbol with its first tick received) uses, and
+// pins down what docs/protocol.md "NATS transport" says about it: both get a
+// Terminal for the same (node, session); tick subscriptions belong to the EA,
+// not to a client (PINNED 2c: steps 2 and 3 encode today's shared
+// subscriptions; fix F3 flips them); events reach every client. The EA sends a symbol's tick
+// when it is new to the subscription or when the quote changes, so the check
+// needs the unchanging quote of a terminal without an account (scripts/e2e.sh
+// never logs in):
+//
+//  1. control: a's repeated subscribe_ticks brings no tick (a's subscription
+//     is live and the quote has not moved);
+//  2. b's subscribe_ticks brings no tick either: b shares a's subscription;
+//  3. b's unsubscribe_ticks("") and then a's subscribe_ticks bring a tick to
+//     a: b removed a's subscription. The same tick reaches b.
+func (p *probe) clients(ctx context.Context, a *mt5.Terminal) error {
+	const check = "clients"
+	ah := a.Hello()
+	nc, err := p.cfg.Dial()
+	if err != nil {
+		return failf(check, "second client: connect: %w", err)
+	}
+	defer nc.Close()
+	srv, err := natsbridge.NewServer(nc, p.bridge)
+	if err != nil {
+		return failf(check, "second client: %w", err)
+	}
+	defer srv.Close()
+	actx, cancel := context.WithTimeout(ctx, p.cfg.ReconnectWait)
+	b, err := srv.Accept(actx)
+	cancel()
+	if err != nil {
+		return failf(check, "second client: no terminal within %v: %w", p.cfg.ReconnectWait, err)
+	}
+	defer b.Close()
+	bh := b.Hello()
+	if bh.Node != ah.Node || bh.Session != ah.Session {
+		return failf(check, "second client got node=%s session=%s, want the first client's node %s session %s", bh.Node, bh.Session, ah.Node, ah.Session)
+	}
+	sym := p.cfg.Symbol
+
+	if err := p.call(ctx, check, "first client", a, true, sym); err != nil {
+		return err
+	}
+	tk, who, err := p.quietHellos(ctx, check, nc, ah, a, b, "first client", "second client")
+	if err != nil {
+		return err
+	}
+	if tk != nil {
+		return failf(check, "the first client's repeated subscribe_ticks %s brought a tick to the %s: the check needs an unchanging quote (a terminal without an account) and an EA that sends a tick only when it is new to the subscription", sym, who)
+	}
+
+	if err := p.call(ctx, check, "second client", b, true, sym); err != nil {
+		return err
+	}
+	if tk, who, err = p.quietHellos(ctx, check, nc, ah, a, b, "first client", "second client"); err != nil {
+		return err
+	}
+	if tk != nil {
+		return failf(check, "the second client's subscribe_ticks %s brought a tick to the %s: tick subscriptions are no longer shared by the Go clients of an EA (pinned 2c, docs/protocol.md: if fix F3 changed this on purpose, flip this check)", sym, who)
+	}
+
+	if err := p.call(ctx, check, "second client", b, false, ""); err != nil {
+		return err
+	}
+	if err := p.call(ctx, check, "first client", a, true, sym); err != nil {
+		return err
+	}
+	ta, err := p.waitTick(ctx, a)
+	if err != nil {
+		return failf(check, "first client, subscribe_ticks %s after the second client's unsubscribe_ticks(all): %v: the second client no longer removes the first one's subscription (pinned 2c, docs/protocol.md: if fix F3 changed this on purpose, flip this check)", sym, err)
+	}
+	if _, err := p.waitTick(ctx, b); err != nil {
+		return failf(check, "second client: the tick the first client subscribed to: %v: events no longer reach every Go client of the node (docs/protocol.md)", err)
+	}
+	p.printf("clients: ok second client on node=%s session=%s; its subscribe_ticks %s: no tick in %d hellos (shares the first client's subscription); after its unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (%s), delivered to both clients",
+		bh.Node, bh.Session, sym, p.cfg.QuietHellos, mt5.ServerTimeMsc(ta.TimeMsc).Format("15:04:05.000"))
+	return nil
+}
+
+// restart replaces the Go side as a restarted process would: the first
+// process goes away without unsubscribing anything (its natsbridge.Server and
+// NATS connection close), a new connection and Server start. It pins down
+// what docs/protocol.md "NATS transport" says: the running EA is found again
+// as the same (node, session), and it kept the tick subscriptions of the dead
+// process (PINNED 2c: fix F3 flips this part; Symbol was subscribed): either its ticks arrive before the new
+// process subscribes (a moving quote), or the new process's subscribe_ticks
+// brings no tick, because the symbol is already subscribed (the unchanging
+// quote of a terminal without an account). unsubscribe_ticks("") then
+// subscribe_ticks must bring a tick: that is how an application starts from
+// a clean state. Returns the new Terminal (old on failure, for run to close).
+func (p *probe) restart(ctx context.Context, old *mt5.Terminal) (*mt5.Terminal, error) {
+	const check = "restart"
+	oh := old.Hello()
+	p.acc.Close()
+	p.nc.Close()
+	wctx, cancel := context.WithTimeout(ctx, p.cfg.ReconnectWait)
+	defer cancel()
+	select {
+	case <-old.Done():
+	case <-wctx.Done():
+		return old, failf(check, "the first process's terminal still open after its Server closed")
+	}
+	nc, err := p.cfg.Dial()
+	if err != nil {
+		return old, failf(check, "restarted process: connect: %w", err)
+	}
+	srv, err := natsbridge.NewServer(nc, p.bridge)
+	if err != nil {
+		nc.Close()
+		return old, failf(check, "restarted process: %w", err)
+	}
+	p.acc, p.nc = srv, nc // run closes them
+	term, err := srv.Accept(wctx)
+	if err != nil {
+		return old, failf(check, "restarted process: no terminal within %v: %w", p.cfg.ReconnectWait, err)
+	}
+	nh := term.Hello()
+	if nh.Node != oh.Node || nh.Session != oh.Session {
+		return term, failf(check, "restarted process got node=%s session=%s, want the running EA's node %s session %s", nh.Node, nh.Session, oh.Node, oh.Session)
+	}
+	sym := p.cfg.Symbol
+	how := ""
+	tk, _, err := p.quietHellos(ctx, check, nc, nh, term, nil, "new", "")
+	if err != nil {
+		return term, err
+	}
+	if tk != nil {
+		how = fmt.Sprintf("its %s ticks arrived before the new process subscribed", tk.Symbol)
+	} else {
+		if err := p.call(ctx, check, "new process", term, true, sym); err != nil {
+			return term, err
+		}
+		if tk, _, err = p.quietHellos(ctx, check, nc, nh, term, nil, "new", ""); err != nil {
+			return term, err
+		}
+		if tk != nil {
+			return term, failf(check, "the restarted process's subscribe_ticks %s brought a tick: the EA no longer keeps the dead process's tick subscriptions (pinned 2c, docs/protocol.md: if fix F3 changed this on purpose, flip this check)", sym)
+		}
+		how = fmt.Sprintf("subscribe_ticks %s gave no tick in %d hellos", sym, p.cfg.QuietHellos)
+	}
+	if err := p.call(ctx, check, "new process", term, false, ""); err != nil {
+		return term, err
+	}
+	if err := p.tickAfterSubscribe(ctx, term, check, "restart: tick"); err != nil {
+		return term, err
+	}
+	p.printf("restart: ok node=%s session %s found again; the dead process's subscription was kept (%s); tick after unsubscribe_ticks(all) + subscribe_ticks",
+		nh.Node, nh.Session, how)
+	return term, nil
+}
+
+// nodeFor is the node id the EA derives from login (InpNode empty).
+func nodeFor(login string) string {
+	if strings.TrimLeft(login, "0") == "" {
+		return "default"
+	}
+	return strings.TrimLeft(login, "0")
+}
+
+// node sets each of NodeLogins in turn (SetLogin) and checks, for every
+// node id change (a login appears, the account switches, a logout), what
+// GoBridge.mq5 does: the EA says bye for the old (node, session) before the
+// new node announces itself; the old Terminal closes with ErrClosed within
+// ByeClose of that bye (well before the heartbeat timeout); the new node
+// comes through Accept with a new session and the same transport; it sends no
+// tick for QuietHellos hellos (its tick subscriptions were cleared) and a
+// tick once Go subscribes. Returns the last Terminal (cur on failure).
+func (p *probe) node(ctx context.Context, cur *mt5.Terminal) (*mt5.Terminal, error) {
+	for _, login := range p.cfg.NodeLogins {
+		next, err := p.nodeChange(ctx, cur, login)
+		if err != nil {
+			return cur, err
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+func (p *probe) nodeChange(ctx context.Context, cur *mt5.Terminal, login string) (*mt5.Terminal, error) {
+	const check = "node"
+	oh := cur.Hello()
+	want := nodeFor(login)
+	if want == oh.Node {
+		return nil, failf(check, "login %s keeps node %s: nothing would change", login, want)
+	}
+	// One channel keeps the order: the bye must come before the new node's
+	// first hello. The new node's events are watched from the start: the EA
+	// polls its subscriptions right after connecting, before natsbridge has
+	// subscribed to the new node's events.
+	msgs := make(chan *nats.Msg, 4096)
+	evPrefix := natsbridge.EventSubject(want, "")
+	for _, subj := range []string{natsbridge.SubjectBye, natsbridge.SubjectHello, evPrefix + ">"} {
+		sub, err := p.nc.ChanSubscribe(subj, msgs)
+		if err != nil {
+			return nil, failf(check, "subscribe %s: %w", subj, err)
+		}
+		defer sub.Unsubscribe()
+	}
+	if err := p.nc.Flush(); err != nil {
+		return nil, failf(check, "flush: %w", err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, p.cfg.NodeWait)
+	defer cancel()
+	start := time.Now()
+	if err := p.cfg.SetLogin(wctx, login); err != nil {
+		return nil, failf(check, "set login %s (%s): %w", login, p.cfg.SetLoginDesc, err)
+	}
+	var byeAt time.Time
+	for byeAt.IsZero() {
+		select {
+		case m := <-msgs:
+			var v struct {
+				Node    string `json:"node"`
+				Session string `json:"session"`
+			}
+			if json.Unmarshal(m.Data, &v) != nil {
+				continue
+			}
+			switch {
+			case m.Subject == natsbridge.SubjectBye && v.Node == oh.Node && v.Session == oh.Session:
+				byeAt = time.Now()
+			case m.Subject == natsbridge.SubjectHello && v.Node != oh.Node:
+				return nil, failf(check, "login %s: node %s announced (session %s) before the bye of node %s session %s", login, v.Node, v.Session, oh.Node, oh.Session)
+			}
+		case <-wctx.Done():
+			return nil, failf(check, "login %s: no bye from node %s session %s within %v", login, oh.Node, oh.Session, p.cfg.NodeWait)
+		}
+	}
+	select {
+	case <-cur.Done():
+	case <-time.After(p.cfg.ByeClose):
+		return nil, failf(check, "login %s: terminal of node %s still open %v after its bye", login, oh.Node, p.cfg.ByeClose)
+	}
+	closedAfter := time.Since(byeAt)
+	if !errors.Is(cur.Err(), mt5.ErrClosed) {
+		return nil, failf(check, "login %s: terminal of node %s ended with %v, want ErrClosed", login, oh.Node, cur.Err())
+	}
+	term, err := p.acc.Accept(wctx)
+	if err != nil {
+		return nil, failf(check, "login %s: no terminal for node %s within %v: %w", login, want, p.cfg.NodeWait, err)
+	}
+	nh := term.Hello()
+	if nh.Node != want || nh.Session == oh.Session || nh.Transport != oh.Transport {
+		term.Close()
+		return nil, failf(check, "login %s: accepted node=%s session=%s transport=%s, want node %s with a new session (old %s) over %s",
+			login, nh.Node, nh.Session, nh.Transport, want, oh.Session, oh.Transport)
+	}
+	tk, _, err := p.quietHellos(ctx, check, p.nc, nh, term, nil, "new node's", "")
+	early := ""
+	for len(msgs) > 0 && err == nil && tk == nil && early == "" {
+		if m := <-msgs; strings.HasPrefix(m.Subject, evPrefix) {
+			early = m.Subject
+		}
+	}
+	if err == nil && tk != nil {
+		early = tk.Symbol + " tick"
+	}
+	if err == nil && early != "" {
+		err = failf(check, "login %s: %s on node %s before Go subscribed: the EA kept its tick subscriptions across the node change", login, early, want)
+	}
+	if err == nil {
+		err = p.tickAfterSubscribe(ctx, term, check, "node: tick")
+	}
+	if err != nil {
+		term.Close()
+		return nil, err
+	}
+	p.printf("node: ok login %s: node %s -> %s (session %s -> %s, transport %s); bye %.1fs after the change, old terminal closed %.2fs after the bye with %v; no tick in %d hellos before subscribe_ticks",
+		login, oh.Node, nh.Node, oh.Session, nh.Session, nh.Transport, byeAt.Sub(start).Seconds(), closedAfter.Seconds(), cur.Err(), p.cfg.QuietHellos)
+	return term, nil
 }
