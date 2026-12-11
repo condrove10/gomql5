@@ -40,7 +40,10 @@ import (
 //     Flush: PING and wait for its PONG.
 //   - GoBridge.mq5 NatsOnReady/PublishHello/NatsRpc/NatsEvent/ByeJson: SUB
 //     rpc (sid 1), SUB discover (sid 2), hello, replies (an E_FAIL reply when
-//     the response exceeds max_payload), events, bye.
+//     the response exceeds max_payload), events, bye. Respond, ErrorJson and
+//     PollTicks: the reply and event objects, with the EA's keys in the EA's
+//     order (WireResult, WireError, WireEvent). The result and data values
+//     themselves come from the handlers and SendEvent, encoded by Go.
 //
 // Not mirrored: the EA's periodic client PING (every 20 s) and the periodic
 // hello; call PublishHello for a heartbeat.
@@ -409,12 +412,46 @@ func (w *WireEA) PublishHello() error {
 
 // SendEvent publishes an event object on gomql5.<node>.evt.<event> (NatsEvent).
 func (w *WireEA) SendEvent(event string, data any) error {
-	d, err := json.Marshal(data)
+	d, err := mqlValue(data)
 	if err != nil {
 		return err
 	}
-	b, _ := json.Marshal(protocol.Envelope{Type: protocol.TypeEvent, Event: event, Data: d})
-	return w.Publish(WireEventSubject(w.Hello.Node, event), "", b)
+	return w.Publish(WireEventSubject(w.Hello.Node, event), "", WireEvent(event, d))
+}
+
+// WireResult is GoBridge.mq5 Respond's success object: its string literal
+// prefix with the id, then the result ("null" when empty), then "}".
+func WireResult(id int64, result []byte) []byte {
+	if len(result) == 0 {
+		result = []byte("null")
+	}
+	b := []byte(`{"type":"res","id":` + strconv.FormatInt(id, 10) + `,"ok":true,"result":`)
+	return append(append(b, result...), '}')
+}
+
+// WireError is GoBridge.mq5 ErrorJson: type, id, ok, error{code, message}.
+func WireError(id int64, code int, message string) []byte {
+	return []byte(`{"type":"res","id":` + strconv.FormatInt(id, 10) + `,"ok":false,"error":{"code":` +
+		strconv.Itoa(code) + `,"message":` + mqlQuote(message) + "}}")
+}
+
+// WireEvent is the event object of GoBridge.mq5 PollTicks: type, event,
+// data.
+func WireEvent(event string, data []byte) []byte {
+	b := []byte(`{"type":"event","event":` + mqlQuote(event) + `,"data":`)
+	return append(append(b, data...), '}')
+}
+
+// mqlValue encodes a handler result or event payload as JSON without Go's
+// HTML escaping, which CJsonWriter does not do.
+func mqlValue(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
 // Bye publishes {"node","session"} on gomql5.bye and waits for the server to
@@ -845,19 +882,22 @@ func (w *WireEA) onMsg(sid int, reply string, data []byte) error {
 	w.mu.Unlock()
 	switch {
 	case rpc:
-		out, ok, err := w.ea.answer(data)
-		if err != nil || !ok || reply == "" {
+		id, res, perr, err := w.ea.dispatch(data)
+		if err != nil || perr == NoReply || reply == "" {
 			return nil
+		}
+		var out []byte
+		if perr != nil {
+			out = WireError(id, perr.Code, perr.Message)
+		} else if out, err = mqlValue(res); err != nil {
+			return nil
+		} else {
+			out = WireResult(id, out)
 		}
 		if int64(len(out)) > w.MaxPayload() {
 			// NatsRpc: too large for max_payload, answer with an error instead.
-			var req struct {
-				ID int64 `json:"id"`
-			}
-			_ = json.Unmarshal(data, &req)
 			why := fmt.Sprintf("payload of %d bytes exceeds the server's max_payload %d", len(out), w.MaxPayload())
-			out = []byte(`{"type":"res","id":` + strconv.FormatInt(req.ID, 10) + `,"ok":false,"error":{"code":` + strconv.Itoa(protocol.ErrCodeFail) + `,"message":` +
-				mqlQuote(WireTooLarge+why) + "}}")
+			out = WireError(id, protocol.ErrCodeFail, WireTooLarge+why)
 		}
 		return w.Publish(reply, "", out)
 	case sid == sidDiscover:

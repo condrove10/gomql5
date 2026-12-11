@@ -891,6 +891,171 @@ func TestEAWireMatchesContract(t *testing.T) {
 	if code := one(ea, `#define E_FAIL\s+(-?\d+)`)[1]; code != strconv.Itoa(protocol.ErrCodeFail) {
 		t.Errorf("EA E_FAIL %s, protocol.ErrCodeFail %d", code, protocol.ErrCodeFail)
 	}
+
+	// The objects the EA publishes ("the same as above" in docs/protocol.md):
+	// each is rebuilt from the MQL5 source, must equal WireEA's bytes, and
+	// must decode into protocol.Envelope with no unknown key.
+	decode := func(what string, b []byte, want protocol.Envelope) {
+		t.Helper()
+		dec := json.NewDecoder(strings.NewReader(string(b)))
+		dec.DisallowUnknownFields()
+		var env protocol.Envelope
+		if err := dec.Decode(&env); err != nil {
+			t.Errorf("EA %s %s: %v (protocol.Envelope)", what, b, err)
+			return
+		}
+		got, _ := json.Marshal(env)
+		exp, _ := json.Marshal(want)
+		if string(got) != string(exp) {
+			t.Errorf("EA %s %s decodes to %s, want %s", what, b, got, exp)
+		}
+	}
+	same := func(what string, src, wire []byte) {
+		t.Helper()
+		if string(src) != string(wire) {
+			t.Errorf("%s:\n GoBridge.mq5 %s\n WireEA       %s", what, src, wire)
+		}
+	}
+
+	// Respond: the success object is a string literal around the id, then
+	// the writer's text ("null" when empty), then "}".
+	respond := one(ea, `(?s)string Respond\(const string msg,long &id\)\s*\{(.*?)\n  \}`)[1]
+	lit := one(respond, `string res=("(?:[^"\\]|\\.)*")\+IntegerToString\(id\)\+("(?:[^"\\]|\\.)*");`)
+	for _, s := range []string{`body="null";`, `StringAdd(res,body);`, `StringAdd(res,"}");`, `return res;`} {
+		if strings.Count(respond, s) != 1 {
+			t.Errorf("GoBridge.mq5 Respond: %q not found once", s)
+		}
+	}
+	res := []byte(mqlString(t, lit[1]) + "7" + mqlString(t, lit[2]) + `"x"` + "}")
+	same("Respond success", res, mt5test.WireResult(7, []byte(`"x"`)))
+	decode("Respond success", res, protocol.Envelope{Type: protocol.TypeResponse, ID: 7, OK: true, Result: json.RawMessage(`"x"`)})
+
+	// ErrorJson: one CJsonWriter object.
+	errJSON := one(ea, `(?s)string ErrorJson\(const long id,const int code,const string message\)\s*\{(.*?)\n   return w\.Text\(\);\n  \}`)[1]
+	eb := []byte(mqlWriter(t, errJSON, map[string]string{"id": "7", "code": "-1", "message": "boom ü"}))
+	same("ErrorJson", eb, mt5test.WireError(7, -1, "boom ü"))
+	decode("ErrorJson", eb, protocol.Envelope{Type: protocol.TypeResponse, ID: 7, Error: &protocol.Error{Code: -1, Message: "boom ü"}})
+
+	// PollTicks: the tick event object, published with NatsEvent("tick",...).
+	poll := one(ea, `(?s)void PollTicks\(\)\s*\{(.*?)\n  \}`)[1]
+	tick := one(poll, `(?s)\n\s*(CJsonWriter w;.*?)\n\s*if\(g_nats_mode\)`)[1]
+	data := `{"symbol":"EURUSD","bid":1.1}`
+	tb := []byte(mqlWriter(t, tick, map[string]string{"WriteTickObject": data}))
+	same("PollTicks event", tb, mt5test.WireEvent("tick", []byte(data)))
+	decode("PollTicks event", tb, protocol.Envelope{Type: protocol.TypeEvent, Event: "tick", Data: json.RawMessage(data)})
+	if n := one(poll, `NatsEvent\("([^"]*)",w\.Text\(\)\);`)[1]; n != "tick" {
+		t.Errorf("PollTicks publishes its event on evt.%s, want evt.tick", n)
+	}
+}
+
+// mqlString unquotes an MQL5 string literal (only \" and \\ escapes).
+func mqlString(t *testing.T, lit string) string {
+	t.Helper()
+	if len(lit) < 2 || lit[0] != '"' || lit[len(lit)-1] != '"' {
+		t.Fatalf("not a string literal: %q", lit)
+	}
+	s := lit[1 : len(lit)-1]
+	if strings.Contains(strings.NewReplacer(`\"`, "", `\\`, "").Replace(s), `\`) {
+		t.Fatalf("string literal %q: unexpected escape", lit)
+	}
+	return strings.NewReplacer(`\"`, `"`, `\\`, `\`).Replace(s)
+}
+
+// mqlWriter renders a block of CJsonWriter calls on w (Json.mqh: Sep, Key,
+// KStr, KLong, KBool, BeginObject, EndObject) as the EA would. Arguments are
+// string literals, true/false, integers or names from vars; a call
+// WriteTickObject(w,...) writes vars["WriteTickObject"] as a value. Any other
+// statement fails the test, so a change to the block cannot go unnoticed.
+func mqlWriter(t *testing.T, block string, vars map[string]string) string {
+	t.Helper()
+	var out strings.Builder
+	var comma []bool // per open object: a member was written
+	afterKey := false
+	sep := func() {
+		if afterKey {
+			afterKey = false
+			return
+		}
+		if n := len(comma); n > 0 {
+			if comma[n-1] {
+				out.WriteByte(',')
+			}
+			comma[n-1] = true
+		}
+	}
+	quote := func(s string) string {
+		var b strings.Builder
+		enc := json.NewEncoder(&b)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(s)
+		return strings.TrimSuffix(b.String(), "\n")
+	}
+	arg := func(a string, str bool) string {
+		a = strings.TrimSpace(a)
+		if strings.HasPrefix(a, `"`) {
+			return quote(mqlString(t, a))
+		}
+		if a == "true" || a == "false" || regexp.MustCompile(`^-?\d+$`).MatchString(a) {
+			return a
+		}
+		v, ok := vars[a]
+		if !ok {
+			t.Fatalf("CJsonWriter block: unknown argument %q", a)
+		}
+		if str {
+			return quote(v)
+		}
+		return v
+	}
+	key := func(k string) {
+		sep()
+		out.WriteString(arg(k, false))
+		out.WriteByte(':')
+		afterKey = true
+	}
+	call := regexp.MustCompile(`^w\.(\w+)\((.*)\);$`)
+	for _, l := range strings.Split(block, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || l == "CJsonWriter w;" {
+			continue
+		}
+		if strings.HasPrefix(l, "WriteTickObject(w,") {
+			sep()
+			out.WriteString(vars["WriteTickObject"])
+			continue
+		}
+		m := call.FindStringSubmatch(l)
+		if m == nil {
+			t.Fatalf("CJsonWriter block: unexpected statement %q", l)
+		}
+		var args []string
+		for rest := m[2]; rest != ""; {
+			a := mqlArg(t, rest+")")
+			args = append(args, a)
+			rest = strings.TrimPrefix(rest[len(a):], ",")
+		}
+		switch {
+		case m[1] == "BeginObject" && len(args) == 0:
+			sep()
+			out.WriteByte('{')
+			comma = append(comma, false)
+		case m[1] == "EndObject" && len(args) == 0 && len(comma) > 0:
+			comma = comma[:len(comma)-1]
+			out.WriteByte('}')
+		case m[1] == "Key" && len(args) == 1:
+			key(args[0])
+		case (m[1] == "KStr" || m[1] == "KLong" || m[1] == "KBool") && len(args) == 2:
+			key(args[0])
+			sep()
+			out.WriteString(arg(args[1], m[1] == "KStr"))
+		default:
+			t.Fatalf("CJsonWriter block: unsupported call %q", l)
+		}
+	}
+	if len(comma) != 0 || afterKey {
+		t.Fatalf("CJsonWriter block: unbalanced object in %q", out.String())
+	}
+	return out.String()
 }
 
 // mqlArg returns the first call argument in s (which starts just after "(" or
