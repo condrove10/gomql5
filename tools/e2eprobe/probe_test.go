@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -80,12 +81,19 @@ func wantFail(t *testing.T, err error, check, substr string) {
 // a tick event and copy_rates_from_pos with rateFn.
 func directEA(t *testing.T, rateFn mt5test.Handler) (*mt5.Server, *mt5test.FakeEA) {
 	t.Helper()
+	return directEAMax(t, 0, rateFn)
+}
+
+// directEAMax is directEA with the EA's MAX_FRAME (FakeEA.MaxFrame).
+func directEAMax(t *testing.T, maxFrame int, rateFn mt5test.Handler) (*mt5.Server, *mt5test.FakeEA) {
+	t.Helper()
 	srv, err := mt5.Listen("127.0.0.1:0", mt5.Config{Token: "tok"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { srv.Close() })
 	ea := mt5test.New("tok")
+	ea.MaxFrame = maxFrame
 	ea.Handlers["subscribe_ticks"] = func(map[string]any) (any, *protocol.Error) {
 		if err := ea.SendEvent("tick", tickData); err != nil {
 			return nil, &protocol.Error{Code: -1, Message: err.Error()}
@@ -191,6 +199,84 @@ func TestLargeFails(t *testing.T) {
 			wantFail(t, err, "large", tc.substr)
 			if n := countMethod(ea.Requests(), mt5.MethodCopyRatesFromPos); tc.calls > 0 && n != tc.calls {
 				t.Errorf("copy_rates_from_pos sent %d times, want %d", n, tc.calls)
+			}
+		})
+	}
+}
+
+// An EA with MAX_FRAME below the response (GoBridge.mq5 HandleMessage)
+// answers with E_FAIL "response too large: <n> bytes": the large check fails
+// on it at once, well before LargeTimeout, and does not ask again.
+func TestLargeDirectTooLarge(t *testing.T) {
+	srv, ea := directEAMax(t, 1<<20, ratesHandler(bigRates))
+	cfg := baseConfig()
+	cfg.Large = true
+	cfg.LargeTimeout = 10 * time.Second
+	start := time.Now()
+	_, err := runProbe(t, &probe{cfg: cfg, acc: srv})
+	took := time.Since(start)
+	wantFail(t, err, "large", "mt5 error -1: response too large: ")
+	if !regexp.MustCompile(`response too large: \d+ bytes$`).MatchString(err.Error()) {
+		t.Errorf("err = %v, want the EA's %q message", err, mt5test.DirectTooLarge)
+	}
+	if took > cfg.LargeTimeout/4 {
+		t.Errorf("failed after %v, want well before LargeTimeout %v", took, cfg.LargeTimeout)
+	}
+	if n := countMethod(ea.Requests(), mt5.MethodCopyRatesFromPos); n != 1 {
+		t.Errorf("copy_rates_from_pos sent %d times, want 1", n)
+	}
+}
+
+// -large-refused: the EA's "response too large" error is the pass.
+func TestLargeRefused(t *testing.T) {
+	srv, ea := directEAMax(t, 1<<20, ratesHandler(bigRates))
+	cfg := baseConfig()
+	cfg.Large, cfg.LargeRefused = true, true
+	cfg.LargeTimeout = 10 * time.Second
+	start := time.Now()
+	out, err := runProbe(t, &probe{cfg: cfg, acc: srv})
+	took := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^large: ok refused EURUSD M1 count=28000: "response too large: \d+ bytes" in \d+\.\d\ds \(attempt 1\); ping ok$`).MatchString(out) {
+		t.Errorf("no refused large line:\n%s", out)
+	}
+	if took > cfg.LargeTimeout/4 {
+		t.Errorf("passed after %v, want well before LargeTimeout %v", took, cfg.LargeTimeout)
+	}
+	if n := countMethod(ea.Requests(), mt5.MethodCopyRatesFromPos); n != 1 {
+		t.Errorf("copy_rates_from_pos sent %d times, want 1", n)
+	}
+}
+
+func TestLargeRefusedFails(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		maxFrame int
+		h        mt5test.Handler
+		substr   string
+	}{
+		// The old EA: SendFrame refuses the response and nothing comes back.
+		{"dropped", 0, func(map[string]any) (any, *protocol.Error) { return nil, mt5test.NoReply }, "context deadline exceeded"},
+		// MAX_FRAME is not below the response after all.
+		{"whole result", 0, ratesHandler(bigRates), "byte result, want the EA's \"response too large: \" error"},
+		// Another E_FAIL error is not the refusal.
+		{"other error", 0, func(map[string]any) (any, *protocol.Error) {
+			return nil, &protocol.Error{Code: -1, Message: "result too large for the terminal"}
+		}, "result too large for the terminal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, ea := directEAMax(t, tc.maxFrame, tc.h)
+			cfg := baseConfig()
+			cfg.Large, cfg.LargeRefused = true, true
+			if tc.name == "dropped" {
+				cfg.LargeTimeout = 300 * time.Millisecond
+			}
+			_, err := runProbe(t, &probe{cfg: cfg, acc: srv})
+			wantFail(t, err, "large", tc.substr)
+			if n := countMethod(ea.Requests(), mt5.MethodCopyRatesFromPos); n != 1 {
+				t.Errorf("copy_rates_from_pos sent %d times, want 1", n)
 			}
 		})
 	}
@@ -387,6 +473,8 @@ func TestLargeNATS(t *testing.T) {
 func TestUsage(t *testing.T) {
 	for _, args := range [][]string{
 		{"-checks", "large,bogus"},
+		{"-large-refused"},
+		{"-checks", "reconnect", "-transport", "nats", "-disrupt", "true", "-large-refused"},
 		{"-checks", "reconnect"},
 		{"-checks", "reconnect", "-transport", "nats"},
 		{"-transport", "grpc"},

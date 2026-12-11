@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -214,6 +216,47 @@ func TestRequestTimeout(t *testing.T) {
 	// Connection still usable after a timed-out request.
 	if _, err := term.Ping(context.Background()); err != nil {
 		t.Fatalf("ping after timeout: %v", err)
+	}
+}
+
+// A response over the EA's MAX_FRAME comes back as an E_FAIL error at once
+// (docs/protocol.md "Framing"), not as a RequestTimeout, and the connection
+// stays usable.
+func TestOversizeResponseIsError(t *testing.T) {
+	const maxFrame = 4096
+	ea := mt5test.New(token)
+	ea.MaxFrame = maxFrame
+	ea.Handlers["copy_rates_from_pos"] = func(p map[string]any) (any, *protocol.Error) {
+		n, _ := p["count"].(float64)
+		return strings.Repeat("x", int(n)), nil
+	}
+	const timeout = 10 * time.Second
+	_, term := setup(t, mt5.Config{RequestTimeout: timeout}, ea)
+	call := func(size int) (json.RawMessage, error) {
+		var raw json.RawMessage
+		err := term.Call(context.Background(), mt5.MethodCopyRatesFromPos, map[string]any{"count": size}, &raw)
+		return raw, err
+	}
+	// Just under the limit: the result arrives whole.
+	if raw, err := call(maxFrame - 64); err != nil || len(raw) != maxFrame-64+2 {
+		t.Fatalf("under MAX_FRAME: %d bytes, %v", len(raw), err)
+	}
+	start := time.Now()
+	_, err := call(2 * maxFrame)
+	took := time.Since(start)
+	var pe *protocol.Error
+	if !errors.As(err, &pe) || pe.Code != protocol.ErrCodeFail {
+		t.Fatalf("over MAX_FRAME after %v: %v, want an E_FAIL error", took, err)
+	}
+	var n int
+	if _, serr := fmt.Sscanf(pe.Message, mt5test.DirectTooLarge, &n); serr != nil || n <= maxFrame || pe.Message != fmt.Sprintf(mt5test.DirectTooLarge, n) {
+		t.Fatalf("message %q, want %q with n > %d", pe.Message, mt5test.DirectTooLarge, maxFrame)
+	}
+	if took > timeout/10 {
+		t.Fatalf("error after %v, want well before RequestTimeout %v", took, timeout)
+	}
+	if _, err := term.Ping(context.Background()); err != nil {
+		t.Fatalf("ping after the refused response: %v", err)
 	}
 }
 

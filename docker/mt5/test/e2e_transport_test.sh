@@ -460,6 +460,25 @@ if expect_rc "$name" 0; then
   else ok "$name"; fi
 fi
 
+# E2E_LARGE_REFUSED=1: the probe's large check wants the EA's refusal.
+name="E2E_LARGE_REFUSED=1 passes -large-refused"
+e2e E2E_MQL5=mql5 E2E_LARGE_REFUSED=1 -- --transport direct --check large --id t4stub
+if expect_rc "$name" 0; then
+  p=$(grep '^probe ' "$tmp/fake/calls")
+  if ! has "$p" "-listen 127.0.0.1:7788 -tick-wait 60s -checks large -large-refused NATS_GO_USER="; then bad "$name" "probe: $p"
+  else ok "$name"; fi
+fi
+for c in "1|tick|E2E_LARGE_REFUSED=1 needs --check large" "yes|large|E2E_LARGE_REFUSED='yes': want 0 or 1"; do
+  IFS='|' read -r v chk want <<<"$c"
+  name="E2E_LARGE_REFUSED=$v with --check $chk is a usage error"
+  e2e E2E_LARGE_REFUSED="$v" -- --transport direct --check "$chk" --id t4stub
+  if expect_rc "$name" 2; then
+    if ! has "$OUTPUT" "$want"; then bad "$name" "no '$want'"
+    elif [ -s "$tmp/fake/calls" ]; then bad "$name" "docker/app called: $(calls | head -1)"
+    else ok "$name"; fi
+  fi
+done
+
 name="--check clients,restart,node over direct,nats-tcp"
 e2e E2E_MQL5=mql5 -- --transport direct,nats-tcp --check large,clients,restart,node --id t4stub
 c=$(calls)
