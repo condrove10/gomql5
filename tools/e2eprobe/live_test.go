@@ -55,6 +55,7 @@ const (
 	lStayDefault           // the login never completes: node "default" for good
 	lOtherNode             // the EA ends on another login's node
 	lHelloLogin            // the heartbeat hello names another login than account_info
+	lCachedTwice           // the cached quote sent twice (same time_msc, 10 s old), no fresh tick
 )
 
 const (
@@ -178,6 +179,19 @@ func (e *liveEA) publishTick(timeMsc int64) {
 func (e *liveEA) feed(stop chan struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
 	hour := int64(time.Hour / time.Millisecond)
+	if e.fault == lCachedTwice {
+		// The cached quote (10 s old) is the first record and is dropped; a
+		// second copy of it after the account event is counted as a fresh tick
+		// by goldrec's classifier. Only 1 of the 3 required: still pending.
+		recent := time.Now().UnixMilli() - 10*1000
+		e.publishTick(recent)
+		select {
+		case <-stop:
+		case <-time.After(300 * time.Millisecond):
+			e.publishTick(recent)
+		}
+		return
+	}
 	e.publishTick(time.Now().UnixMilli() - hour)
 	if e.fault == lCachedOnly {
 		return
@@ -325,6 +339,7 @@ func TestLiveFails(t *testing.T) {
 	}{
 		{"wrong login", lWrongLogin, "goldrec's live classifier: reason=wrong_account", true},
 		{"no trade server", lNoTrade, "waiting=connected", false},
+		{"cached quote twice", lCachedTwice, "no live EURUSD tick within the 2s live budget: goldrec's live classifier: reason=pending conn=1 records=2 fresh=1/3 waiting=ticks", false},
 		{"cached quote only", lCachedOnly, "no live EURUSD tick within the 2s live budget: goldrec's live classifier: reason=pending conn=1 records=1 fresh=0/3 waiting=ticks", false},
 		{"stale ticks", lStale, "goldrec's live classifier: reason=stale_ticks", true},
 		{"hello server", lHelloServer, `the EA's hello says login <login> server "Other-Server"`, false},

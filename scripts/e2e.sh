@@ -255,9 +255,12 @@ load_account_env() {
   [ -z "$missing" ] || usage_err "--account needs$missing (set in the environment or in ${E2E_ENV:-.env})"
   [[ "$MT5_LOGIN" =~ ^[0-9]+$ ]] && [ "$((10#$MT5_LOGIN))" -gt 0 ] || usage_err "--account: MT5_LOGIN is not an account login (digits, not 0)"
   [ -z "${GOBRIDGE_NODE:-}" ] || [[ "$GOBRIDGE_NODE" =~ ^[A-Za-z0-9_-]+$ ]] || usage_err "--account: GOBRIDGE_NODE is not one subject token ([A-Za-z0-9_-])"
+  # The canonical login (no leading zeros): the terminal, the probe and the masking use it.
+  MT5_LOGIN=$((10#$MT5_LOGIN))
   export MT5_LOGIN MT5_PASSWORD MT5_SERVER
 }
 if [ $ACCOUNT = 1 ]; then
+  case $- in *x*) usage_err "--account does not run under set -x: the trace would print MT5_PASSWORD" ;; esac
   load_account_env
   LIVE_BUDGET=${BUDGET_OPT:-${LIVE_BUDGET:-60}}
   [[ "$LIVE_BUDGET" =~ ^[1-9][0-9]*$ ]] || usage_err "--live-budget (LIVE_BUDGET): want whole seconds > 0"
@@ -293,6 +296,8 @@ case ${E2E_LARGE_REFUSED:-} in
   *) usage_err "E2E_LARGE_REFUSED='$E2E_LARGE_REFUSED': want 0 or 1" ;;
 esac
 if [ -z "$TIMEOUT" ]; then TIMEOUT=300; [ $PROBE = 0 ] || TIMEOUT=600; fi
+[ $ACCOUNT = 0 ] || [ "$LIVE_BUDGET" -lt "$TIMEOUT" ] ||
+  usage_err "--live-budget ${LIVE_BUDGET}s must be less than --timeout ${TIMEOUT}s: the wait would end before the live check"
 
 TS=$(date +%Y%m%d-%H%M%S)
 ID="${ID:-gomql5-e2e-$TS}"
@@ -421,7 +426,8 @@ app_cmd() {
   [ $NODE = 0 ] || [ "$1" = direct ] || APP_ARGS+=(-node-logins "$NODE_LOGINS")
   # -live reads the login from MT5_LOGIN (the environment), never from argv.
   if [ $ACCOUNT = 1 ]; then
-    APP_ARGS+=(-live -expect-server "$EXPECT_SERVER" -live-budget "${LIVE_BUDGET}s" -live-dir "$TOUT/live" -symbol "$SYMBOL")
+    # -live-fresh 3: goldrec's --require-live floor (one copy of the cached quote is not a tick).
+    APP_ARGS+=(-live -expect-server "$EXPECT_SERVER" -live-budget "${LIVE_BUDGET}s" -live-dir "$TOUT/live" -symbol "$SYMBOL" -live-fresh 3)
     [ "$1" = direct ] || [ -z "${GOBRIDGE_NODE:-}" ] || APP_ARGS+=(-expect-node "$GOBRIDGE_NODE")
   fi
 }
@@ -438,7 +444,7 @@ acct_args() {
   [ -z "$STATE_DIR" ] || ACCT+=(-v "$TOUT/state:/gomql5-state" -e GOMQL5_STATE_DIR=/gomql5-state)
 }
 # journal_failure: login_failure (scripts/lib/live.sh) on the terminal's journal.
-journal_failure() { scripts/mt5ctl.sh -c "$CONTAINER" logs terminal 5000 2>/dev/null | login_failure "${MT5_SERVER:-}"; }
+journal_failure() { scripts/mt5ctl.sh -c "$CONTAINER" logs terminal 5000 2>/dev/null | login_failure "${MT5_SERVER:-}" "${EXPECT_SERVER:-}"; }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]; }
 
 # State of the transport being run; cleanup_one undoes what it names.
@@ -662,6 +668,13 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
   fi
   log=$(app_log || true)
   printf '%s\n' "$log" >"$TOUT/app.log.final"
+  # --account: a rejection the journal shows only now still ends the run (the login is not sent again).
+  if [ $ACCOUNT = 1 ] && [ "$RESULT" != pass ] && [ "$RESULT" != rejected ] && why=$(journal_failure); then
+    case $why in
+      *'fell back to'*) [ -n "$JOURNAL_HINT" ] || JOURNAL_HINT=$why ;;
+      *) RESULT=rejected REASON=$why ;;
+    esac
+  fi
   [ -z "$CONTAINER" ] || collect
   [ "$RESULT" != pass ] || [ $ACCOUNT = 0 ] || check_live "$t" "$log"
   if [ "$RESULT" = pass ] && [ -n "$want" ]; then
@@ -701,6 +714,11 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     say "FAIL $t: $REASON"
     say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
     FAILED+=("$t")
+    # A failure the journal did not name is not a licence to send the login again on another transport.
+    if [ $ACCOUNT = 1 ]; then
+      say "stopped: --account starts no further transport after a failure (the login is not sent again)"
+      exit 1
+    fi
   fi
 }
 

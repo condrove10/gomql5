@@ -348,8 +348,8 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
   3. goldrec's live classifier (`record.CheckLive`, the rules L1, L2, L4 to L7
      above) says ok on what the probe recorded in goldrec's format in
      `<transport>/live/`: account_info names the login and the server, the
-     trade server is connected, and a fresh tick followed (the cached quote
-     never counts). L3, the window title, is not checked here.
+     trade server is connected, and 3 fresh ticks followed (`-live-fresh 3`,
+     goldrec's `--require-live` floor; the cached quote never counts). L3, the window title, is not checked here.
 
   The line reads `PASS nats-ws (account <login> on <server>): live: ok
   login=<login> server="…" node=<login> transport=nats-ws …`, and the script
@@ -357,7 +357,9 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
   `--check clients` and `restart` need the unchanging quote of a terminal
   without an account, and `node` sets fake logins: they, and `--compose`,
   are refused with `--account` (exit 2). `--symbol` picks the symbol
-  (default `EURUSD`; `BTCUSD` when forex is closed).
+  (default `EURUSD`; `BTCUSD` when forex is closed). `--live-budget` must be
+  less than `--timeout` (exit 2), and `--account` refuses `bash -x` (exit 2):
+  the trace would print `MT5_PASSWORD`.
 * **Masking:** every line the script and its children print has the login
   replaced by `<login>`. The evidence files (`container.log`,
   `terminal.log`, `live/*.jsonl`) hold it, as `e2e-live`'s do.
@@ -366,6 +368,9 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
   (`reason=auth_rejected`): no other transport starts and nothing is retried
   with the same credentials. When the terminal fell back to another server
   and the transport failed, it stops with exit 22 (`reason=fallback_server`).
+  Any other FAIL also stops the run (exit 1): no further transport starts, and
+  the journal is read once more before the evidence is taken, so a rejection
+  that shows only then still gives exit 23.
 
 ## 3a. EA NATS client against a scripted fake server (`make fakenats-ea`)
 

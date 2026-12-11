@@ -15,8 +15,11 @@
 # printing values; users.conf for the login's node and default; argv free of
 # every secret (MT5_PASSWORD, MT5_LOGIN, the NATS passwords) while the
 # containers get them by name; a rejected login stops every transport with no
-# retry (exit 23); PASS needs the login, server, node and a live tick, each
-# mismatch FAILs; the login is masked in all output.
+# retry (exit 23); any other failure stops the run too (no transport after it,
+# even when the journal cannot name a rejection); PASS needs the login, server,
+# node and a live tick, each mismatch FAILs; the login is masked in all output
+# (leading zeros included); bash -x and a live budget not below the timeout
+# are refused.
 # Run: bash docker/mt5/test/e2e_account_test.sh
 set -u
 source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
@@ -134,7 +137,8 @@ case $1 in
   logs) case $2 in *-nats) echo "[1] Server is ready" ;; *) echo "fake terminal" ;; esac ;;
   port) echo "127.0.0.1:49222" ;;
   inspect) grep -qxF -- "${!#}" "$FAKE_DIR/live" 2>/dev/null && echo true || { echo "No such container" >&2; exit 1; } ;;
-  exec) case "$*" in *mt5_log*) cat "$FAKE_DIR/journal" 2>/dev/null ;; esac ;;
+  exec) [ -z "${FAKE_EXEC_FAIL:-}" ] || { echo "Error: exec failed" >&2; exit 1; }
+    case "$*" in *mt5_log*) cat "$FAKE_DIR/journal" 2>/dev/null ;; esac ;;
   rm) grep -vxF -- "${!#}" "$FAKE_DIR/live" >"$FAKE_DIR/live.new"; mv "$FAKE_DIR/live.new" "$FAKE_DIR/live" ;;
   ps) ;;
   *) ;; # image inspect, stop, network: succeed
@@ -181,6 +185,9 @@ for o in "--servers-dat x" "--state d" "--symbol BTCUSD" "--live-budget 30"; do
 done
 e2e "${ACC[@]}" -- --account --live-budget 0
 same "usage: --live-budget 0: exit 2" "$RC" 2
+e2e "${ACC[@]}" -- --account --transport nats-ws --timeout 30
+same "usage: --live-budget 60 >= --timeout 30: exit 2" "$RC" 2
+has "usage: --live-budget >= --timeout: message" "$OUTPUT" "must be less than --timeout"
 e2e MT5_LOGIN=12ab$LOGIN MT5_PASSWORD=$PW MT5_SERVER=$SRV -- --account --transport nats-ws
 same "usage: MT5_LOGIN not digits: exit 2" "$RC" 2
 hasnt "usage: MT5_LOGIN not digits: value not printed" "$OUTPUT" "12ab"
@@ -217,6 +224,18 @@ same "preflight: a server name without servers.dat: no_route rc 13" "$RC" 13
 has "preflight: no_route reason" "$OUTPUT" "FAIL reason=no_route: MT5_SERVER is a name and no servers.dat lists it"
 same "preflight: no container started" "$(grep -c . "$F/runs")" 0
 
+# --- MT5_LOGIN with leading zeros: the canonical login everywhere -------------------------
+e2e MT5_LOGIN=0$LOGIN MT5_PASSWORD=$PW MT5_SERVER=$ADDR MT5_EXPECT_SERVER=$SRV -- --account --transport nats-ws
+same "leading zeros: PASS, exit 0" "$RC" 0
+hasnt "leading zeros: no digits of the login in any output line" "$OUTPUT" "$LOGIN"
+has "leading zeros: the terminal's line is masked" "$OUTPUT" "logging in as <login>"
+
+# --- xtrace: the trace would print MT5_PASSWORD -------------------------------------------
+e2e "${ACC[@]}" SHELLOPTS=xtrace -- --account --transport nats-ws
+same "xtrace: exit 2" "$RC" 2
+has "xtrace: refused with the reason" "$OUTPUT" "--account does not run under set -x"
+hasnt "xtrace: password not printed" "$OUTPUT" "$PW"
+
 # --- a full run: users.conf, argv, masking, PASS --------------------------------------
 e2e "${ACC[@]}" -- --account --transport nats-ws,nats-tcp
 same "pass: exit 0" "$RC" 0
@@ -237,6 +256,7 @@ same "nats server: both EA users get the one EA password" "$(sed -n '1,2p' "$F/s
 for n in MT5_LOGIN MT5_PASSWORD MT5_SERVER; do has "terminal: gets $n by name" "$nm" "acctstub-nats-ws-mt5 got $n"; done
 same "probe: MT5_LOGIN in its environment, MT5_PASSWORD not" "$(head -1 "$F/probe-env")" "login=$LOGIN password="
 has "probe: -live with the expected server and budget" "$(grep '^probe ' "$F/argv" | head -1)" "-live -expect-server $SRV -live-budget 60s -live-dir "
+has "probe: -live asks for 3 fresh ticks (goldrec's --require-live floor)" "$(grep '^probe ' "$F/argv" | head -1)" "-live-fresh 3"
 printf '%s\n' "$PW" "$LOGIN" >>"$F/secrets"
 leaked=""
 while IFS= read -r s; do
@@ -282,6 +302,22 @@ e2e "${ACC[@]}" FAKE_LIVE=nolive -- --account --transport nats-ws,nats-tcp
 same "fallback + failed transport: exit 22" "$RC" 22
 has "fallback: reason" "$OUTPUT" "FAIL nats-ws: reason=fallback_server: the terminal fell back to MetaQuotes-Demo"
 same "fallback: nats-tcp never started" "$(cat "$F/runs")" "run-terminal acctstub-nats-ws-mt5"
+JOURNAL=""
+
+# --- a failure stops the run, even when the journal cannot name the rejection ---------------
+# E1: the journal names the expected server, MT5_SERVER is address:port (login_failure's
+# address form does not look for it). E2: the journal cannot be read at all.
+JOURNAL=$(printf 'CS\t0\t10:00:03.000\tNetwork\t'"'"'%s'"'"': authorization on %s failed (Invalid account)' "$LOGIN" "$SRV")
+e2e "${ACC[@]}" FAKE_LIVE=nolive -- --account --transport nats-ws,nats-tcp
+[ "$RC" != 0 ] && ok "E1 named server: exit non-zero" || bad "E1 named server: exit non-zero" "rc=$RC"
+same "E1 named server: nats-tcp never started" "$(cat "$F/runs")" "run-terminal acctstub-nats-ws-mt5"
+same "E1 named server: the rejection is classified (exit 23)" "$RC" 23
+has "E1 named server: reason names the expected server" "$OUTPUT" "FAIL nats-ws: reason=auth_rejected: $SRV rejected the login"
+JOURNAL=$(printf 'CS\t0\t10:00:03.000\tNetwork\t'"'"'%s'"'"': authorization on %s failed (Invalid account)' "$LOGIN" "$ADDR")
+e2e "${ACC[@]}" FAKE_LIVE=nolive FAKE_EXEC_FAIL=1 -- --account --transport nats-ws,nats-tcp
+[ "$RC" != 0 ] && ok "E2 unreadable journal: exit non-zero" || bad "E2 unreadable journal: exit non-zero" "rc=$RC"
+same "E2 unreadable journal: nats-tcp never started" "$(cat "$F/runs")" "run-terminal acctstub-nats-ws-mt5"
+has "E2 unreadable journal: says it stopped" "$OUTPUT" "stopped: --account starts no further transport after a failure"
 JOURNAL=""
 
 exit $fail

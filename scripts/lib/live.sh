@@ -140,19 +140,24 @@ live_preflight_broker() {
   esac
 }
 
-# login_failure SERVER (stdin = terminal journal): print why a config login to
+# login_failure SERVER [EXPECT] (stdin = terminal journal): print why a config login to
 # SERVER cannot succeed and return 0, or return 1 when the journal shows no such
-# sign (yet). Two shapes, both from real runs (testdata/journal-ftmo-wizard.txt):
+# sign (yet). EXPECT (the expected server name, when SERVER is address:port) is also
+# matched for a rejection. Two shapes, both from real runs (testdata/journal-ftmo-wizard.txt):
 #   * a server name the terminal doesn't know (not in config/servers.dat) falls
 #     back to MetaQuotes-Demo: "authorization on MetaQuotes-Demo failed (Invalid account)";
 #   * the server itself rejects the account: "authorization on SERVER failed (...)".
 login_failure() {
-  local srv=$1 net line
+  local srv=$1 expect=${2:-} net line
   net=$(grep -E $'\tNetwork\t' || true) # (`|| true`: no match is normal under set -euo pipefail)
   # address:port (MT5_SERVER given as an address) is not a name in servers.dat, so servers.dat is no fix for it
   if [[ "$srv" =~ ^[^:]+:[0-9]+$ ]]; then
     if line=$(printf '%s\n' "$net" | grep -F "authorization on $srv failed" | tail -1) && [ -n "$line" ]; then
       echo "$srv rejected the login (journal: ${line##*$'\t'}): check MT5_LOGIN/MT5_PASSWORD and the address:port in MT5_SERVER"
+      return 0
+    fi
+    if [ -n "$expect" ] && line=$(printf '%s\n' "$net" | grep -F "authorization on $expect failed" | tail -1) && [ -n "$line" ]; then
+      echo "$expect rejected the login (MT5_SERVER=$srv, journal: ${line##*$'\t'}): check MT5_LOGIN/MT5_PASSWORD and the address:port in MT5_SERVER"
       return 0
     fi
   fi
