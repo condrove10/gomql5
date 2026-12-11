@@ -59,6 +59,7 @@ const (
 	mNoNodeChange                     // the login change goes unnoticed
 	mKeepSubsOnNodeChange             // the new node streams the old subscriptions unasked
 	mTransportOnNodeChange            // the new node comes back over another transport
+	mOldHelloNoBye                    // the old node says hello, not bye, then reconnects as the new node
 )
 
 const modelHeartbeat = 20 * time.Millisecond
@@ -250,7 +251,17 @@ func (e *modelEA) setLogin(_ context.Context, login string) error {
 	if nodeFor(login) == old || e.fault == mNoNodeChange {
 		return nil
 	}
-	if e.fault != mNoBye {
+	if e.fault == mOldHelloNoBye {
+		// The old node says hello, not bye, then goes away: a probe that
+		// takes any hello of the old session as the bye must not pass.
+		if err := e.publishHello(); err != nil {
+			return err
+		}
+		if err := nc.Flush(); err != nil {
+			return err
+		}
+	}
+	if e.fault != mNoBye && e.fault != mOldHelloNoBye {
 		b, _ := json.Marshal(map[string]string{"node": node, "session": session})
 		if err := nc.Publish(natsbridge.SubjectBye, b); err != nil {
 			return err
@@ -349,7 +360,7 @@ func TestRestartFails(t *testing.T) {
 		substr string
 	}{
 		{"discover resets the subscriptions", mResetOnDiscover, "the EA no longer keeps the dead process's tick subscriptions"},
-		{"every subscribe sends a tick", mResendOnSubscribe, "the restarted process's subscribe_ticks EURUSD brought a tick"},
+		{"every subscribe sends a tick", mResendOnSubscribe, "the restarted process's repeated subscribe_ticks EURUSD brought a tick"},
 		{"discover reconnects", mNewSessionOnDiscover, "want the running EA's node default session"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -385,6 +396,7 @@ func TestNodeFails(t *testing.T) {
 		substr string
 	}{
 		{"no bye", mNoBye, "login 424242: node 424242 announced (session "},
+		{"old node's hello is no bye", mOldHelloNoBye, "login 424242: node 424242 announced (session "},
 		{"change unnoticed", mNoNodeChange, "login 424242: no bye from node default session "},
 		{"subscriptions kept", mKeepSubsOnNodeChange, "login 424242: gomql5.424242.evt.tick on node 424242 before Go subscribed"},
 		{"transport changes", mTransportOnNodeChange, "login 424242: accepted node=424242 session="},

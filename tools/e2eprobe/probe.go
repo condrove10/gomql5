@@ -544,6 +544,21 @@ func (p *probe) restart(ctx context.Context, old *mt5.Terminal) (*mt5.Terminal, 
 			return term, err
 		}
 		if tk != nil {
+			// A tick after the first subscribe does not yet prove the EA
+			// dropped the old subscription: a subscribe that re-sends the
+			// tick on every call brings one too. Repeat the subscribe to
+			// tell the two apart; otherwise a resend fault is blamed on the
+			// restart.
+			if err := p.call(ctx, check, "new process", term, true, sym); err != nil {
+				return term, err
+			}
+			again, _, err := p.quietHellos(ctx, check, nc, nh, term, nil, "new", "")
+			if err != nil {
+				return term, err
+			}
+			if again != nil {
+				return term, failf(check, "the restarted process's repeated subscribe_ticks %s brought a tick: subscribe_ticks re-sends the tick on every call (not a restart problem)", sym)
+			}
 			return term, failf(check, "the restarted process's subscribe_ticks %s brought a tick: the EA no longer keeps the dead process's tick subscriptions (pinned 2c, docs/protocol.md: if fix F3 changed this on purpose, flip this check)", sym)
 		}
 		how = fmt.Sprintf("subscribe_ticks %s gave no tick in %d hellos", sym, p.cfg.QuietHellos)
