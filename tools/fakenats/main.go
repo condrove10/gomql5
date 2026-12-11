@@ -67,6 +67,10 @@ const (
 	// GoBridge.mq5 InpTimerMs: the EA reads at most once per period, so a
 	// trickle gap above it puts each byte in a read of its own.
 	eaTimer = 10 * time.Millisecond
+	// GoBridge.mq5 InpReconnectMs and InpHeartbeatMs (TestEAConstants pins
+	// them; the -reconnect and -heartbeat defaults are these values).
+	eaReconnect = 2 * time.Second
+	eaHeartbeat = 2 * time.Second
 	// A trickled step may use this share of the EA deadline that bounds it.
 	trickleBudget = 0.6
 )
@@ -273,8 +277,8 @@ func run(args []string, stdout io.Writer) int {
 	fs.DurationVar(&cfg.step, "step", 15*time.Second, "deadline for one step")
 	fs.DurationVar(&cfg.first, "first", 10*time.Minute, "deadline for the EA's first connection (terminal start, allow-list)")
 	fs.DurationVar(&cfg.settle, "settle", 3*time.Minute, "after the EA's first connection, how long setup waits for one complete handshake")
-	fs.DurationVar(&cfg.reconnect, "reconnect", 2*time.Second, "the EA's InpReconnectMs")
-	fs.DurationVar(&cfg.heartbeat, "heartbeat", 2*time.Second, "the EA's InpHeartbeatMs")
+	fs.DurationVar(&cfg.reconnect, "reconnect", eaReconnect, "the EA's InpReconnectMs")
+	fs.DurationVar(&cfg.heartbeat, "heartbeat", eaHeartbeat, "the EA's InpHeartbeatMs")
 	fs.DurationVar(&cfg.triggerWait, "trigger-wait", 4*time.Minute, "deadline for the runner script to act on a trigger (y, z)")
 	fs.DurationVar(&cfg.noneFor, "none-for", 3*time.Minute, "v: how long no connection from the EA must arrive")
 	fs.StringVar(&cfg.symbol, "symbol", "EURUSD", "j: a symbol whose quote the terminal has")

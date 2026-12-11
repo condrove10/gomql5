@@ -184,6 +184,8 @@ func TestEAConstants(t *testing.T) {
 		{`#define\s+NATS_TIMEOUT_MS\s+(\d+)`, eaNATSStep},
 		{`input\s+int\s+InpTimerMs\s*=\s*(\d+);`, eaTimer},
 		{`#define\s+NATS_PING_MS\s+(\d+)`, eaPing},
+		{`input\s+int\s+InpReconnectMs\s*=\s*(\d+);`, eaReconnect},
+		{`input\s+int\s+InpHeartbeatMs\s*=\s*(\d+);`, eaHeartbeat},
 	} {
 		sm := regexp.MustCompile(c.re).FindStringSubmatch(src)
 		if sm == nil {

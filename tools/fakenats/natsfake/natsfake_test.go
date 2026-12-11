@@ -71,11 +71,12 @@ func TestParserEverySplit(t *testing.T) {
 
 func TestParserRejects(t *testing.T) {
 	for name, in := range map[string]string{
-		"unknown op":        "HELLO\r\n",
-		"payload no CRLF":   "PUB a 2\r\nabXY",
-		"bad size":          "PUB a -1\r\n",
-		"long control line": strings.Repeat("x", MaxControlLine+1),
-		"SUB fields":        "SUB a\r\n",
+		"unknown op":              "HELLO\r\n",
+		"payload no CRLF":         "PUB a 2\r\nabXY",
+		"bad size":                "PUB a -1\r\n",
+		"long control line":       strings.Repeat("x", MaxControlLine+1),
+		"SUB fields":              "SUB a\r\n",
+		"long SUB line with CRLF": "SUB " + strings.Repeat("a", MaxControlLine) + " 1\r\n",
 	} {
 		var p Parser
 		if _, err := p.Feed([]byte(in), time.Time{}); err == nil {
@@ -797,5 +798,50 @@ func TestWSDials(t *testing.T) {
 			t.Fatal("a dial on the WebSocket port was not counted")
 		case <-time.After(10 * time.Millisecond):
 		}
+	}
+}
+
+// Reply rejects a reply PUB that carries a reply subject (replies must not).
+func TestReplyRejectsReplySubject(t *testing.T) {
+	s, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	body := `{"type":"res","id":1,"ok":true}`
+	for _, c := range []struct {
+		name, line string
+		wantErr    bool
+	}{
+		{"plain reply", "PUB _INBOX.x.1 " + fmt.Sprint(len(body)) + "\r\n" + body + "\r\n", false},
+		{"reply with reply subject", "PUB _INBOX.x.1 r.2 " + fmt.Sprint(len(body)) + "\r\n" + body + "\r\n", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			nc, err := net.Dial("tcp", s.TCPAddr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer nc.Close()
+			conn, err := s.Next(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := nc.Write([]byte(c.line)); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = (&Session{C: conn}).Reply(ctx, "_INBOX.x.1")
+			if !c.wantErr {
+				if err != nil {
+					t.Fatalf("Reply: %v", err)
+				}
+				return
+			}
+			if err == nil || !errors.Is(err, ErrContract) || !strings.Contains(err.Error(), "reply subject") {
+				t.Fatalf("got %v, want a contract error about the reply subject", err)
+			}
+		})
 	}
 }

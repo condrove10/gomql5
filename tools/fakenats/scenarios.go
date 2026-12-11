@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -129,6 +128,23 @@ func wantOK(res natsfake.Response) error {
 	return nil
 }
 
+// replyFor checks that a reply PUB decodes to an ok response with the given
+// id. Scenarios that prove reassembly must use it: a corrupted request still
+// gets a reply on the right subject, with another id or an error.
+func replyFor(e natsfake.Event, id int64) error {
+	var res natsfake.Response
+	if err := json.Unmarshal(e.Data, &res); err != nil || res.Type != "res" {
+		return fmt.Errorf("reply on %s is not a response: %.200q", e.Subject, e.Data)
+	}
+	if res.ID != id {
+		return fmt.Errorf("reply on %s has id %d, want %d: %.200q", e.Subject, res.ID, id, e.Data)
+	}
+	if err := wantOK(res); err != nil {
+		return fmt.Errorf("reply on %s: %w", e.Subject, err)
+	}
+	return nil
+}
+
 // g: one reply per request, ids preserved, pipelined requests, a request
 // without a reply subject gets none.
 func scenarioG(ctx context.Context, r *runner) error {
@@ -182,6 +198,10 @@ func scenarioG(ctx context.Context, r *runner) error {
 		// no_such_method must fail, the others succeed.
 		if res.OK == (want == 7004) {
 			return fmt.Errorf("reply %d: ok=%v: %.200q", want, res.OK, e.Data)
+		}
+		// protocol.md: -7 is "unknown method"; any other code is a wrong reply.
+		if want == 7004 && (res.Error == nil || res.Error.Code != -7) {
+			return fmt.Errorf("reply %d: unknown method must fail with code -7 (E_UNSUPPORTED): %.200q", want, e.Data)
 		}
 	}
 	// Two heartbeats with nothing else: no duplicate reply, nothing for 7005.
@@ -292,8 +312,8 @@ func scenarioB(ctx context.Context, r *runner) error {
 	if err != nil {
 		return fmt.Errorf("b1: one MSG in 4 fragments with a ping between them: %w", err)
 	}
-	if !bytes.Contains(e.Data, []byte(`"id":7101,`)) {
-		return fmt.Errorf("b1: reply 7101: %.200q", e.Data)
+	if err := replyFor(e, 7101); err != nil {
+		return fmt.Errorf("b1: %w", err)
 	}
 	// b2: two MSGs cut into 3 fragments that straddle the message boundary,
 	// each fragment in its own write.
@@ -306,8 +326,9 @@ func scenarioB(ctx context.Context, r *runner) error {
 		}
 		time.Sleep(r.cfg.gap) // fault shaping: each fragment in its own read
 	}
+	wantID := map[string]int64{"_INBOX.t3b.2": 7102, "_INBOX.t3b.3": 7103}
 	got := map[string]bool{}
-	for len(got) < 2 {
+	for len(got) < len(wantID) {
 		e, err := s.Until(sctx, "replies 7102 and 7103", func(e natsfake.Event) bool {
 			if e.Kind == natsfake.KindWSPong && string(e.Data) == "t3-b" {
 				pong = true
@@ -317,8 +338,12 @@ func scenarioB(ctx context.Context, r *runner) error {
 		if err != nil {
 			return fmt.Errorf("b2: two MSGs in 3 fragments across the message boundary: %w", err)
 		}
-		if got[e.Subject] || e.Subject == "_INBOX.t3b.1" {
-			return fmt.Errorf("b2: second reply on %s", e.Subject)
+		id, known := wantID[e.Subject]
+		if !known || got[e.Subject] {
+			return fmt.Errorf("b2: unexpected or second reply on %s", e.Subject)
+		}
+		if err := replyFor(e, id); err != nil {
+			return fmt.Errorf("b2: %w", err)
 		}
 		got[e.Subject] = true
 	}
@@ -348,7 +373,11 @@ func scenarioA(ctx context.Context, r *runner) error {
 		c.Close()
 		return fmt.Errorf("a/ws: %w", err)
 	}
-	if _, _, err := r.call(ctx, s, 7201, "ping", "", "_INBOX.t3a.1", gap); err != nil {
+	res, _, err := r.call(ctx, s, 7201, "ping", "", "_INBOX.t3a.1", gap)
+	if err == nil {
+		err = wantOK(res)
+	}
+	if err != nil {
 		c.Close()
 		return fmt.Errorf("a/ws: frame bytes trickled: %w", err)
 	}
@@ -363,7 +392,14 @@ func scenarioA(ctx context.Context, r *runner) error {
 	}
 	sctx, cancel := context.WithTimeout(ctx, r.cfg.step)
 	defer cancel()
-	if _, _, err := s.Reply(sctx, "_INBOX.t3a.2"); err != nil {
+	res, _, err = s.Reply(sctx, "_INBOX.t3a.2")
+	if err == nil && res.ID != 7202 {
+		err = fmt.Errorf("reply has id %d, want 7202", res.ID)
+	}
+	if err == nil {
+		err = wantOK(res)
+	}
+	if err != nil {
 		c.Close()
 		return fmt.Errorf("a/ws: one frame per byte: %w", err)
 	}
@@ -382,7 +418,11 @@ func scenarioA(ctx context.Context, r *runner) error {
 	if err != nil {
 		return fmt.Errorf("a/tcp: %w", err)
 	}
-	if _, _, err := r.call(ctx, s, 7203, "ping", "", "_INBOX.t3a.3", gap); err != nil {
+	res, _, err = r.call(ctx, s, 7203, "ping", "", "_INBOX.t3a.3", gap)
+	if err == nil {
+		err = wantOK(res)
+	}
+	if err != nil {
 		return fmt.Errorf("a/tcp: %w", err)
 	}
 	r.notef("a/tcp: INFO, PONG and request 7203 trickled")
