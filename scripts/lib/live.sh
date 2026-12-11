@@ -34,10 +34,18 @@ mask_login_stream() {
 # main window's title names the expected server and says it is an account (shapes:
 # docker/mt5/lib.sh). CONTAINER defaults to NAME (goldrec-e2e.sh's terminal).
 # Read only: no click, no UI lock. MAIN_TITLE keeps it, without the login, for
-# messages (empty when unreadable).
+# messages (empty when unreadable). The read gives up after TITLE_READ_TIMEOUT
+# seconds: a stalled docker exec reads as unreadable, never as a late hold, and
+# never holds up the caller's poll. (read -t on a process substitution, not
+# timeout(1): the tests stub scripts/mt5ctl.sh as a shell function.)
 MAIN_TITLE=""
+TITLE_READ_TIMEOUT=10
 title_holds() {
-  MAIN_TITLE=$(scripts/mt5ctl.sh -c "${1:-$NAME}" exec 'w=$(ui_main_window) && xdotool getwindowname "$w"' 2>/dev/null) || MAIN_TITLE=""
+  local fd
+  exec {fd}< <(scripts/mt5ctl.sh -c "${1:-$NAME}" exec 'w=$(ui_main_window) && xdotool getwindowname "$w"' 2>/dev/null)
+  # rc > 128: timed out (a partial read is dropped); else EOF, MAIN_TITLE as read.
+  IFS= read -r -t "$TITLE_READ_TIMEOUT" -u "$fd" MAIN_TITLE || { [ $? -le 128 ] || MAIN_TITLE=""; }
+  exec {fd}<&-
   MAIN_TITLE=${MAIN_TITLE//"$MT5_LOGIN"/<login>}
   [[ "$MAIN_TITLE" == *"$EXPECT_SERVER"* && "$MAIN_TITLE" == *" Account - "* ]]
 }

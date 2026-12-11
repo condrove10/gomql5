@@ -97,7 +97,8 @@
 #                    title (L3, read as goldrec-e2e.sh does) must name the
 #                    expected server as an account within LIVE_BUDGET, else
 #                    FAIL, and say 'Read Only' (the investor password): a
-#                    title without it stops the run at once (exit 31). A
+#                    title without it, on any poll or at the read just
+#                    before the PASS, stops the run at once (exit 31). A
 #                    login the broker rejects (the journal) stops the run at
 #                    once (exit 23). Either way no other transport starts and
 #                    nothing is retried. --check large and
@@ -595,7 +596,7 @@ restarting_nats() { # app log -> 0 between the probe's disrupt lines
 }
 
 wait_tick() { # -> RESULT=pass|fail|rejected|not_read_only, REASON
-  local deadline=$((SECONDS + TIMEOUT)) alive fin log done_re='^tick '
+  local deadline=$((SECONDS + TIMEOUT)) alive fin log el done_re='^tick '
   # The probe exits after its last check.
   [ $PROBE = 0 ] || done_re='^probe: ok$'
   RESULT="" REASON=""
@@ -605,14 +606,23 @@ wait_tick() { # -> RESULT=pass|fail|rejected|not_read_only, REASON
     if [ -n "$APP_PID" ] && ! kill -0 "$APP_PID" 2>/dev/null; then alive=0; fi
     log=$(app_log || true)
     # --account: L3 and the read-only guard (scripts/lib/live.sh), from the
-    # terminal itself, as soon as the title holds: a title without Read Only
-    # means the master password logged in, and the run stops at once.
-    if [ $ACCOUNT = 1 ] && [ -z "$TITLE_AT" ] && title_holds "$CONTAINER"; then
-      TITLE_AT=$((SECONDS - TSTART))
+    # terminal itself, on every poll (and once more before the PASS, run_one):
+    # a title without Read Only, whenever it shows, means the master password
+    # logged in, and the run stops at once. The first hold counts only within
+    # the live budget, measured after the read returns (a slow read is late).
+    if [ $ACCOUNT = 1 ] && title_holds "$CONTAINER"; then
+      el=$((SECONDS - TSTART))
       if ! title_read_only; then
-        RESULT=not_read_only REASON="$READ_ONLY_LACK: $MAIN_TITLE; ${TITLE_AT}s since the terminal started"; return
+        RESULT=not_read_only REASON="$READ_ONLY_LACK: $MAIN_TITLE; ${el}s since the terminal started"; return
       fi
-      say "$T: window title names $EXPECT_SERVER, Read Only (${TITLE_AT}s since the terminal started)"
+      if [ -z "$TITLE_AT" ]; then
+        if [ "$el" -gt "$LIVE_BUDGET" ]; then
+          RESULT=fail REASON="no window title naming $EXPECT_SERVER as an account (L3, read-only guard) within the ${LIVE_BUDGET}s live budget; title: $MAIN_TITLE (first read holding it: ${el}s since the terminal started)"
+          return
+        fi
+        TITLE_AT=$el
+        say "$T: window title names $EXPECT_SERVER, Read Only (${TITLE_AT}s since the terminal started)"
+      fi
     fi
     fin=0
     if grep -q "$done_re" <<<"$log"; then
@@ -712,6 +722,15 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     if [ "$RESULT" = pass ] && [ $RECONNECT = 1 ]; then
       got=$(grep -m1 -o '^reconnect: ok .* transport=[a-z-]*' <<<"$log" | sed 's/.*transport=//' || true)
       [ "$got" = "$want" ] || RESULT=fail REASON="EA reconnected via '${got:-?}', want '$want'"
+    fi
+  fi
+  # --account: the read-only guard once more, as the last check before the PASS
+  # (the container still runs): the title may have changed since wait_tick read it.
+  if [ "$RESULT" = pass ] && [ $ACCOUNT = 1 ]; then
+    if ! title_holds "$CONTAINER"; then
+      RESULT=fail REASON="at PASS the window title no longer names $EXPECT_SERVER as an account (L3, read-only guard); title: ${MAIN_TITLE:-nothing readable}"
+    elif ! title_read_only; then
+      RESULT=not_read_only REASON="$READ_ONLY_LACK: $MAIN_TITLE; at PASS, $((SECONDS - TSTART))s since the terminal started"
     fi
   fi
   cleanup_one

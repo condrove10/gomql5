@@ -12,7 +12,9 @@
 # FAKE_JOURNAL is what the terminal's journal says (mt5ctl logs terminal).
 # FAKE_TITLE is the terminal's main window title (mt5ctl exec ... getwindowname,
 # as title_holds reads it; default "<MT5_LOGIN> - Broker-Demo: Demo Account -
-# Read Only - Hedge - Broker Ltd"; empty: nothing readable).
+# Read Only - Hedge - Broker Ltd"; empty: nothing readable). FAKE_TITLE_LATER
+# replaces it from the second read on, FAKE_TITLE_AT_PASS once the evidence
+# was taken; FAKE_EXEC_SLEEP delays every title read by that many seconds.
 # tools/natsusers is built for real, so users.conf is its real output.
 # Checks: option parsing and usage errors; env loading (E2E_ENV) without
 # printing values; users.conf for the login's node and default; argv free of
@@ -23,7 +25,11 @@
 # node and a live tick, each mismatch FAILs; the read-only guard (L3, rc 31):
 # a title without Read Only stops every transport at once with exit 31, a
 # title that never names the expected server as an account within the live
-# budget FAILs, and PASS says it saw the read-only title; the login is masked
+# budget FAILs (a slow read that returns after it too, a stalled read is cut
+# off), the words without the phrase ("Ready Only", "Read-Only") are not Read
+# Only, a title that loses Read Only after the first read or only at the read
+# before the PASS still stops the run (exit 31), and PASS says it saw the
+# read-only title; the login is masked
 # in all output
 # (leading zeros included); bash -x and a live budget not below the timeout
 # are refused.
@@ -148,8 +154,15 @@ case $1 in
     case "$*" in
       *mt5_log*) cat "$FAKE_DIR/journal" 2>/dev/null ;;
       *ui_main_window*getwindowname*) # title_holds: the main window's title
+        echo read >>"$FAKE_DIR/title-reads"
+        [ -z "${FAKE_EXEC_SLEEP:-}" ] || sleep "$FAKE_EXEC_SLEEP"
         t=${FAKE_TITLE-"${MT5_LOGIN:-?} - Broker-Demo: Demo Account - Read Only - Hedge - Broker Ltd"}
+        # FAKE_TITLE_LATER: the title of every read after the first; FAKE_TITLE_AT_PASS:
+        # of every read after the evidence was taken (run_one's read before the PASS).
+        [ "$(grep -c . "$FAKE_DIR/title-reads")" = 1 ] || t=${FAKE_TITLE_LATER-$t}
+        [ ! -e "$FAKE_DIR/collected" ] || t=${FAKE_TITLE_AT_PASS-$t}
         [ -z "$t" ] || printf '%s\n' "$t" ;;
+      *ui_toolbox_experts*) touch "$FAKE_DIR/collected" ;; # collect's last step (goto experts-log)
     esac ;;
   rm) grep -vxF -- "${!#}" "$FAKE_DIR/live" >"$FAKE_DIR/live.new"; mv "$FAKE_DIR/live.new" "$FAKE_DIR/live" ;;
   ps) ;;
@@ -315,6 +328,46 @@ for lv in ok hang; do
   hasnt "not read-only ($lv): nats-tcp never mentioned" "$OUTPUT" "nats-tcp"
   hasnt "not read-only ($lv): masking holds in the title message" "$OUTPUT" "$LOGIN"
 done
+# The words without the phrase are not Read Only (a guard widened to *Read* or *Only*
+# would pass these).
+for ttl in "$LOGIN - $SRV: Demo Account - Hedge - Ready Only Ltd" "$LOGIN - $SRV: Demo Account - Read-Only - Hedge - Broker Ltd"; do
+  e2e "${ACC[@]}" FAKE_TITLE="$ttl" -- --account --transport nats-ws,nats-tcp
+  same "not read-only (${ttl#*Account - }): exit 31" "$RC" 31
+  has "not read-only (${ttl#*Account - }): reason" "$OUTPUT" "reason=not_read_only: the window title lacks 'Read Only': <login> - $SRV: Demo Account - ${ttl#*Account - }"
+  hasnt "not read-only (${ttl#*Account - }): no PASS" "$OUTPUT" "PASS"
+done
+# The title is read on every poll and once more at PASS: Read Only at the first read
+# and not later (a master-password login made meanwhile) is no PASS.
+e2e "${ACC[@]}" FAKE_TITLE_LATER="$LOGIN - $SRV: Demo Account - Hedge - Broker Ltd" -- --account --transport nats-ws,nats-tcp
+same "read-only, then not: exit 31" "$RC" 31
+has "read-only, then not: reason quotes the later title" "$OUTPUT" "[e2e] FAIL nats-ws: reason=not_read_only: the window title lacks 'Read Only': <login> - $SRV: Demo Account - Hedge - Broker Ltd; "
+hasnt "read-only, then not: no PASS" "$OUTPUT" "PASS"
+same "read-only, then not: nats-tcp never started" "$(cat "$F/runs")" "run-terminal acctstub-nats-ws-mt5"
+reads=$(grep -c . "$F/title-reads" 2>/dev/null)
+[ "${reads:-0}" -ge 2 ] && ok "read-only, then not: the title was read again ($reads reads)" || bad "read-only, then not: the title was read again" "${reads:-0} reads"
+# The read before the PASS (after the evidence, the container still running) is the
+# guard's last word: a title that loses Read Only only then is no PASS either.
+e2e "${ACC[@]}" FAKE_TITLE_AT_PASS="$LOGIN - $SRV: Demo Account - Hedge - Broker Ltd" -- --account --transport nats-ws,nats-tcp
+same "not read-only at PASS: exit 31" "$RC" 31
+has "not read-only at PASS: reason" "$OUTPUT" "[e2e] FAIL nats-ws: reason=not_read_only: the window title lacks 'Read Only': <login> - $SRV: Demo Account - Hedge - Broker Ltd; at PASS, "
+hasnt "not read-only at PASS: no PASS" "$OUTPUT" "PASS nats"
+same "not read-only at PASS: nats-tcp never started" "$(cat "$F/runs")" "run-terminal acctstub-nats-ws-mt5"
+e2e "${ACC[@]}" FAKE_TITLE_AT_PASS="MetaTrader 5 - Netting" -- --account --transport nats-ws,nats-tcp
+same "title gone at PASS: exit 1" "$RC" 1
+has "title gone at PASS: reason" "$OUTPUT" "[e2e] FAIL nats-ws: at PASS the window title no longer names $SRV as an account (L3, read-only guard); title: MetaTrader 5 - Netting"
+hasnt "title gone at PASS: no PASS" "$OUTPUT" "PASS nats"
+# A title that holds only after a slow read, past the live budget, is too late; a read
+# that stalls is cut off (title_holds' timeout) instead of holding the poll.
+e2e "${ACC[@]}" FAKE_EXEC_SLEEP=4 -- --account --transport nats-ws,nats-tcp --live-budget 2 --timeout 60
+same "slow title read past the budget: exit 1" "$RC" 1
+has "slow title read past the budget: reason" "$OUTPUT" "[e2e] FAIL nats-ws: no window title naming $SRV as an account (L3, read-only guard) within the 2s live budget; title: <login> - $SRV: Demo Account - Read Only - Hedge - Broker Ltd"
+hasnt "slow title read past the budget: no PASS" "$OUTPUT" "PASS"
+t0=$SECONDS
+e2e "${ACC[@]}" FAKE_EXEC_SLEEP=30 -- --account --transport nats-ws,nats-tcp --live-budget 2 --timeout 60
+same "stalled title read: exit 1" "$RC" 1
+has "stalled title read: reason, nothing readable" "$OUTPUT" "[e2e] FAIL nats-ws: no window title naming $SRV as an account (L3, read-only guard) within the 2s live budget; title: nothing readable"
+hasnt "stalled title read: no PASS" "$OUTPUT" "PASS"
+[ $((SECONDS - t0)) -lt 30 ] && ok "stalled title read: cut off ($((SECONDS - t0))s)" || bad "stalled title read: cut off" "took $((SECONDS - t0))s"
 # The title must name the expected server as an account within the live budget, else FAIL
 # (never a silent PASS), and the run stops there.
 for c in "MetaTrader 5 - Netting|MetaTrader 5 - Netting" "|nothing readable" \

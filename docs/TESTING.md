@@ -354,8 +354,13 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
      `goldrec-e2e.sh` does (`title_holds`, `title_read_only` in
      `scripts/lib/live.sh`): the main window title names the expected server
      and ` Account - `, and says `Read Only`. A title that never holds within
-     `LIVE_BUDGET` fails the transport (exit 1); the PASS is preceded by
-     `<transport>: window title names <server>, Read Only (…)`.
+     `LIVE_BUDGET` fails the transport (exit 1), and so does a title whose
+     first holding read returns after it (the clock is read once the read
+     returns; a read gives up after 10 s and counts as unreadable); the PASS
+     is preceded by
+     `<transport>: window title names <server>, Read Only (…)`. The title is
+     read on every poll and once more after the evidence, just before the
+     PASS: a title that no longer holds then fails the transport (exit 1).
 
   The line reads `PASS nats-ws (account <login> on <server>): live: ok
   login=<login> server="…" node=<login> transport=nats-ws …`, and the script
@@ -378,8 +383,9 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
   the journal is read once more before the evidence is taken, so a rejection
   that shows only then still gives exit 23.
 * **Read-only guard (rc 31):** live runs use the investor password only. Each
-  poll reads the window title until it holds; when it lacks `Read Only` (the
-  master password logged in), the run prints `FAIL <transport>:
+  poll reads the window title, and so does a last read just before the PASS;
+  whenever a holding title lacks `Read Only` (the master password logged in,
+  even after an earlier read said Read Only), the run prints `FAIL <transport>:
   reason=not_read_only: the window title lacks 'Read Only': <title>` (login
   masked) and stops at once with exit 31: no other transport starts and
   nothing is retried, as for exit 23.
