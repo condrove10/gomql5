@@ -172,7 +172,8 @@ func TestWireHello(t *testing.T) {
 		_, _, term := wireSetup(t, wt, ea, natsbridge.Config{})
 		h := term.Hello()
 		if h.Node != node || h.Session != ea.Hello.Session || h.Transport != wt.want || h.Token != "" ||
-			h.Login != 12345 || h.Proto != protocol.Version || h.Server != "Demo-Server" || h.Company != "Test Broker" {
+			h.Login != 12345 || h.Proto != protocol.Version || h.Server != "Demo-Server" || h.Company != "Test Broker" ||
+			h.HeartbeatMs != mt5test.WireHeartbeatMs {
 			t.Fatalf("unexpected hello %+v", h)
 		}
 		if mp := ea.MaxPayload(); mp != 33554432 {

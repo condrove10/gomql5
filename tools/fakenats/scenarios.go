@@ -72,7 +72,7 @@ func (r *runner) handshake(ctx context.Context, c *natsfake.Conn, maxPayload int
 func (r *runner) handshakeOpts(ctx context.Context, c *natsfake.Conn, o natsfake.Opts) (*natsfake.Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.step+time.Duration(256)*o.Trickle)
 	defer cancel()
-	o.User, o.Pass, o.Node = r.cfg.user, r.cfg.pass, r.cfg.node
+	o.User, o.Pass, o.Node, o.Beat = r.cfg.user, r.cfg.pass, r.cfg.node, r.cfg.heartbeat
 	s, err := natsfake.Handshake(ctx, c, o)
 	r.record(s)
 	if err != nil {

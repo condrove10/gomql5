@@ -327,8 +327,9 @@ the trickled INFO in 60% of its 5 s `NATS_TIMEOUT_MS`, so at most 50ms; the
 101 head uses a shorter gap where needed to fit 60% of `WS_HANDSHAKE_MS`.
 Wherever a scenario waits for quiet heartbeats (setup, g, h, i, j, n), each
 hello is decoded and checked: a valid hello of the connection's node and
-transport, the handshake's session, and about `InpHeartbeatMs` after the
-previous hello (0.75x to 1.25x, plus 20 ms). Setup retries a first
+transport, the handshake's session, `heartbeat_ms` equal to `--heartbeat`
+(the EA's `InpHeartbeatMs`; every hello, from the handshake on), and about
+`InpHeartbeatMs` after the previous hello (0.75x to 1.25x, plus 20 ms). Setup retries a first
 handshake that fails because the connection ended, timed out or a heartbeat
 came off schedule (the terminal invalidates sockets while the allow-list is
 confirmed), never one where the EA broke the contract.
@@ -337,8 +338,9 @@ The scenario code is tested without a terminal as well: `go test
 ./tools/fakenats/` runs d, i, k and n against `simEA` (`simea_test.go`), an
 in-process stand-in for the EA on short clocks, once as the EA behaves and
 once per injected fault (socket held after `-ERR`, tight or long backoff, one
-PING too many, slow PINGs, a new session per heartbeat, a slow or fast
-heartbeat, discover ignored). Each fault must fail with its own message.
+PING too many, slow PINGs, a new session per heartbeat, a hello without
+`heartbeat_ms` or with another value, a slow or fast heartbeat, discover
+ignored). Each fault must fail with its own message.
 
 Then `fakenats checklog` reads the EA's Experts log (`MQL5/Logs`). Every
 session the server accepted must appear there with its transport. No runtime

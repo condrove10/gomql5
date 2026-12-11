@@ -23,6 +23,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -472,13 +473,14 @@ func TestBlockedEAHeartbeatTimeoutSameSessionReturns(t *testing.T) {
 
 // ------------------------------------------------ EA heartbeat vs HeartbeatTimeout
 
-// An EA whose hello period is longer than the Server's HeartbeatTimeout
-// (GOBRIDGE_HEARTBEAT_MS=10000 against the default 6 s, scaled down here to
-// 300 ms against 50 ms). The hello carries no period, so Go cannot know.
-// Today the healthy Terminal is closed with ErrClosed before every hello, the
-// next hello of the same session is offered by Accept as a new Terminal, and
-// each round logs a heartbeat-timeout warning: the log is the only place the
-// mismatch shows. TestEAHeartbeatAboveDefaultTimeout is the contract's side.
+// An EA whose hello period is longer than an explicit Config.HeartbeatTimeout
+// (GOBRIDGE_HEARTBEAT_MS=10000 against HeartbeatTimeout 6 s, scaled down here
+// to 300 ms against 50 ms). An explicit timeout wins over the hello's
+// heartbeat_ms (300 here), so the healthy Terminal is closed with ErrClosed
+// before every hello, the next hello of the same session is offered by
+// Accept as a new Terminal, and each round logs a heartbeat-timeout warning:
+// the log is the only place the mismatch shows. With HeartbeatTimeout left
+// at 0 the timeout follows the hello (TestEAHeartbeatAboveDefaultTimeout).
 func TestEAHeartbeatSlowerThanTimeout(t *testing.T) {
 	logs := &logSink{}
 	ea := mt5test.NewNATS(node)
@@ -513,19 +515,12 @@ func TestEAHeartbeatSlowerThanTimeout(t *testing.T) {
 }
 
 // docs/protocol.md ("NATS transport", Lifecycle) says a Terminal is closed
-// when its heartbeats stop for 3 x InpHeartbeatMs. A default Server uses a
-// fixed DefaultHeartbeatTimeout of 6 s, and the hello does not carry
-// InpHeartbeatMs, so with GOBRIDGE_HEARTBEAT_MS=7000 (contract: 21 s) the
-// healthy Terminal is closed at 6 s and offered again at 7 s
-// (TestEAHeartbeatSlowerThanTimeout shows the scaled-down version).
-//
-// Class B divergence, not resolved here: either the hello carries the period
-// (a protocol change: GoBridge.mq5, protocol.Hello, natsbridge, docs) or the
-// contract says "HeartbeatTimeout, default 6 s; set it to 3 x InpHeartbeatMs
-// when the EA uses another period". The test states the contract as written
-// and takes about 7 s when it is not skipped.
+// when its heartbeats stop for 3 x InpHeartbeatMs, which the hello carries as
+// heartbeat_ms. With GOBRIDGE_HEARTBEAT_MS=7000 a default Server must
+// therefore wait 21 s, not DefaultHeartbeatTimeout (6 s): the healthy
+// Terminal stays open across its first heartbeat and is not offered again.
+// Real time on purpose (about 7 s): the EA's own 7 s heartbeat is the clock.
 func TestEAHeartbeatAboveDefaultTimeout(t *testing.T) {
-	t.Skip("Class B divergence: contract says 3 x InpHeartbeatMs, a default Server uses a fixed 6 s; see the comment")
 	ea := mt5test.NewNATS(node)
 	ea.HeartbeatInterval = 7 * time.Second
 	url, srv, term := setup(t, natsbridge.Config{}, ea)
@@ -536,6 +531,95 @@ func TestEAHeartbeatAboveDefaultTimeout(t *testing.T) {
 	if again, err := srv.Accept(ctx); err == nil {
 		t.Fatalf("healthy EA with a 7 s heartbeat offered again as %s: the Terminal was closed by the 6 s timeout", again.RemoteAddr())
 	}
+}
+
+// The timeout each Terminal gets from Config.HeartbeatTimeout and its first
+// hello's heartbeat_ms, as the Server logs it on creating the Terminal. An
+// explicit HeartbeatTimeout wins; otherwise 3 x heartbeat_ms in
+// [MinHeartbeatMs, MaxHeartbeatMs]; otherwise DefaultHeartbeatTimeout, with
+// a warning unless the key is absent (an EA from before heartbeat_ms).
+func TestHeartbeatTimeoutFromHello(t *testing.T) {
+	def := natsbridge.DefaultHeartbeatTimeout
+	for _, c := range []struct {
+		name string
+		cfg  time.Duration // Config.HeartbeatTimeout
+		ms   int           // hello heartbeat_ms (0: key absent)
+		want time.Duration
+		warn bool
+	}{
+		{"absent", 0, 0, def, false},
+		{"EA default 2000", 0, 2000, 6 * time.Second, false},
+		{"7000", 0, 7000, 21 * time.Second, false},
+		{"minimum", 0, natsbridge.MinHeartbeatMs, 300 * time.Millisecond, false},
+		{"maximum", 0, natsbridge.MaxHeartbeatMs, 30 * time.Minute, false},
+		{"below minimum", 0, natsbridge.MinHeartbeatMs - 1, def, true},
+		{"above maximum", 0, natsbridge.MaxHeartbeatMs + 1, def, true},
+		{"negative", 0, -2000, def, true},
+		{"3 x ms overflows int64 ns", 0, 1 << 62, def, true},
+		{"explicit timeout wins", time.Minute, 7000, time.Minute, false},
+		{"explicit timeout wins over a bad value", time.Minute, -1, time.Minute, false},
+		{"disabled", -1, 7000, -1, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			logs := &logSink{}
+			ea := mt5test.NewNATS(node)
+			ea.Hello.HeartbeatMs = c.ms
+			url := runNATS(t, 0)
+			srv := newServer(t, url, natsbridge.Config{
+				HeartbeatTimeout: c.cfg,
+				Config:           mt5.Config{PingInterval: time.Minute, Logger: slog.New(logs)},
+			})
+			connectEA(t, url, ea)
+			term := acceptWithin(t, srv, 5*time.Second, "the connect hello")
+			if got := term.Hello().HeartbeatMs; got != c.ms {
+				t.Fatalf("Hello().HeartbeatMs = %d, want %d", got, c.ms)
+			}
+			sess := "session=" + ea.Hello.Session
+			if n := logs.count("DEBUG natsbridge: new terminal", sess, "heartbeat_timeout="+c.want.String()); n != 1 {
+				t.Fatalf("%d new-terminal lines with heartbeat_timeout=%s, want 1; log:\n%s", n, c.want, strings.Join(logs.lines, "\n"))
+			}
+			warn := logs.count("WARN natsbridge: hello heartbeat_ms out of range", sess, "heartbeat_ms="+strconv.Itoa(c.ms))
+			if want := map[bool]int{false: 0, true: 1}[c.warn]; warn != want {
+				t.Fatalf("%d out-of-range warnings, want %d; log:\n%s", warn, want, strings.Join(logs.lines, "\n"))
+			}
+		})
+	}
+}
+
+// The hello-derived timeout drives the timer: a hello with heartbeat_ms 100
+// and no further hellos is closed after 300 ms, long before the 6 s default
+// (silent); the same period with the EA beating every 100 ms keeps the
+// Terminal open, so every later hello resets the timer to 300 ms as well.
+func TestHeartbeatTimeoutFromHelloFires(t *testing.T) {
+	t.Run("silent", func(t *testing.T) {
+		logs := &logSink{}
+		ea := mt5test.NewNATS(node)
+		ea.Hello.HeartbeatMs = natsbridge.MinHeartbeatMs
+		url := runNATS(t, 0)
+		srv := newServer(t, url, natsbridge.Config{Config: mt5.Config{PingInterval: time.Minute, Logger: slog.New(logs)}})
+		connectEA(t, url, ea)
+		term := acceptWithin(t, srv, 5*time.Second, "the connect hello")
+		waitDone(t, term, natsbridge.DefaultHeartbeatTimeout/2)
+		if n := logs.count("WARN natsbridge: heartbeat timeout", "session="+ea.Hello.Session, "after=300ms"); n != 1 {
+			t.Fatalf("%d heartbeat-timeout warnings with after=300ms, want 1; log:\n%s", n, strings.Join(logs.lines, "\n"))
+		}
+	})
+	t.Run("beating", func(t *testing.T) {
+		ea := mt5test.NewNATS(node)
+		ea.HeartbeatInterval = time.Duration(natsbridge.MinHeartbeatMs) * time.Millisecond
+		url, srv, term := setup(t, natsbridge.Config{}, ea)
+		if got := term.Hello().HeartbeatMs; got != natsbridge.MinHeartbeatMs {
+			t.Fatalf("Hello().HeartbeatMs = %d, want %d (from HeartbeatInterval)", got, natsbridge.MinHeartbeatMs)
+		}
+		// 10 heartbeats: at least 900 ms, three times the 300 ms timeout.
+		waitHellos(t, url, ea.Hello.Session, 10, 10*time.Second)
+		assertOpen(t, term)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if again, err := srv.Accept(ctx); err == nil {
+			t.Fatalf("beating EA offered again as %s", again.RemoteAddr())
+		}
+	})
 }
 
 // ------------------------------------------------ slow consumers (max_pending)

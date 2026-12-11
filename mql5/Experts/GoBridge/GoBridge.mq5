@@ -1292,6 +1292,7 @@ void PublishHello()
    w.KStr("node",g_node);
    w.KStr("session",g_session);
    w.KStr("transport",g_nats.Transport());
+   w.KLong("heartbeat_ms",InpHeartbeatMs);   // Go: timeout 3 x this
    w.EndObject();
    g_nats.Publish(SUBJ_HELLO+"."+g_node,"",w.Text());
    g_next_hello=GetTickCount64()+(ulong)InpHeartbeatMs;

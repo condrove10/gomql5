@@ -36,7 +36,7 @@ func fakeEA(t *testing.T, addr, session, extra string, hellos int, closeAfterInf
 		if l, err := br.ReadString('\n'); err != nil || l != "PONG\r\n" {
 			return
 		}
-		hello := fmt.Sprintf(`{"type":"hello","proto":1,"node":"t3","session":%q,"transport":"nats-tcp"%s}`, session, extra)
+		hello := fmt.Sprintf(`{"type":"hello","proto":1,"node":"t3","session":%q,"transport":"nats-tcp","heartbeat_ms":2000%s}`, session, extra)
 		pub := fmt.Sprintf("PUB gomql5.hello.t3 %d\r\n%s\r\n", len(hello), hello)
 		fmt.Fprint(nc, "SUB gomql5.t3.rpc 1\r\nSUB gomql5.discover 2\r\n"+pub+strings.Repeat(pub, hellos))
 	}()

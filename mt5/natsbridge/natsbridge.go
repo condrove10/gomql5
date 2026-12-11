@@ -16,7 +16,8 @@
 // Lifecycle: a new session for a known node closes the node's previous
 // Terminal with mt5.ErrClosed before the new one is offered to Accept (renew
 // tick subscriptions on it, as after a reconnect in direct mode). A Terminal
-// also closes with mt5.ErrClosed when its hellos stop for HeartbeatTimeout,
+// also closes with mt5.ErrClosed when its hellos stop for its heartbeat
+// timeout (Config.HeartbeatTimeout, else 3 x the hello's heartbeat_ms),
 // when the EA says bye, and when a request finds no subscriber on the node's
 // rpc subject (NATS "no responders"). A node whose event subject the NATS
 // server refuses to the Go user is not offered: its Terminal is closed with
@@ -65,7 +66,19 @@ func RPCSubject(node string) string { return "gomql5." + node + ".rpc" }
 func EventSubject(node, event string) string { return "gomql5." + node + ".evt." + event }
 
 // DefaultHeartbeatTimeout is 3 x the EA's default InpHeartbeatMs (2000 ms).
+// It applies when Config.HeartbeatTimeout is 0 and the hello carries no
+// usable heartbeat_ms.
 const DefaultHeartbeatTimeout = 6 * time.Second
+
+// The range of a usable hello heartbeat_ms. GoBridge.mq5 refuses an
+// InpHeartbeatMs below MinHeartbeatMs. Above MaxHeartbeatMs (10 min) a dead
+// EA would hold its node for over half an hour; such a value, like a
+// negative one, is taken as a fault: the Server logs it and uses
+// DefaultHeartbeatTimeout.
+const (
+	MinHeartbeatMs = 100
+	MaxHeartbeatMs = 600_000
+)
 
 // Config configures a Server.
 type Config struct {
@@ -74,9 +87,12 @@ type Config struct {
 	// (see mt5.NewLinkTerminal). Token, AllowNoToken and HandshakeTimeout
 	// are not used: NATS users and subject permissions replace the token.
 	mt5.Config
-	// HeartbeatTimeout closes a Terminal whose hellos stop for this long.
-	// Default DefaultHeartbeatTimeout; set it to 3 x InpHeartbeatMs when the
-	// EA uses another period. Negative disables.
+	// HeartbeatTimeout closes a Terminal whose hellos stop for this long,
+	// whatever period the EA announces. 0 (the default) takes the timeout
+	// per Terminal from its first hello: 3 x heartbeat_ms when it lies in
+	// [MinHeartbeatMs, MaxHeartbeatMs], else DefaultHeartbeatTimeout (a
+	// warning is logged when heartbeat_ms is present but out of range).
+	// Negative disables.
 	HeartbeatTimeout time.Duration
 }
 
@@ -105,9 +121,6 @@ type Server struct {
 func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	if nc == nil {
 		return nil, errors.New("natsbridge: nil *nats.Conn")
-	}
-	if cfg.HeartbeatTimeout == 0 {
-		cfg.HeartbeatTimeout = DefaultHeartbeatTimeout
 	}
 	log := cfg.Logger
 	if log == nil {
@@ -340,13 +353,18 @@ type peer struct {
 	closed bool
 	evSub  *nats.Subscription
 	timer  *time.Timer
+	// timeout is the heartbeat timeout, fixed at the session's first hello
+	// (heartbeatTimeout); later hellos of the session only reset the timer.
+	timeout time.Duration
 }
 
 // newPeer builds the Terminal. Called with s.mu held; makes no NATS calls.
 func (s *Server) newPeer(h protocol.Hello) *peer {
 	p := &peer{s: s, node: h.Node, session: h.Session, addr: addr{node: h.Node, session: h.Session}}
 	p.term, p.feed = mt5.NewLinkTerminal(p, h, s.cfg.Config)
-	if d := s.cfg.HeartbeatTimeout; d > 0 {
+	p.timeout = s.heartbeatTimeout(h)
+	s.log.Debug("natsbridge: new terminal", "node", h.Node, "session", h.Session, "heartbeat_ms", h.HeartbeatMs, "heartbeat_timeout", p.timeout)
+	if d := p.timeout; d > 0 {
 		p.timer = time.AfterFunc(d, func() {
 			s.log.Warn("natsbridge: heartbeat timeout", "node", p.node, "session", p.session, "after", d)
 			p.feed.Close(mt5.ErrClosed)
@@ -355,10 +373,30 @@ func (s *Server) newPeer(h protocol.Hello) *peer {
 	return p
 }
 
+// heartbeatTimeout is the timeout for a Terminal announced by h: an explicit
+// Config.HeartbeatTimeout (negative: none), else 3 x h.HeartbeatMs when it is
+// in range, else DefaultHeartbeatTimeout.
+func (s *Server) heartbeatTimeout(h protocol.Hello) time.Duration {
+	if d := s.cfg.HeartbeatTimeout; d != 0 {
+		return d
+	}
+	switch ms := h.HeartbeatMs; {
+	case ms == 0:
+		return DefaultHeartbeatTimeout
+	case ms < MinHeartbeatMs || ms > MaxHeartbeatMs:
+		s.log.Warn("natsbridge: hello heartbeat_ms out of range, using the default timeout",
+			"node", h.Node, "session", h.Session, "heartbeat_ms", ms,
+			"min", MinHeartbeatMs, "max", MaxHeartbeatMs, "timeout", DefaultHeartbeatTimeout)
+		return DefaultHeartbeatTimeout
+	default:
+		return 3 * time.Duration(ms) * time.Millisecond
+	}
+}
+
 // beat records a hello from the peer's session.
 func (p *peer) beat() {
 	if p.timer != nil {
-		p.timer.Reset(p.s.cfg.HeartbeatTimeout)
+		p.timer.Reset(p.timeout)
 	}
 }
 

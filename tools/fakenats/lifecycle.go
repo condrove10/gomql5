@@ -27,7 +27,7 @@ const byeLate = 5 * time.Second
 func (r *runner) greet(ctx context.Context, c *natsfake.Conn, noPong bool) (*natsfake.Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.step)
 	defer cancel()
-	s, err := natsfake.Greet(ctx, c, natsfake.Opts{User: r.cfg.user, Pass: r.cfg.pass, Node: r.cfg.node, NoPong: noPong})
+	s, err := natsfake.Greet(ctx, c, natsfake.Opts{User: r.cfg.user, Pass: r.cfg.pass, Node: r.cfg.node, NoPong: noPong, Beat: r.cfg.heartbeat})
 	r.record(s)
 	if err != nil {
 		return s, fmt.Errorf("connection %d (%s): %w", c.ID, c.Transport, err)
@@ -144,7 +144,7 @@ func scenarioI(ctx context.Context, r *runner) error {
 		if err := json.Unmarshal(e.Data, &h); err != nil {
 			return natsfake.Contractf("discover %d: hello is not JSON: %v", k, err)
 		}
-		if err := natsfake.CheckHello(h, r.cfg.node, c.Transport); err != nil {
+		if err := natsfake.CheckHello(h, r.cfg.node, c.Transport, s.Beat); err != nil {
 			return fmt.Errorf("discover %d: %w", k, err)
 		}
 		if h.Session != s.Hello.Session {

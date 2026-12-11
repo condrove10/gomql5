@@ -141,7 +141,7 @@ framing and the routing change.
 
 | Subject | Direction | Payload |
 |---|---|---|
-| `gomql5.hello.<node>` | EA → Go | The `hello` object without `token`, plus `node` (the subject's node), `session` (a new random value per EA connection) and `transport` (`nats-ws` or `nats-tcp`). Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
+| `gomql5.hello.<node>` | EA → Go | The `hello` object without `token`, plus `node` (the subject's node), `session` (a new random value per EA connection), `transport` (`nats-ws` or `nats-tcp`) and `heartbeat_ms` (integer, the EA's `InpHeartbeatMs`), in that order. Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
 | `gomql5.discover` | Go → EA | `{}`. Every EA answers by publishing its hello at once, so a restarted Go side finds running terminals |
 | `gomql5.<node>.rpc` | Go → EA | A request object, sent as a NATS request (with a reply subject) |
 | reply subject | EA → Go | The response object |
@@ -154,8 +154,16 @@ Lifecycle, as seen from Go:
   (`natsbridge.Server.Accept`). A new session for a known node closes the old
   terminal with `ErrClosed` first, as a reconnect does in direct mode, and
   subscriptions must be renewed the same way.
-* A terminal whose heartbeats stop for 3 × `InpHeartbeatMs`, or that sends
-  `bye`, is closed with `ErrClosed`.
+* A terminal whose heartbeats stop for its heartbeat timeout, or that sends
+  `bye`, is closed with `ErrClosed`. The timeout is fixed by the session's
+  first hello: `natsbridge.Config.HeartbeatTimeout` when it is set (negative
+  disables it), else 3 × `heartbeat_ms` (2000 → 6 s), else
+  `DefaultHeartbeatTimeout` (6 s). A `heartbeat_ms` outside
+  [100, 600000] (`MinHeartbeatMs`, `MaxHeartbeatMs`; the EA refuses an
+  `InpHeartbeatMs` below 100) falls back to the 6 s default with a logged
+  warning; a hello without the key (an EA older than `heartbeat_ms`) gets
+  the default silently. A `heartbeat_ms` that is not a JSON integer makes the
+  hello undecodable, and it is dropped like any malformed hello.
 * A request with no subscriber (NATS "no responders") fails at once with
   `ErrClosed`. Request ids stay unique per Go client.
 * Tick subscriptions belong to the EA, not to a Go client. Every Go client

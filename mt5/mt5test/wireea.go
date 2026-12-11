@@ -49,7 +49,8 @@ import (
 // hello; call PublishHello for a heartbeat.
 type WireEA struct {
 	// Hello is published as the EA's hello. NewWire fills it like New does,
-	// with Node and a 32-hex-digit Session; Transport is set on Connect.
+	// with Node, a 32-hex-digit Session and HeartbeatMs WireHeartbeatMs;
+	// Transport is set on Connect.
 	Hello    protocol.Hello
 	Handlers map[string]Handler
 	// User and Pass go into CONNECT (InpNatsUser, InpNatsPass).
@@ -130,6 +131,10 @@ const (
 // WireByeKeys are the keys of GoBridge.mq5 ByeJson, in order.
 var WireByeKeys = []string{"node", "session"}
 
+// WireHeartbeatMs is GoBridge.mq5's default InpHeartbeatMs, the
+// heartbeat_ms NewWire puts in the hello.
+const WireHeartbeatMs = 2000
+
 // WireHelloSubject is the subject PublishHello publishes on: SUBJ_HELLO+"."+g_node.
 func WireHelloSubject(node string) string { return WireSubjectHello + "." + node }
 
@@ -166,6 +171,7 @@ func NewWire(node, user, pass string) *WireEA {
 	var s [16]byte
 	_, _ = rand.Read(s[:])
 	h.Node, h.Session = node, hex.EncodeToString(s[:])
+	h.HeartbeatMs = WireHeartbeatMs
 	return &WireEA{Hello: h, Handlers: base.Handlers, User: user, Pass: pass,
 		Name: "gomql5-ea-" + node, Version: h.EAVersion}
 }
@@ -428,7 +434,8 @@ func (w *WireEA) PublishHello() error {
 		`,"company":` + mqlQuote(h.Company) +
 		`,"node":` + mqlQuote(h.Node) +
 		`,"session":` + mqlQuote(h.Session) +
-		`,"transport":` + mqlQuote(h.Transport) + "}"
+		`,"transport":` + mqlQuote(h.Transport) +
+		`,"heartbeat_ms":` + strconv.Itoa(h.HeartbeatMs) + "}"
 	return w.Publish(WireHelloSubject(h.Node), "", []byte(b))
 }
 

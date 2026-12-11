@@ -191,7 +191,7 @@ func TestWireEAMatchesMQL5Source(t *testing.T) {
 	h, body, _ := strings.Cut(hello, "\r\n")
 	if h != "PUB gomql5.hello.n1 "+strconv.Itoa(len(body)-2) || !strings.HasSuffix(body, "}\r\n") ||
 		!strings.HasPrefix(body, `{"type":"hello","proto":1,"ea_version":"test","build":5000,"login":12345,"server":"Demo-Server","company":"Test Broker","node":"n1","session":"`) ||
-		!strings.Contains(body, `"transport":"nats-ws"}`) {
+		!strings.HasSuffix(body, `"transport":"nats-ws","heartbeat_ms":2000}`+"\r\n") {
 		t.Fatalf("hello %q", hello)
 	}
 	// GoBridge.mq5 PublishHello: the same keys in the same order.
@@ -207,6 +207,13 @@ func TestWireEAMatchesMQL5Source(t *testing.T) {
 	}
 	if len(eaKeys) == 0 || !slices.Equal(helloKeys, eaKeys) {
 		t.Fatalf("hello keys %q, GoBridge.mq5 PublishHello %q", helloKeys, eaKeys)
+	}
+	// heartbeat_ms is InpHeartbeatMs, whose default WireEA sends.
+	if !regexp.MustCompile(`w\.KLong\("heartbeat_ms",InpHeartbeatMs\)`).MatchString(ph) {
+		t.Errorf("GoBridge.mq5 PublishHello does not send InpHeartbeatMs as heartbeat_ms")
+	}
+	if m := regexp.MustCompile(`input\s+int\s+InpHeartbeatMs\s*=\s*(\d+);`).FindStringSubmatch(ea); m == nil || m[1] != strconv.Itoa(WireHeartbeatMs) {
+		t.Errorf("GoBridge.mq5 InpHeartbeatMs default %q, WireHeartbeatMs %d", m, WireHeartbeatMs)
 	}
 	// The quoted string values in PublishHello must equal what the WireEA
 	// sends. type is the only literal, and it must be protocol.TypeHello,

@@ -91,6 +91,11 @@ type Hello struct {
 	Node      string `json:"node,omitempty"`
 	Session   string `json:"session,omitempty"`
 	Transport string `json:"transport,omitempty"`
+	// HeartbeatMs is the EA's hello period (InpHeartbeatMs), NATS transport
+	// only. Go closes the Terminal when hellos stop for 3 x this
+	// (natsbridge.Config.HeartbeatTimeout). 0 when absent (direct TCP, or
+	// an EA from before this key).
+	HeartbeatMs int `json:"heartbeat_ms,omitempty"`
 }
 
 // Request is sent by Go to the EA. Params must be scalars (string, bool,

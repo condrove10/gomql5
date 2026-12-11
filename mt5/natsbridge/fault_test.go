@@ -824,9 +824,20 @@ func TestMalformedHelloIgnored(t *testing.T) {
 		{"node not ASCII", hello(set("node", "nöde"))},
 		{"wrong type", hello(set("type", protocol.TypeResponse))},
 		{"wrong proto", hello(set("proto", protocol.Version+1))},
+		{"heartbeat_ms as string", hello(set("heartbeat_ms", "2000"))},
+		{"heartbeat_ms fractional", hello(set("heartbeat_ms", 2000.5))},
 	}
 	for _, c := range bad {
-		if err := raw.Publish(natsbridge.HelloSubject(base.Node), c.b); err != nil {
+		// On its own node's subject when the node is a plain token, so the
+		// subject-node check cannot drop it before its own defect is seen.
+		subj := natsbridge.HelloSubject(base.Node)
+		var m map[string]any
+		if json.Unmarshal(c.b, &m) == nil {
+			if n, ok := m["node"].(string); ok && n != "" && !strings.ContainsAny(n, ".*> \t\x00") {
+				subj = natsbridge.HelloSubject(n)
+			}
+		}
+		if err := raw.Publish(subj, c.b); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 	}

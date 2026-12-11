@@ -21,6 +21,8 @@ type Hello struct {
 	Session   string  `json:"session"`
 	Transport string  `json:"transport"`
 	Token     *string `json:"token"`
+	// HeartbeatMs is InpHeartbeatMs; Go's liveness timeout is 3 x this.
+	HeartbeatMs *int `json:"heartbeat_ms"`
 }
 
 // Response is an rpc reply.
@@ -88,8 +90,10 @@ type Session struct {
 	DiscSid    string
 	Hello      Hello
 	HelloSize  int
-	// Beat is the EA's InpHeartbeatMs; when set, Quiet checks the spacing
-	// of heartbeat hellos (0: no timing check).
+	// Beat is the EA's InpHeartbeatMs (Opts.Beat). When set, every hello
+	// must carry it as heartbeat_ms, and Quiet checks the spacing of
+	// heartbeat hellos (0: any heartbeat_ms of at least 100, no timing
+	// check).
 	Beat time.Duration
 }
 
@@ -102,6 +106,7 @@ type Opts struct {
 	User, Pass string        // expected in CONNECT
 	Node       string        // expected node id
 	NoPong     bool          // stop after the EA's PING: no PONG, no SUB or hello expected
+	Beat       time.Duration // the EA's InpHeartbeatMs: Session.Beat
 }
 
 // Next reads one event. Protocol errors and a closed connection are errors.
@@ -171,7 +176,7 @@ func Greet(ctx context.Context, c *Conn, o Opts) (*Session, error) {
 	if o.MaxPayload == 0 {
 		o.MaxPayload = 1 << 20
 	}
-	s := &Session{C: c, MaxPayload: o.MaxPayload}
+	s := &Session{C: c, MaxPayload: o.MaxPayload, Beat: o.Beat}
 	c.SetMaxPayload(o.MaxPayload)
 	info := Info(o.MaxPayload, o.User != "")
 	if o.ShortInfo {
@@ -234,7 +239,7 @@ func (s *Session) Announce(ctx context.Context, node string) error {
 				return Contractf("hello is not JSON: %v (%q)", err, e.Data)
 			}
 			s.HelloSize = e.Size
-			if err := CheckHello(s.Hello, node, c.Transport); err != nil {
+			if err := CheckHello(s.Hello, node, c.Transport, s.Beat); err != nil {
 				return err
 			}
 		default:
@@ -303,8 +308,10 @@ func CheckConnect(m map[string]any, user, pass string) error {
 	return nil
 }
 
-// CheckHello checks a hello against the contract.
-func CheckHello(h Hello, node, transport string) error {
+// CheckHello checks a hello against the contract. beat is the EA's
+// InpHeartbeatMs, which the hello must carry as heartbeat_ms; with beat 0
+// any heartbeat_ms the EA accepts (at least 100) passes.
+func CheckHello(h Hello, node, transport string, beat time.Duration) error {
 	var bad []string
 	if h.Type != "hello" || h.Proto != 1 {
 		bad = append(bad, fmt.Sprintf("type %q proto %d", h.Type, h.Proto))
@@ -320,6 +327,14 @@ func CheckHello(h Hello, node, transport string) error {
 	}
 	if h.Token != nil {
 		bad = append(bad, "hello carries a token")
+	}
+	switch ms := h.HeartbeatMs; {
+	case ms == nil:
+		bad = append(bad, "no heartbeat_ms")
+	case beat > 0 && int64(*ms) != beat.Milliseconds():
+		bad = append(bad, fmt.Sprintf("heartbeat_ms %d (want %d, InpHeartbeatMs)", *ms, beat.Milliseconds()))
+	case *ms < 100:
+		bad = append(bad, fmt.Sprintf("heartbeat_ms %d is below 100", *ms))
 	}
 	if len(bad) > 0 {
 		return Contractf("hello: %s", strings.Join(bad, ", "))
@@ -390,7 +405,7 @@ func (s *Session) Quiet(ctx context.Context, n int) error {
 		if err := json.Unmarshal(e.Data, &h); err != nil {
 			return Contractf("heartbeat hello is not JSON: %v (%.200q)", err, e.Data)
 		}
-		if err := CheckHello(h, s.Hello.Node, s.C.Transport); err != nil {
+		if err := CheckHello(h, s.Hello.Node, s.C.Transport, s.Beat); err != nil {
 			return fmt.Errorf("heartbeat %w", err)
 		}
 		if h.Session != s.Hello.Session {

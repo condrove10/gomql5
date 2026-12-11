@@ -22,8 +22,11 @@ import (
 // The subjects are spelled out here, not taken from mt5/natsbridge, so the
 // fake checks the wire contract of docs/protocol.md independently.
 type NATSFakeEA struct {
-	// Hello is published as is, except that Token is always cleared. NewNATS
-	// fills Node, Session (random) and Transport ("nats-tcp").
+	// Hello is published as is, except that Token is always cleared and
+	// that HeartbeatMs, when 0, is sent as HeartbeatInterval in ms, as
+	// GoBridge.mq5 sends InpHeartbeatMs (so with HeartbeatInterval 0 the
+	// key is left out). NewNATS fills Node, Session (random) and Transport
+	// ("nats-tcp").
 	Hello    protocol.Hello
 	Handlers map[string]Handler
 	// HeartbeatInterval is the hello period (InpHeartbeatMs). 0 sends no
@@ -141,6 +144,9 @@ func (f *NATSFakeEA) PublishHello() error {
 	h := f.Hello
 	f.mu.Unlock()
 	h.Token = ""
+	if h.HeartbeatMs == 0 {
+		h.HeartbeatMs = int(f.HeartbeatInterval / time.Millisecond)
+	}
 	b, err := json.Marshal(h)
 	if err != nil {
 		return err
