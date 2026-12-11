@@ -15,7 +15,8 @@ source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capab
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../../../scripts/goldrec-e2e.sh"
 wizard="$here/testdata/journal-ftmo-wizard.txt"
-defs=$(sed -n '/^# Live-login phase timings/,/^# collect:/p; /^# wait_until DEADLINE/,/^wait_for()/p; /^# login_failure SERVER/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
+lib="$(dirname "$script")/lib/live.sh" # sourced by the script: SERVERS_DAT_HINT, login_failure
+defs=$(cat "$lib"; sed -n '/^# Live-login phase timings/,/^# collect:/p; /^# wait_until DEADLINE/,/^wait_for()/p; /^# run_events:/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
 for f in wait_until mark_started phase record_timings live_fail login_failure ensure_live live_note; do
   [[ "$defs" == *"$f()"* ]] || { echo "FAIL: $f not found in $script"; exit 1; }
 done

@@ -12,8 +12,9 @@ set -u
 source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../../../scripts/goldrec-e2e.sh"
-defs=$(grep -E '^lines\(\)' "$script"
-  sed -n '/^# Live-login phase timings/,/^# collect:/p; /^have_ticks()/,/^# Echo the terminal/p; /^# login_failure SERVER/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
+lib="$(dirname "$script")/lib/live.sh" # sourced by the script: SERVERS_DAT_HINT, login_failure
+defs=$(cat "$lib"; grep -E '^lines\(\)' "$script"
+  sed -n '/^# Live-login phase timings/,/^# collect:/p; /^have_ticks()/,/^# Echo the terminal/p; /^# run_events:/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
 for f in lines count have_ticks connects conn_connected goldrec_check live_check account_holds ensure_live; do
   [[ "$defs" == *"$f()"* ]] || { echo "FAIL: $f not found in $script"; exit 1; }
 done

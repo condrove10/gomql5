@@ -29,6 +29,7 @@ LOGIN=LOGIN-VALUE-77 PW=PASSWORD-VALUE-77 SRV=SERVERNAME-VALUE-77
 
 mkdir -p "$T/bin" "$T/bin-timeout" "$tree/scripts" "$tree/docker/mt5" "$tree/mql5/Experts/GoBridge"
 cp "$script" "$tree/scripts/goldrec-e2e.sh"
+mkdir -p "$tree/scripts/lib" && cp "$root/scripts/lib/live.sh" "$tree/scripts/lib/live.sh" # the script sources it
 echo 'ea source' >"$tree/mql5/Experts/GoBridge/GoBridge.mq5"
 echo 'lib' >"$tree/docker/mt5/lib.sh"
 echo 'entrypoint' >"$tree/docker/mt5/entrypoint.sh"
@@ -270,6 +271,6 @@ for pair in 'COPY mql5/ /opt/gobridge/mql5/|/opt/gobridge/mql5' \
   'COPY docker/mt5/lib.sh /usr/local/lib/gomql5/lib.sh|/usr/local/lib/gomql5/lib.sh' \
   'COPY docker/mt5/entrypoint.sh docker/mt5/allow-host.sh /usr/local/bin/|/usr/local/bin/entrypoint.sh'; do
   has "Dockerfile: ${pair%%|*}" "$(cat "$root/docker/mt5/Dockerfile")" "${pair%%|*}"
-  has "script reads: ${pair##*|}" "$(grep -F 'docker run --rm --entrypoint sh' "$script")" "${pair##*|}"
+  has "script reads: ${pair##*|}" "$(grep -F 'docker run --rm --entrypoint sh' "$script" "$root/scripts/lib/live.sh")" "${pair##*|}"
 done
 exit $fail
