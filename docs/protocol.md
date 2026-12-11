@@ -114,7 +114,13 @@ framing and the routing change.
   one subject token: letters, digits, `-` and `_`.
 * **Payload size.** One message holds one JSON object. nats-server's default
   `max_payload` is 1 MB; the bundled config raises it to 32 MiB to match
-  `MAX_FRAME`. A larger response fails like an oversized frame.
+  `MAX_FRAME`. Over `max_payload`, the publishing client refuses the
+  message before it reaches the server: a request fails at once on the Go
+  side (`nats.ErrMaxPayload`); an event is dropped by the EA and logged; a
+  response is replaced by an error response with code `-1` and message
+  `response too large: …`, so the call fails at once. This differs from
+  direct mode, where the EA refuses an oversized frame and the call times
+  out.
 
 | Subject | Direction | Payload |
 |---|---|---|
