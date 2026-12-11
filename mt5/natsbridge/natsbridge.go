@@ -16,10 +16,14 @@
 // Terminal with mt5.ErrClosed before the new one is offered to Accept (renew
 // tick subscriptions on it, as after a reconnect in direct mode). A Terminal
 // also closes with mt5.ErrClosed when its hellos stop for HeartbeatTimeout,
-// when the EA says bye, and when a request finds no subscriber on the node's
-// rpc subject (NATS "no responders"). A node whose event subject the NATS
-// server refuses to the Go user is not offered: its Terminal is closed with
-// that error.
+// when a ping fails (mt5.Config.PingInterval; the close error also wraps the
+// ping's own error), when the EA says bye, and when a request finds no
+// subscriber on the node's rpc subject (NATS "no responders"). A node whose
+// event subject the NATS server refuses to the Go user is not offered: its
+// Terminal is closed with that error. When the *nats.Conn closes for good
+// (the caller closes it, or its reconnect attempts run out), the Server shuts
+// down: every Terminal closes with mt5.ErrClosed and Accept returns an error
+// matching both mt5.ErrServerClosed and nats.ErrConnectionClosed.
 package natsbridge
 
 import (
@@ -76,8 +80,12 @@ type Server struct {
 	log  *slog.Logger
 	subs []*nats.Subscription
 
+	status  chan nats.Status // nc.StatusChanged(nats.CLOSED); removed by Close
+	watched chan struct{}    // closed when watch returns
+
 	mu     sync.Mutex
 	closed bool
+	err    error             // what Accept returns once closed
 	nodes  map[string]*peer  // current session per node
 	bye    map[string]string // node -> last session that said bye
 	queue  []*mt5.Terminal   // created, not yet accepted
@@ -89,7 +97,9 @@ type Server struct {
 // gomql5.discover, so EAs that are already running announce themselves at
 // once. It fails with an error wrapping nats.ErrPermissionViolation when the
 // NATS server refuses either subscription. The caller keeps ownership of nc:
-// Server.Close does not close it.
+// Server.Close does not close it. The Server watches nc for nats.CLOSED with
+// its own status listener (the caller's ClosedHandler is left alone) and
+// shuts down when nc closes for good.
 func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	if nc == nil {
 		return nil, errors.New("natsbridge: nil *nats.Conn")
@@ -103,36 +113,60 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	}
 	s := &Server{
 		nc: nc, cfg: cfg, log: log,
-		nodes:  make(map[string]*peer),
-		bye:    make(map[string]string),
-		notify: make(chan struct{}, 1),
-		done:   make(chan struct{}),
+		nodes:   make(map[string]*peer),
+		bye:     make(map[string]string),
+		notify:  make(chan struct{}, 1),
+		done:    make(chan struct{}),
+		watched: make(chan struct{}),
+		err:     mt5.ErrServerClosed,
+	}
+	// Registered before the first Subscribe: if nc closes after that, the
+	// CLOSED event waits in the channel's buffer for watch. If nc is already
+	// closed, Subscribe fails. This order is reviewed, not tested: a close
+	// that lands between Subscribe and the end of NewServer cannot be timed
+	// from outside, and registering later would leave Accept and idle
+	// Terminals waiting after such a close. Keep it first.
+	s.status = nc.StatusChanged(nats.CLOSED)
+	fail := func(err error) (*Server, error) {
+		nc.RemoveStatusListener(s.status)
+		s.unsubscribe()
+		return nil, err
 	}
 	prev := nc.LastError()
 	for subj, h := range map[string]nats.MsgHandler{SubjectHello: s.onHello, SubjectBye: s.onBye} {
 		sub, err := nc.Subscribe(subj, h)
 		if err != nil {
-			s.unsubscribe()
-			return nil, fmt.Errorf("natsbridge: subscribe %s: %w", subj, err)
+			return fail(fmt.Errorf("natsbridge: subscribe %s: %w", subj, err))
 		}
 		s.subs = append(s.subs, sub)
 	}
 	// The subscriptions must be in place on the server before EAs answer.
 	if err := nc.Flush(); err != nil {
-		s.unsubscribe()
-		return nil, fmt.Errorf("natsbridge: flush: %w", err)
+		return fail(fmt.Errorf("natsbridge: flush: %w", err))
 	}
 	for _, subj := range []string{SubjectHello, SubjectBye} {
 		if err := subDenied(nc, prev, subj); err != nil {
-			s.unsubscribe()
-			return nil, fmt.Errorf("natsbridge: subscribe %s: %w", subj, err)
+			return fail(fmt.Errorf("natsbridge: subscribe %s: %w", subj, err))
 		}
 	}
 	if err := s.Discover(); err != nil {
-		s.unsubscribe()
-		return nil, err
+		return fail(err)
 	}
+	go s.watch()
 	return s, nil
+}
+
+// watch shuts the Server down when nc reports CLOSED. It returns without
+// doing so when Close removes the listener, which closes s.status.
+func (s *Server) watch() {
+	defer close(s.watched)
+	for st := range s.status {
+		if st == nats.CLOSED {
+			s.log.Warn("natsbridge: NATS connection closed; closing the Server")
+			s.shutdown(fmt.Errorf("%w: %w", mt5.ErrServerClosed, nats.ErrConnectionClosed))
+			return
+		}
+	}
 }
 
 // Discover publishes gomql5.discover; every connected EA replies with its
@@ -161,15 +195,15 @@ func (s *Server) Accept(ctx context.Context) (*mt5.Terminal, error) {
 			s.mu.Unlock()
 			return t, nil
 		}
-		closed := s.closed
+		closed, err := s.closed, s.err
 		s.mu.Unlock()
 		if closed {
-			return nil, mt5.ErrServerClosed
+			return nil, err
 		}
 		select {
 		case <-s.notify:
 		case <-s.done:
-			return nil, mt5.ErrServerClosed
+			continue // s.closed is set: return s.err
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -179,14 +213,26 @@ func (s *Server) Accept(ctx context.Context) (*mt5.Terminal, error) {
 // Close stops accepting and closes every Terminal the Server created, accepted
 // or not, with mt5.ErrClosed: their liveness tracking ends with the Server.
 // (mt5.Server.Close leaves accepted Terminals open; a direct connection
-// detects a dead peer by itself, a NATS Terminal cannot.)
+// detects a dead peer by itself, a NATS Terminal cannot.) It removes the
+// Server's status listener from nc and leaves nc open. After nc has closed,
+// Close only does that and returns nil.
 func (s *Server) Close() error {
+	s.nc.RemoveStatusListener(s.status)
+	<-s.watched
+	return s.shutdown(mt5.ErrServerClosed)
+}
+
+// shutdown marks the Server closed with acceptErr as Accept's error,
+// unsubscribes and closes every Terminal with mt5.ErrClosed. Only the first
+// call does anything.
+func (s *Server) shutdown(acceptErr error) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
+	s.err = acceptErr
 	peers := make([]*peer, 0, len(s.nodes))
 	for _, p := range s.nodes {
 		peers = append(peers, p)

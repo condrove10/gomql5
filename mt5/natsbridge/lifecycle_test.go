@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -769,9 +770,11 @@ func TestSlowConsumerShippedMaxPending(t *testing.T) {
 //     pending requests with ErrConnectionClosed, which RoundTrip maps), and
 //     its Terminal closes with ErrClosed, long before HeartbeatTimeout;
 //   - a new call on another Terminal does the same;
+//   - Accept returns an error matching mt5.ErrServerClosed and
+//     nats.ErrConnectionClosed (the Server watches nc for CLOSED);
 //   - Server.Close afterwards returns nil promptly, and nothing leaks.
 //
-// TestAcceptReturnsWhenConnCloses is what does not happen today.
+// TestAcceptReturnsWhenConnCloses covers the idle Terminal and a waiting Accept.
 func TestConnClosedUnderServer(t *testing.T) {
 	cases := []struct {
 		name string
@@ -851,6 +854,13 @@ func TestConnClosedUnderServer(t *testing.T) {
 			}
 			waitDone(t, termB, 5*time.Second)
 
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, err = srv.Accept(ctx)
+			cancel()
+			if !errors.Is(err, mt5.ErrServerClosed) || !errors.Is(err, nats.ErrConnectionClosed) {
+				t.Fatalf("Accept after the connection closed: err = %v, want ErrServerClosed and nats.ErrConnectionClosed", err)
+			}
+
 			within(t, 5*time.Second, "Server.Close after the connection closed", func() {
 				if err := srv.Close(); err != nil {
 					t.Errorf("Server.Close: %v", err)
@@ -865,19 +875,14 @@ func TestConnClosedUnderServer(t *testing.T) {
 	}
 }
 
-// When the Go side's *nats.Conn closes for good, nothing tells the Server:
-// Accept keeps waiting for its context (a supervisor loop never learns that
-// it must reconnect), and a Terminal with no call in flight stays open until
-// HeartbeatTimeout (6 s by default), although no request can reach its EA
-// any more. The package doc only says the caller owns nc.
-//
-// Product gap, not fixed here: Accept should return (mt5.ErrServerClosed, or
-// an error wrapping nats.ErrConnectionClosed; that choice is open) and idle
-// Terminals should close with ErrClosed. nats.Conn.StatusChanged(nats.CLOSED)
-// lets the Server watch for it without taking over the caller's
-// ClosedHandler. Remove the skip with the fix.
+// When the Go side's *nats.Conn closes for good, the Server shuts down: an
+// Accept that is waiting returns an error matching mt5.ErrServerClosed and
+// nats.ErrConnectionClosed (a supervisor loop learns that it must reconnect),
+// later Accepts return the same, and a Terminal with no call in flight closes
+// with ErrClosed at once instead of at HeartbeatTimeout or the next ping (both
+// set to a minute here). The Server watches nc through its own
+// StatusChanged(nats.CLOSED) listener, not the caller's ClosedHandler.
 func TestAcceptReturnsWhenConnCloses(t *testing.T) {
-	t.Skip("product gap: Accept and idle Terminals do not notice the Go *nats.Conn closing; see the comment")
 	url := runNATS(t, 0)
 	goNC, err := nats.Connect(url)
 	if err != nil {
@@ -914,8 +919,108 @@ func TestAcceptReturnsWhenConnCloses(t *testing.T) {
 		if errors.Is(err, context.DeadlineExceeded) || strings.HasPrefix(err.Error(), "Accept returned") {
 			t.Fatalf("Accept after the connection closed: %v", err)
 		}
+		if !errors.Is(err, mt5.ErrServerClosed) || !errors.Is(err, nats.ErrConnectionClosed) {
+			t.Fatalf("Accept after the connection closed: err = %v, want ErrServerClosed and nats.ErrConnectionClosed", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Accept still waiting 5s after the Go connection closed for good")
 	}
 	waitDone(t, term, 5*time.Second)
+	if !errors.Is(term.Err(), mt5.ErrClosed) {
+		t.Fatalf("idle Terminal after the connection closed: Err = %v, want ErrClosed", term.Err())
+	}
+	if _, err := srv.Accept(context.Background()); !errors.Is(err, mt5.ErrServerClosed) || !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatalf("second Accept after the connection closed: err = %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Server.Close after the connection closed: %v", err)
+	}
+}
+
+// closedListeners returns how many status listeners nc holds for
+// nats.CLOSED. nats.go has no API for this, so it reads the unexported field
+// Conn.statListeners (map[Status]map[chan Status]struct{} in nats.go v1.56.0)
+// by reflection, read-only and without nc.mu: call it only while no other
+// goroutine registers or removes a listener on nc. If a nats.go upgrade
+// renames or retypes the field, the test fails here instead of passing
+// without checking.
+func closedListeners(t *testing.T, nc *nats.Conn) int {
+	t.Helper()
+	f := reflect.ValueOf(nc).Elem().FieldByName("statListeners")
+	if !f.IsValid() || f.Kind() != reflect.Map || f.Type().Key() != reflect.TypeOf(nats.CLOSED) {
+		t.Fatal("nats.Conn has no statListeners map keyed by nats.Status; nats.go changed, update closedListeners")
+	}
+	m := f.MapIndex(reflect.ValueOf(nats.CLOSED))
+	if !m.IsValid() {
+		return 0
+	}
+	if m.Kind() != reflect.Map {
+		t.Fatalf("nats.Conn.statListeners[CLOSED] is a %s, want a map; update closedListeners", m.Kind())
+	}
+	return m.Len()
+}
+
+// Server.Close removes the Server's status listener from nc and stops the
+// goroutine that reads it, while nc stays open (the caller owns it). A
+// listener left behind would keep the goroutine, and the Server, alive for
+// as long as nc lives; a channel closed without RemoveStatusListener ends the
+// goroutine but stays in nc's listener map, one stale entry per Server made
+// on a long-lived nc. leakCheck catches the first, the listener count the
+// second.
+func TestServerCloseStopsWatchingConn(t *testing.T) {
+	url := runNATS(t, 0)
+	goNC, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(goNC.Close)
+	checkLeaks := leakCheck(t)
+	n0 := closedListeners(t, goNC)
+	srv, err := natsbridge.NewServer(goNC, natsbridge.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := closedListeners(t, goNC); n != n0+1 {
+		t.Fatalf("CLOSED listeners %d -> %d after NewServer, want one more", n0, n)
+	}
+	within(t, 5*time.Second, "Server.Close with the status listener registered", func() {
+		if err := srv.Close(); err != nil {
+			t.Errorf("Server.Close: %v", err)
+		}
+	})
+	checkLeaks()
+	if n := closedListeners(t, goNC); n != n0 {
+		t.Fatalf("CLOSED listeners %d -> %d after Server.Close, want the listener removed", n0, n)
+	}
+	if goNC.IsClosed() {
+		t.Fatal("Server.Close closed the caller's *nats.Conn")
+	}
+	if _, err := srv.Accept(context.Background()); err != mt5.ErrServerClosed {
+		t.Fatalf("Accept after Close: err = %v, want exactly mt5.ErrServerClosed", err)
+	}
+}
+
+// A NewServer that fails leaves no status listener on the caller's nc: the
+// caller keeps nc, so a listener left behind would stay registered for nc's
+// lifetime with no Server to read it. A closed nc makes the first Subscribe
+// fail (TestSubscribePermissionDenied covers the later error paths).
+func TestNewServerFailureRemovesStatusListener(t *testing.T) {
+	url := runNATS(t, 0)
+	goNC, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goNC.Close()
+	n0 := closedListeners(t, goNC)
+	srv, err := natsbridge.NewServer(goNC, natsbridge.Config{})
+	if err == nil {
+		srv.Close()
+		t.Fatal("NewServer on a closed *nats.Conn succeeded")
+	}
+	if !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatalf("NewServer on a closed *nats.Conn: err = %v, want nats.ErrConnectionClosed", err)
+	}
+	if n := closedListeners(t, goNC); n != n0 {
+		t.Fatalf("CLOSED listeners %d -> %d after a failed NewServer, want unchanged", n0, n)
+	}
 }

@@ -397,15 +397,11 @@ func TestNATSRestartSameSessionRecovers(t *testing.T) {
 }
 
 // An outage longer than PingInterval, with a heartbeat timeout far beyond
-// it. docs/protocol.md ("NATS transport", Lifecycle) names only ErrClosed
-// closures for a NATS Terminal, while mt5.Config documents that a missed ping
-// closes a Terminal, and pingLoop then closes it with "mt5: heartbeat failed:
-// ...", which is not ErrClosed. Either the ping must not close a NATS Terminal
-// (liveness comes from hellos) or that close must wrap ErrClosed; which one is
-// a design decision, so the test is skipped until it is made. It accepts both
-// outcomes: the Terminal stays open, or it closes with ErrClosed.
+// it. A missed ping closes the Terminal (mt5.Config.PingInterval), and the
+// lifecycle in docs/protocol.md names only ErrClosed closures for a NATS
+// Terminal, so that close must match mt5.ErrClosed. pingLoop wraps the ping's
+// own error (here the call deadline) under ErrClosed.
 func TestNATSOutageLongerThanPingInterval(t *testing.T) {
-	t.Skip("Class B divergence, unresolved: pingLoop closes a NATS Terminal during an outage with a non-ErrClosed error (see the comment)")
 	const ping = 50 * time.Millisecond
 	ns := startNATS(t, localOpts(-1))
 	url := ns.ClientURL()
@@ -441,12 +437,14 @@ func TestNATSOutageLongerThanPingInterval(t *testing.T) {
 		_, _ = term.Ping(ctx)
 		cancel()
 	}
-	select {
-	case <-term.Done():
-		if !errors.Is(term.Err(), mt5.ErrClosed) {
-			t.Fatalf("Terminal closed during the outage with %v; the NATS lifecycle names only ErrClosed", term.Err())
-		}
-	default:
+	// pingLoop must have failed the Terminal by now; wait for it (bounded)
+	// rather than poll, so the check cannot pass before the close happens.
+	waitDone(t, term, 5*time.Second)
+	if !errors.Is(term.Err(), mt5.ErrClosed) {
+		t.Fatalf("Terminal closed during the outage with %v; the NATS lifecycle names only ErrClosed", term.Err())
+	}
+	if !errors.Is(term.Err(), context.DeadlineExceeded) {
+		t.Fatalf("heartbeat close %v does not wrap the ping error", term.Err())
 	}
 }
 
@@ -1507,7 +1505,9 @@ func TestSubscribePermissionDenied(t *testing.T) {
 	}
 
 	for user, subj := range map[string]string{"nohello": natsbridge.SubjectHello, "nobye": natsbridge.SubjectBye} {
-		srv, err := natsbridge.NewServer(conn(user, "go"), natsbridge.Config{})
+		nc := conn(user, "go")
+		n0 := closedListeners(t, nc)
+		srv, err := natsbridge.NewServer(nc, natsbridge.Config{})
 		if err == nil {
 			srv.Close()
 			t.Fatalf("%s: NewServer succeeded although the subscription to %s is refused", user, subj)
@@ -1518,6 +1518,10 @@ func TestSubscribePermissionDenied(t *testing.T) {
 		if !errors.Is(err, nats.ErrPermissionViolation) || !strings.Contains(err.Error(), `"`+subj+`"`) ||
 			!strings.HasPrefix(err.Error(), "natsbridge: subscribe "+subj+": ") {
 			t.Fatalf("%s: NewServer err = %v, want \"natsbridge: subscribe %s: \" and nats.ErrPermissionViolation for %q", user, err, subj, subj)
+		}
+		// The failed NewServer leaves no status listener on the caller's nc.
+		if n := closedListeners(t, nc); n != n0 {
+			t.Fatalf("%s: CLOSED listeners %d -> %d after a failed NewServer, want unchanged", user, n0, n)
 		}
 	}
 
