@@ -353,6 +353,9 @@ func TestHeartbeatClosesDeadPeer(t *testing.T) {
 		if !errors.Is(term.Err(), mt5.ErrClosed) {
 			t.Fatalf("heartbeat close %v does not match ErrClosed", term.Err())
 		}
+		if !errors.Is(term.Err(), context.DeadlineExceeded) {
+			t.Fatalf("heartbeat close %v does not wrap the ping error", term.Err())
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("dead peer not detected")
 	}

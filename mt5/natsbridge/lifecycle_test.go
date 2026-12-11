@@ -952,9 +952,11 @@ func TestServerCloseStopsWatchingConn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := srv.Close(); err != nil {
-		t.Fatal(err)
-	}
+	within(t, 5*time.Second, "Server.Close with the status listener registered", func() {
+		if err := srv.Close(); err != nil {
+			t.Errorf("Server.Close: %v", err)
+		}
+	})
 	checkLeaks()
 	if goNC.IsClosed() {
 		t.Fatal("Server.Close closed the caller's *nats.Conn")

@@ -443,6 +443,9 @@ func TestNATSOutageLongerThanPingInterval(t *testing.T) {
 	if !errors.Is(term.Err(), mt5.ErrClosed) {
 		t.Fatalf("Terminal closed during the outage with %v; the NATS lifecycle names only ErrClosed", term.Err())
 	}
+	if !errors.Is(term.Err(), context.DeadlineExceeded) {
+		t.Fatalf("heartbeat close %v does not wrap the ping error", term.Err())
+	}
 }
 
 // The NATS server restarts and the EA comes back on a new NATS connection,
