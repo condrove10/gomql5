@@ -40,6 +40,10 @@ type config struct {
 	LargeTimeout  time.Duration // one copy_rates_from_pos round trip
 	LargeWait     time.Duration // until the terminal has LargeMinBytes of history
 	LargeRetry    time.Duration // between attempts while the result is short
+	// LargeRefused: the EA's MAX_FRAME (direct) or the server's max_payload
+	// (nats) is below the response on purpose, so large passes only on the
+	// EA's "response too large: " error within LargeTimeout.
+	LargeRefused bool
 
 	ReconnectWait time.Duration // old terminal closed, new session accepted
 	QuietHellos   int           // new-session hellos that must pass without a tick
@@ -193,11 +197,18 @@ func (p *probe) tickAfterSubscribe(ctx context.Context, term *mt5.Terminal, chec
 	}
 }
 
+// tooLarge prefixes the EA's E_FAIL message for a response over MAX_FRAME
+// (direct) or max_payload (nats): docs/protocol.md.
+const tooLarge = "response too large: "
+
 // large asks for LargeCount M1 bars and needs a result of at least
 // LargeMinBytes within LargeTimeout, decoded into strictly increasing bars,
 // then a ping on the same terminal. While the EA answers with less (history
 // still loading) it asks again until LargeWait. A request that times out is
 // not retried: a response builder that grows quadratically shows up as one.
+// With LargeRefused the EA's "response too large: " error is the pass (an EA
+// that drops the response instead fails on the timeout) and a result of
+// LargeMinBytes the failure.
 func (p *probe) large(ctx context.Context, term *mt5.Terminal) error {
 	const check = "large"
 	params := map[string]any{"symbol": p.cfg.Symbol, "timeframe": int(mt5.TimeframeM1),
@@ -214,6 +225,9 @@ func (p *probe) large(ctx context.Context, term *mt5.Terminal) error {
 		cancel()
 		var perr *protocol.Error
 		switch {
+		case err == nil && len(raw) >= p.cfg.LargeMinBytes && p.cfg.LargeRefused:
+			return failf(check, "copy_rates_from_pos %s M1 count=%d: a %d byte result, want the EA's %q error (-large-refused)",
+				p.cfg.Symbol, p.cfg.LargeCount, len(raw), tooLarge)
 		case err == nil && len(raw) >= p.cfg.LargeMinBytes:
 			var rates []mt5.Rate
 			if err := json.Unmarshal(raw, &rates); err != nil {
@@ -235,6 +249,16 @@ func (p *probe) large(ctx context.Context, term *mt5.Terminal) error {
 			return nil
 		case err == nil:
 			err = fmt.Errorf("result only %d bytes, want >= %d", len(raw), p.cfg.LargeMinBytes)
+		case p.cfg.LargeRefused && errors.As(err, &perr) && perr.Code == protocol.ErrCodeFail && strings.HasPrefix(perr.Message, tooLarge):
+			pctx, pcancel := context.WithTimeout(ctx, p.cfg.TickWait)
+			_, pingErr := term.Ping(pctx)
+			pcancel()
+			if pingErr != nil {
+				return failf(check, "ping after the refused response: %w", pingErr)
+			}
+			p.printf("large: ok refused %s M1 count=%d: %q in %.2fs (attempt %d); ping ok",
+				p.cfg.Symbol, p.cfg.LargeCount, perr.Message, took.Seconds(), attempt)
+			return nil
 		case errors.As(err, &perr) && !strings.Contains(perr.Message, "too large"):
 			// The EA answered (e.g. history not ready yet): ask again.
 		default:

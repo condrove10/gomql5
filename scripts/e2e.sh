@@ -89,6 +89,11 @@
 # E2E_MQL5=dir (host mode): mount this mql5/ tree over the image's
 #   /opt/gobridge/mql5, so the terminal compiles that EA at start (test an EA
 #   change, or inject a fault, without rebuilding the image).
+# E2E_LARGE_REFUSED=1 (with --check large): the EA's MAX_FRAME (direct, e.g.
+#   lowered in an E2E_MQL5 tree) or the nats server's max_payload is below the
+#   large response on purpose. large then passes only when the call fails
+#   within 30s with the EA's "response too large: " error, followed by a ping
+#   (tools/e2eprobe -large-refused); an EA that drops the response fails.
 #
 # Exit 0 = a tick (and every --check) over every transport; 1 = failure (reasons printed, evidence
 # in --out); 2 = bad usage.
@@ -174,6 +179,11 @@ if [ -n "${E2E_MQL5:-}" ]; then
   [ -f "$E2E_MQL5/Experts/GoBridge/GoBridge.mq5" ] || usage_err "E2E_MQL5=$E2E_MQL5: no Experts/GoBridge/GoBridge.mq5"
   MQL5_MOUNT=(-v "$(cd "$E2E_MQL5" && pwd):/opt/gobridge/mql5:ro")
 fi
+case ${E2E_LARGE_REFUSED:-} in
+  "" | 0) ;;
+  1) [ $LARGE = 1 ] || usage_err "E2E_LARGE_REFUSED=1 needs --check large" ;;
+  *) usage_err "E2E_LARGE_REFUSED='$E2E_LARGE_REFUSED': want 0 or 1" ;;
+esac
 if [ -z "$TIMEOUT" ]; then TIMEOUT=300; [ $PROBE = 0 ] || TIMEOUT=600; fi
 
 TS=$(date +%Y%m%d-%H%M%S)
@@ -269,6 +279,7 @@ app_cmd() {
     [ $RECONNECT = 0 ] || c="${c:+$c,}reconnect"
   fi
   APP=("$OUT/e2eprobe") APP_ARGS=(-tick-wait 60s -checks "$c")
+  [ "${E2E_LARGE_REFUSED:-}" != 1 ] || APP_ARGS+=(-large-refused)
 }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]; }
 

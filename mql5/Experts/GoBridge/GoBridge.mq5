@@ -218,10 +218,19 @@ void Disconnect(const string why)
 
 bool SendFrame(const string json)
   {
+   int n=0;
+   return SendFrameN(json,n);
+  }
+
+// SendFrame that also gives the frame's size in bytes: n>MAX_FRAME when the
+// frame was refused for its size (0 when there is no connection).
+bool SendFrameN(const string json,int &n)
+  {
+   n=0;
    if(g_sock==INVALID_HANDLE)
       return false;
    uchar body[];
-   int n=StringToCharArray(json,body,0,WHOLE_ARRAY,CP_UTF8);
+   n=StringToCharArray(json,body,0,WHOLE_ARRAY,CP_UTF8);
    if(n>0 && body[n-1]==0)
       n--; // drop the terminating zero StringToCharArray appends
    if(n<=0 || n>MAX_FRAME)
@@ -299,7 +308,12 @@ bool Pump()
 void HandleMessage(const string msg)
   {
    long id=0;
-   SendFrame(Respond(msg,id));
+   int n=0;
+   if(SendFrameN(Respond(msg,id),n) || n<=MAX_FRAME)
+      return;
+   // Too large for MAX_FRAME: answer with an error instead of leaving the
+   // call to time out (as NatsRpc does for max_payload).
+   SendFrame(ErrorJson(id,E_FAIL,StringFormat("response too large: %d bytes",n)));
   }
 
 // Runs one request and returns the response object (same for every transport).

@@ -81,6 +81,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&cfg.LargeTimeout, "large-timeout", 30*time.Second, "one large round trip (large)")
 	fs.DurationVar(&cfg.LargeWait, "large-wait", 2*time.Minute, "wait for enough history (large)")
 	fs.DurationVar(&cfg.LargeRetry, "large-retry", 2*time.Second, "between attempts while the result is short (large)")
+	fs.BoolVar(&cfg.LargeRefused, "large-refused", false, "the EA's MAX_FRAME (direct) or the server's max_payload (nats) is below the response on purpose: large passes only on the EA's \"response too large\" error within -large-timeout, then a ping (large)")
 	fs.DurationVar(&cfg.ReconnectWait, "reconnect-wait", 3*time.Minute, "wait for the old terminal to close and the new session (reconnect)")
 	fs.DurationVar(&cfg.DiscoverWithin, "discover-within", time.Second, "the discover reply must come this soon after a heartbeat hello; keep well under the EA's InpHeartbeatMs (clients, restart)")
 	fs.IntVar(&cfg.QuietHellos, "quiet-hellos", 3, "hellos that must pass without a tick (clients, restart, node, reconnect)")
@@ -110,6 +111,9 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 				return usage("-checks: unknown check %q (want large, clients, restart, node, reconnect)", c)
 			}
 		}
+	}
+	if cfg.LargeRefused && !cfg.Large {
+		return usage("-large-refused needs -checks large")
 	}
 	if cfg.Reconnect && (*transport != "nats" || *disrupt == "") {
 		return usage("-checks reconnect needs -transport nats and -disrupt")

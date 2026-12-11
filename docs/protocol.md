@@ -23,6 +23,10 @@ The protocol between a Go application (`mt5.Server`) and the GoBridge EA
 
 * `N` must be between 1 and 32 MiB (`protocol.DefaultMaxFrame`, `MAX_FRAME`
   in the EA). Either side drops the connection on a bad length.
+* The EA does not send a response over `MAX_FRAME`. It answers the call with
+  an error response instead, code `-1` and message `response too large: <n>
+  bytes` (`n` = the response's size), and keeps the connection, so the call
+  fails at once.
 * A stream that ends inside a frame is an error (`io.ErrUnexpectedEOF`), not
   a clean disconnect.
 
@@ -118,9 +122,9 @@ framing and the routing change.
   message before it reaches the server: a request fails at once on the Go
   side (`nats.ErrMaxPayload`); an event is dropped by the EA and logged; a
   response is replaced by an error response with code `-1` and message
-  `response too large: …`, so the call fails at once. This differs from
-  direct mode, where the EA refuses an oversized frame and the call times
-  out.
+  `response too large: …`, so the call fails at once. Direct mode does the
+  same over `MAX_FRAME` (see Framing), with the message `response too large:
+  <n> bytes`.
 
 | Subject | Direction | Payload |
 |---|---|---|

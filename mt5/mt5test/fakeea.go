@@ -4,6 +4,7 @@ package mt5test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"sync"
 
@@ -17,10 +18,21 @@ type Handler func(params map[string]any) (any, *protocol.Error)
 // NoReply is a sentinel error: the fake EA swallows the request (to test timeouts).
 var NoReply = &protocol.Error{Code: 0, Message: "no reply"}
 
+// DirectTooLarge is the format (bytes of the refused response) of the E_FAIL
+// message GoBridge.mq5 HandleMessage answers with when SendFrame refuses a
+// response over MAX_FRAME. mt5test's TestFakeEAMatchesMQL5Source pins it to
+// the EA source.
+const DirectTooLarge = "response too large: %d bytes"
+
 // FakeEA dials a mt5.Server and behaves like GoBridge.mq5.
 type FakeEA struct {
 	Hello    protocol.Hello
 	Handlers map[string]Handler
+	// MaxFrame is the largest response frame it sends, as MAX_FRAME in
+	// GoBridge.mq5 (0: protocol.DefaultMaxFrame). A larger response is
+	// replaced by an E_FAIL error with the message DirectTooLarge. Set it
+	// before Dial.
+	MaxFrame int
 
 	conn    net.Conn
 	writeMu sync.Mutex
@@ -99,12 +111,23 @@ func (f *FakeEA) serve() {
 		if err != nil {
 			return
 		}
-		out, reply, err := f.answer(b)
+		id, res, perr, err := f.dispatch(b)
 		if err != nil {
 			return
 		}
-		if !reply {
+		if perr == NoReply {
 			continue
+		}
+		out, err := response(id, res, perr)
+		if err != nil {
+			return
+		}
+		if n := len(out); n > f.maxFrame() {
+			// HandleMessage: SendFrame refused it; answer with an error.
+			out, err = response(id, nil, &protocol.Error{Code: protocol.ErrCodeFail, Message: fmt.Sprintf(DirectTooLarge, n)})
+			if err != nil {
+				return
+			}
 		}
 		if err := f.send(out); err != nil {
 			return
@@ -119,14 +142,26 @@ func (f *FakeEA) answer(b []byte) (out []byte, reply bool, err error) {
 	if err != nil || perr == NoReply {
 		return nil, false, err
 	}
+	out, err = response(id, res, perr)
+	return out, err == nil, err
+}
+
+// response is the EA's response object: result res, or the error perr.
+func response(id int64, res any, perr *protocol.Error) ([]byte, error) {
 	env := map[string]any{"type": protocol.TypeResponse, "id": uint64(id), "ok": perr == nil}
 	if perr != nil {
 		env["error"] = perr
 	} else {
 		env["result"] = res
 	}
-	out, err = json.Marshal(env)
-	return out, err == nil, err
+	return json.Marshal(env)
+}
+
+func (f *FakeEA) maxFrame() int {
+	if f.MaxFrame <= 0 {
+		return protocol.DefaultMaxFrame
+	}
+	return f.MaxFrame
 }
 
 // dispatch records one request and runs its handler: the request id, the
