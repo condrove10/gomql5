@@ -4,25 +4,40 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Build: N1-N7 merged (67d9430; check+shell PASS); tests T1-T4 running (wf_371fc187-cca) | ATTENDED | On | 2026-12-10 |
-| CODEX session-6 review: diff + claim parity | Done: R1-R7, nits, R5 option C, R6 option B on `main` (pushed, default branch); cleanup done | ATTENDED | Off | 2026-12-10 |
+| NATS bridge (EA ws/tcp + Go nats.go) | Build: T4 gap round 2 (uncommitted WIP, cut by usage limit) -> verify, challenge, merge T1-T4; then F1-F4, N8-N10 | ATTENDED | On | 2026-12-11 |
+| CODEX session-6 review: diff + claim parity | Done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
 ## Worktrees
 
 ```mermaid
 gitGraph
-  commit id: "536ec8f e2e/live-hardening (30 commits)"
-  commit id: "7a5057a CODEX + R1-R4"
-  commit id: "a76f66c R7 + nits"
-  commit id: "2b038e6 R5 + R6"
+  commit id: "d638bd2 main"
+  branch "feat/nats-bridge"
+  commit id: "67d9430 merge nats-go + nats-ea"
+  commit id: "f0d371d status"
+  branch "test/t1"
+  commit id: "c86377e T1"
+  checkout "feat/nats-bridge"
+  branch "test/t2"
+  commit id: "e071cb4 T2"
+  checkout "feat/nats-bridge"
+  branch "test/t3"
+  commit id: "41113d5 T3"
+  checkout "feat/nats-bridge"
+  branch "test/t4"
+  commit id: "10eb460 T4"
 ```
 
 | Worktree path | Branch | Task | Stage | Last commit | Next step | Tier |
 |---|---|---|---|---|---|---|
-| /home/condrove10/github/gomql5 | main (tracks origin/main; remote default) | - | Done | see `git log -1` | Next ROADMAP item | - |
-
-All other branches (local and on origin) had no commits outside `main` and were deleted on 2026-12-10; their worktrees were removed.
+| /home/condrove10/github/gomql5 | feat/nats-bridge (local only) | NATS bridge | Build | f0d371d tooling: status after merging Go and EA NATS sides | merge test/t1-t4 | top |
+| /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-1 | test/t1 | T1 | Challenge | c86377e client: NATS lifecycle gap tests and ErrClosed for calls cut by close | challenge | cheap+top |
+| /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-2 | test/t2 | T2 | Challenge | e071cb4 client: pin node isolation under the shipped nats.conf | challenge | cheap+top |
+| /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-3 | test/t3 | T3 | Challenge | 41113d5 ea: fakenats lifecycle scenarios for discover, bye, oversized events, a silent server and EA inputs | challenge | cheap+top |
+| /home/condrove10/github/gomql5/.claude/worktrees/t4 | test/t4 | T4 | Build (gap 2 WIP) | 10eb460 tooling: e2e.sh --check large,reconnect runs the compiled EA through a NATS restart and a 5 MB response | verify + commit gap-2 WIP | top |
+| /home/condrove10/github/gomql5-nats-go | feat/nats-go | N2-N4 | Merged | d4b2c59 examples: -transport nats and -nats-url for examples/basic | - | - |
+| /home/condrove10/github/gomql5-nats-ea | feat/nats-ea | N5-N7 | Merged | 9bc02aa ea: nats.conf and entrypoint presets for the NATS transport | - | - |
 
 ## Tasks
 
@@ -42,6 +57,12 @@ All other branches (local and on origin) had no commits outside `main` and were 
 | T2 | Wire-conformance fake EA in Go: raw RFC 6455 masked frames + raw NATS text (no nats.go), byte-for-byte what Ws.mqh/Nats.mqh send, against embedded server and `docker/nats/nats.conf` (ws listener, users, permissions, 32 MiB) | `mt5/mt5test` (new) | fails on a broken frame/permission | top | Approved |
 | T3 | Scripted fake NATS server (Go, TCP + WS) the REAL compiled EA connects to in the container: split frames, partial MSG, server PING, -ERR, close, ws upgrade refused -> nats-tcp fallback | `tools/fakenats` (new), `docker/mt5/test` | real EA log + assertions; each fault shown | top | Approved |
 | T4 | e2e: `scripts/e2e.sh --transport direct,nats-ws,nats-tcp` real terminal | `scripts/e2e.sh` | PASS line per transport | top | Approved |
+| T4g2 | Critic-2 gaps: EA node change at runtime, Go restart while EA runs, two Go clients on one EA (e2eprobe checks + modelEA) | `tools/e2eprobe` | fail-first per check; real e2e --check | top | WIP (uncommitted, 2026-12-11) |
+| M1 | Challenge (Haiku robustness + Opus coverage), fix, merge test/t1-t4 into feat/nats-bridge | 4 branches | make check, shell tests, e2e all transports | cheap+top | Planned |
+| F1 (2a) | Per-node NATS users: EA may only use `gomql5.<node>.*` | `docker/nats/nats.conf`, entrypoint presets, `docs/protocol.md`, TestWireNodeIsolation | isolation subtests fail first, then pass; e2e nats-ws/tcp | top | Planned |
+| F2 (2b) | Hello carries `heartbeat_ms`; Go timeout = 3 x heartbeat_ms | `GoBridge.mq5`, `protocol.Hello`, `natsbridge`, `mt5test`, `docs/protocol.md` | FakeEA 5000/10000 ms test fails first; e2e | top | Planned |
+| F3 (2c) | EA clears tick subscriptions on discover; one controlling client documented | `GoBridge.mq5` (discover handler), `docs/protocol.md`, e2eprobe restart/clients checks | modelEA + real e2e --check | top | Planned |
+| F4 (2d) | Direct mode: response > MAX_FRAME gets an error reply | `GoBridge.mq5` dispatch / SendFrame | e2e --check large (direct) fails first | top | Planned |
 | C1-C4 | Symbol retry, health poll, server_time, -check-live | `apps/goldrec/record/` | FakeEA tests, injected bugs | top, cheap (C3) | Done |
 | C5-C11, C16 | Live classifier, reasons, preflight, state promotion, title | `scripts/goldrec-e2e.sh` | Stub tests, injected bugs, real runs | top, cheap (C7, C10, C11) | Done |
 | C12-C14 | No silent skip, .env lint, state status | `scripts/session.sh`, `scripts/envlint.sh`, `Makefile` | Shell tests, injected bugs | cheap | Done |
@@ -88,6 +109,12 @@ All other branches (local and on origin) had no commits outside `main` and were 
 | 2026-12-10 | Recommended options: embedded nats-server in Go tests; core NATS ticks (JetStream later); node = InpNode, else login, else `default` | "go-ahead following recommended" | User |
 | 2026-12-10 | Test plan T1-T4 all; T2 in CI on embedded server; T3/T4 failures fixed in the same workflow and re-checked; ultracode on, ATTENDED | "go-ahead following up with recommended" | User |
 | 2026-12-10 | Own MIT WebSocket client in `mql5/Include/GoBridge`; fallback nats:// TCP; keep direct bridge; push main | Answers 1-4 | User |
+| 2026-12-11 | Resume scope (a): verify+commit T4 gap-2 WIP, challenge all branches, fix, merge test/t1-t4 into feat/nats-bridge, then N8-N10 | Answer 1 | User |
+| 2026-12-11 | Fix 2a per-node NATS users, 2b heartbeat_ms in hello, 2c clear subs on discover (fallback if impossible: EA challenges Go, drops streams after repeated misses), 2d direct-mode error reply | Answer 2 | User |
+| 2026-12-11 | Real terminal runs permitted (serialized, containers prefixed per test) | Answer 3 | User |
+| 2026-12-11 | Tiers: Haiku 5.5 (always effort high) for sweeps, gates, log reduction, robustness challenge, exact fixes, maps/status; Opus 5.5 high for design, MQL5/protocol, coverage challenge, critic, final review; Haiku step failing its check twice reruns on Opus | Answer 4 | User |
+| 2026-12-11 | Previous `gap:T4` failure = 5-hour usage limit, not a bug; no Fable escalation | Journal of wf_88cb416a-29b | Agent, reported |
+| 2026-12-11 | Removed stray `e2eprobe` build output; `/e2eprobe` ignored | Answer 5 | User |
 
 ## Assumptions
 
