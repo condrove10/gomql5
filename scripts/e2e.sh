@@ -375,15 +375,18 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
   fi
   docker network create "$NET" >/dev/null || { START_ERR="docker network create $NET failed"; return 1; }
   # One password variable per node (users.conf: NATS_EA_PASS_<node>, '-' as
-  # '_'), all the EA's; passed by name so no password is on a command line.
-  local n passenv=() passvars=()
-  for n in $NATS_NODES; do
-    passenv+=("NATS_EA_PASS_${n//-/_}=$eap") passvars+=(-e "NATS_EA_PASS_${n//-/_}")
-  done
-  env "${passenv[@]}" NATS_GO_PASS="$gop" docker run -d --name "$NATS_C" --network "$NET" -p "$pub" \
-    "${passvars[@]}" -e NATS_GO_PASS -v "$(pwd)/docker/nats/nats.conf:/etc/nats/nats.conf:ro" \
-    -v "$USERS_CONF:/etc/nats/users.conf:ro" \
-    "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null || { START_ERR="docker run $NATS_C failed"; return 1; }
+  # '_'), all the EA's. The subshell exports them with the shell builtin and
+  # docker takes them by name (-e NAME), so no password is in any command's argv.
+  local n passvars=()
+  for n in $NATS_NODES; do passvars+=(-e "NATS_EA_PASS_${n//-/_}"); done
+  (
+    for n in $NATS_NODES; do export "NATS_EA_PASS_${n//-/_}=$eap"; done
+    export NATS_GO_PASS="$gop"
+    docker run -d --name "$NATS_C" --network "$NET" -p "$pub" \
+      "${passvars[@]}" -e NATS_GO_PASS -v "$(pwd)/docker/nats/nats.conf:/etc/nats/nats.conf:ro" \
+      -v "$USERS_CONF:/etc/nats/users.conf:ro" \
+      "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null
+  ) || { START_ERR="docker run $NATS_C failed"; return 1; }
   deadline=$((SECONDS + 60))
   until docker logs "$NATS_C" 2>&1 | grep -q 'Server is ready'; do
     running "$NATS_C" || { START_ERR="nats server exited: $(docker logs "$NATS_C" 2>&1 | tail -1)"; return 1; }
