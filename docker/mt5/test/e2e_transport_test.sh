@@ -468,6 +468,14 @@ if expect_rc "$name" 0; then
   if ! has "$p" "-listen 127.0.0.1:7788 -tick-wait 60s -checks large -large-refused NATS_GO_USER="; then bad "$name" "probe: $p"
   else ok "$name"; fi
 fi
+# E2E_LARGE_REFUSED=0 is accepted (usage) and must not ask for the refusal.
+name="E2E_LARGE_REFUSED=0 does not pass -large-refused"
+e2e E2E_MQL5=mql5 E2E_LARGE_REFUSED=0 -- --transport direct --check large --id t4stub
+if expect_rc "$name" 0; then
+  p=$(grep '^probe ' "$tmp/fake/calls")
+  if has "$p" "-large-refused"; then bad "$name" "probe: $p"
+  else ok "$name"; fi
+fi
 for c in "1|tick|E2E_LARGE_REFUSED=1 needs --check large" "yes|large|E2E_LARGE_REFUSED='yes': want 0 or 1"; do
   IFS='|' read -r v chk want <<<"$c"
   name="E2E_LARGE_REFUSED=$v with --check $chk is a usage error"

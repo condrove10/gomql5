@@ -4,8 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -248,9 +249,15 @@ func TestOversizeResponseIsError(t *testing.T) {
 	if !errors.As(err, &pe) || pe.Code != protocol.ErrCodeFail {
 		t.Fatalf("over MAX_FRAME after %v: %v, want an E_FAIL error", took, err)
 	}
-	var n int
-	if _, serr := fmt.Sscanf(pe.Message, mt5test.DirectTooLarge, &n); serr != nil || n <= maxFrame || pe.Message != fmt.Sprintf(mt5test.DirectTooLarge, n) {
-		t.Fatalf("message %q, want %q with n > %d", pe.Message, mt5test.DirectTooLarge, maxFrame)
+	// Assert the literal wire shape, not the shared FakeEA format const: a
+	// change to that const must fail here as well as in the EA source pin.
+	m := regexp.MustCompile(`^response too large: ([0-9]+) bytes$`).FindStringSubmatch(pe.Message)
+	if m == nil {
+		t.Fatalf("message %q, want \"response too large: <n> bytes\"", pe.Message)
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= maxFrame {
+		t.Fatalf("message %q: n = %d (%v), want n > MAX_FRAME %d", pe.Message, n, err, maxFrame)
 	}
 	if took > timeout/10 {
 		t.Fatalf("error after %v, want well before RequestTimeout %v", took, timeout)
