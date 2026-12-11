@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Gate: T1-T4 merged and verified; plan F1-F6 awaiting approval | ATTENDED | On | 2026-12-11 |
+| NATS bridge (EA ws/tcp + Go nats.go) | Build: F1-F6 (approved) | ATTENDED | On | 2026-12-11 |
 | CODEX session-6 review: diff + claim parity | Done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
@@ -36,6 +36,10 @@ gitGraph
 | /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-2 | test/t2 | T2 | Merged | 3adb1e9 client: build wire EA replies and events from the EA source, test decoder limits | - | - |
 | /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-3 | test/t3 | T3 | Merged | ecb8309 ea: fakenats checks tested without a terminal, heartbeat hellos checked, usage errors before docker | - | - |
 | /home/condrove10/github/gomql5/.claude/worktrees/t4 | test/t4 | T4 | Merged | 0663e3e tooling: e2eprobe clients and restart time the discover reply against the heartbeat | - | - |
+| /home/condrove10/github/gomql5/.claude/worktrees/fix-f12 | fix/f12 | F1+F2 | Build | f2e0b0c tooling: status after merging T1-T4 and the F1-F6 plan | build | top |
+| /home/condrove10/github/gomql5/.claude/worktrees/fix-f3 | fix/f3 | F3 | Build | f2e0b0c tooling: status after merging T1-T4 and the F1-F6 plan | build | top |
+| /home/condrove10/github/gomql5/.claude/worktrees/fix-f4 | fix/f4 | F4 | Build | f2e0b0c tooling: status after merging T1-T4 and the F1-F6 plan | build | top |
+| /home/condrove10/github/gomql5/.claude/worktrees/fix-f56 | fix/f56 | F5+F6 | Build | f2e0b0c tooling: status after merging T1-T4 and the F1-F6 plan | build | top |
 | /home/condrove10/github/gomql5-nats-go | feat/nats-go | N2-N4 | Merged | d4b2c59 examples: -transport nats and -nats-url for examples/basic | - | - |
 | /home/condrove10/github/gomql5-nats-ea | feat/nats-ea | N5-N7 | Merged | 9bc02aa ea: nats.conf and entrypoint presets for the NATS transport | - | - |
 
@@ -63,8 +67,8 @@ gitGraph
 | F2 (2b) | Hello `heartbeat_ms` (int, optional); per-peer timeout = explicit Config.HeartbeatTimeout, else 3 x heartbeat_ms, else 6 s | `protocol.Hello`, `natsbridge` onHello/peer timer, `GoBridge.mq5` PublishHello, `mt5test`, fakenats, `docs/protocol.md` | unskip TestEAHeartbeatAboveDefaultTimeout (fails first); WireEA source parity; e2e | top (docs cheap) | Planned |
 | F3 (2c) | EA clears g_subs/g_sub_last on discover, then hello; docs: one controlling Go process, resubscribe after Accept | `GoBridge.mq5` discover branch, e2eprobe clients/restart pins + model rows, fakenats discover scenario, `docs/protocol.md` | model mResetOnDiscover becomes the correct row; real e2e --check restart,clients fail first on today's EA | top (pin flips cheap) | Planned |
 | F4 (2d) | Direct mode: oversize response -> ErrorJson(id,E_FAIL,"response too large") | `GoBridge.mq5` HandleMessage SendFrame, `docs/protocol.md`, `docs/TESTING.md` | e2e --check large direct fails fast (not 30 s); fails first on today's EA | top (docs cheap) | Planned |
-| F5 | Server watches nc CLOSED: Accept returns ErrServerClosed (wrapping nats.ErrConnectionClosed), live Terminals fail with ErrClosed | `natsbridge` NewServer/Accept | unskip TestAcceptReturnsWhenConnCloses (fails first) | top | Proposed (gate) |
-| F6 | Heartbeat-failed close wraps ErrClosed (`%w: %w`) | `mt5/server.go` pingLoop | unskip TestNATSOutageLongerThanPingInterval (fails first); direct tests unchanged | cheap (exact) | Proposed (gate) |
+| F5 | Server watches nc CLOSED: Accept returns ErrServerClosed (wrapping nats.ErrConnectionClosed), live Terminals fail with ErrClosed | `natsbridge` NewServer/Accept | unskip TestAcceptReturnsWhenConnCloses (fails first) | top | Approved |
+| F6 | Heartbeat-failed close wraps ErrClosed (`%w: %w`) | `mt5/server.go` pingLoop | unskip TestNATSOutageLongerThanPingInterval (fails first); direct tests unchanged | cheap (exact) | Approved |
 | R | Opus review of squashed diff F1-F6; full gate; maps (cheap) | feat/nats-bridge | make check, shell, e2e all, fakenats all | top + cheap | Planned |
 | N8-N10 | compose NATS service review, e2e transports (T4 covers), docs + maps | compose, README, docs, `.claude/maps` | anchors one hit | cheap | Planned |
 | C1-C4 | Symbol retry, health poll, server_time, -check-live | `apps/goldrec/record/` | FakeEA tests, injected bugs | top, cheap (C3) | Done |
@@ -119,6 +123,10 @@ gitGraph
 | 2026-12-11 | Tiers: Haiku 5.5 (always effort high) for sweeps, gates, log reduction, robustness challenge, exact fixes, maps/status; Opus 5.5 high for design, MQL5/protocol, coverage challenge, critic, final review; Haiku step failing its check twice reruns on Opus | Answer 4 | User |
 | 2026-12-11 | Previous `gap:T4` failure = 5-hour usage limit, not a bug; no Fable escalation | Journal of wf_88cb416a-29b | Agent, reported |
 | 2026-12-11 | Removed stray `e2eprobe` build output; `/e2eprobe` ignored | Answer 5 | User |
+| 2026-12-11 | F1 per-node users via nats-server permission templates if v2.15.3 supports them for config users (verify in source), else generated per-node user include | Answer 1 (a) | User |
+| 2026-12-11 | F1 moves hello/bye to `gomql5.hello.<node>` / `gomql5.bye.<node>`; older NATS EAs incompatible | Answer 2 | User |
+| 2026-12-11 | F5 and F6 added; build F1-F6 | Answer 3 | User |
+| 2026-12-11 | F1+F2 one branch (both change the hello), F3, F4, F5+F6 parallel worktrees under .claude/worktrees/fix-*; terminal steps serialized | Overlap in PublishHello/natsbridge hello | Agent, reported |
 
 ## Assumptions
 
