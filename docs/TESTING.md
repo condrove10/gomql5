@@ -313,7 +313,7 @@ The fake server checks what reaches the wire:
 | f | upgrade answered `400 Bad Request` | fall back to `nats://` within the same attempt (hello `transport=nats-tcp`) |
 | g | 3 pipelined requests plus one without a reply subject | send exactly one reply per reply subject, with the same id, and nothing for the 4th |
 | h | INFO `max_payload` below the size of a `terminal_info` reply | send an error reply that names `max_payload`, never an oversized `PUB` |
-| i | `{}` on `gomql5.discover`, sent right after a heartbeat hello, 3 times; then a tick subscription to `-symbol` (its first tick, and no tick for a repeated `subscribe_ticks`: the cached quote), a 4th discover, and `subscribe_ticks` again | publish its hello (same session) within a quarter of `InpHeartbeatMs`, not at the next heartbeat; clear the tick subscriptions before that hello (decision 2c): no tick between the 4th discover and the next heartbeat, and a tick at once for the renewed `subscribe_ticks` |
+| i | `{}` on `gomql5.discover`, sent right after a heartbeat hello, 3 times; then a tick subscription to `-symbol` (its first tick, and no tick for a repeated `subscribe_ticks`: the cached quote), a 4th discover, and `subscribe_ticks` again; last, in flight, a 5th discover and a `subscribe_ticks` in one write (a Go process subscribing right after `Accept`) | publish its hello (same session) within a quarter of `InpHeartbeatMs`, not at the next heartbeat; clear the tick subscriptions before that hello (decision 2c): no tick between the 4th discover and the next heartbeat, and a tick at once for the renewed `subscribe_ticks`; serve the in-flight pair in wire order: the request's OK reply and a tick (an EA that serves the request before the discover loses it to the clear) |
 | j | a tick subscription after an INFO that lowers `max_payload` below the tick event (but above the replies) | drop the event and log it, never publish it, keep the connection (ping answered, heartbeat resumes) |
 | k | the server goes silent: it keeps reading but answers nothing, not even PONG, and never closes | send a PING every `NATS_PING_MS` (20 s), drop the connection when the 4th is due with 3 unanswered (`NATS_MAX_PINGS_OUT`), reconnect with a new session |
 | y | the script re-initialises the EA (its chart's timeframe, `ui_ea_chart_timeframe`), 3 times | `y1`: `gomql5.bye {node, session}` on the session's connection, flushed, no second bye; `y2` (the server resets the connection on the bye and never answers the flush): the same bye again on a new connection named `gomql5-ea-<node>-bye`, with no SUB or hello; `y3` (session lost, the reconnect held before PONG): no bye at all |
@@ -344,7 +344,8 @@ in-process stand-in for the EA on short clocks, once as the EA behaves and
 once per injected fault (socket held after `-ERR`, tight or long backoff, one
 PING too many, slow PINGs, a new session per heartbeat, a slow or fast
 heartbeat, discover ignored, discover keeping or re-sending the old tick
-subscriptions, every `subscribe_ticks` sending a tick). Each fault must fail
+subscriptions, every `subscribe_ticks` sending a tick, a request received
+right behind a discover served before it). Each fault must fail
 with its own message.
 
 Then `fakenats checklog` reads the EA's Experts log (`MQL5/Logs`). Every

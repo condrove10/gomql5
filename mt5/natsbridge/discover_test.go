@@ -6,6 +6,9 @@ package natsbridge_test
 // pinned here, and the fakes that stand in for it are held to the same order.
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"sync"
@@ -14,8 +17,10 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/condrove10/gomql5/mt5"
 	"github.com/condrove10/gomql5/mt5/mt5test"
 	"github.com/condrove10/gomql5/mt5/natsbridge"
+	"github.com/condrove10/gomql5/protocol"
 )
 
 // The discover branch of NatsTimer calls NatsDiscover, which empties g_subs
@@ -125,4 +130,156 @@ func TestWireEAClearsBeforeDiscoverHello(t *testing.T) {
 			func() error { return ea.SendEvent("marker", true) })
 		noServerErrors(t, ea)
 	})
+}
+
+// subSet is the tick subscription set of a fake EA whose Handlers keep one,
+// as GoBridge.mq5 keeps g_subs: subscribe_ticks adds the symbol,
+// unsubscribe_ticks removes it ("" all), and OnDiscover empties it
+// (NatsDiscover), as the OnDiscover doc tells tests to do.
+type subSet struct {
+	mu sync.Mutex
+	m  map[string]bool
+}
+
+func (s *subSet) has(sym string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.m[sym]
+}
+
+func subsEA(node string) (*mt5test.NATSFakeEA, *subSet) {
+	ea := mt5test.NewNATS(node)
+	s := &subSet{m: map[string]bool{}}
+	sym := func(p map[string]any) string { v, _ := p["symbol"].(string); return v }
+	ea.Handlers["subscribe_ticks"] = func(p map[string]any) (any, *protocol.Error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.m[sym(p)] = true
+		return true, nil
+	}
+	ea.Handlers["unsubscribe_ticks"] = func(p map[string]any) (any, *protocol.Error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if sym(p) == "" {
+			clear(s.m)
+		} else {
+			delete(s.m, sym(p))
+		}
+		return true, nil
+	}
+	ea.OnDiscover = func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		clear(s.m)
+	}
+	return ea, s
+}
+
+// helloWaiter subscribes obs to node's hellos and returns a func that waits
+// for the next one.
+func helloWaiter(t *testing.T, obs *nats.Conn, node string) func(what string) {
+	t.Helper()
+	msgs := make(chan *nats.Msg, 64)
+	sub, err := obs.ChanSubscribe(natsbridge.SubjectHello, msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sub.Unsubscribe() })
+	if err := obs.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return func(what string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case m := <-msgs:
+				var h struct{ Node string }
+				if json.Unmarshal(m.Data, &h) == nil && h.Node == node {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("no hello of node %s within 5s: %s", node, what)
+			}
+		}
+	}
+}
+
+// The real app sequence on one connection: a discover (NewServer, or
+// Server.Discover), then subscribe_ticks right behind it. GoBridge.mq5 serves
+// both in wire order on its one thread (NatsTimer's Next loop), so the
+// discover's clear comes first and the subscription survives. NATSFakeEA must
+// do the same, or a test that clears its subscription state in OnDiscover
+// loses subscriptions the EA keeps.
+func TestNATSFakeEAServesDiscoverThenRPCInOrder(t *testing.T) {
+	for _, single := range []bool{false, true} {
+		t.Run(fmt.Sprintf("SingleThreaded=%v", single), func(t *testing.T) {
+			url := runNATS(t, 0)
+			ea, subs := subsEA(node) // no heartbeat: every hello after Connect answers a discover
+			ea.SingleThreaded = single
+			connectEA(t, url, ea)
+			waitHello := helloWaiter(t, dial(t, url), node)
+			srv := newServer(t, url, natsbridge.Config{HeartbeatTimeout: -1})
+			term := accept(t, srv)
+			waitHello("the reply to NewServer's discover")
+			const rounds = 200
+			lost := 0
+			for i := 0; i < rounds; i++ {
+				if err := srv.Discover(); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err := term.SubscribeTicks(ctx, "EURUSD")
+				cancel()
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitHello("the reply to Server.Discover") // OnDiscover has run
+				if !subs.has("EURUSD") {
+					lost++
+				}
+			}
+			if lost > 0 {
+				t.Fatalf("%d/%d subscribe_ticks sent right behind gomql5.discover on the same connection were answered OK and then lost to the discover's clear: the fake served them out of wire order (GoBridge.mq5 loses none)", lost, rounds)
+			}
+		})
+	}
+}
+
+// gomql5.discover is one subject for every EA, so a Go process that starts
+// (NewServer) clears the tick subscriptions of every node, not only of the
+// node it is interested in (docs/protocol.md, gomql5.discover row). The
+// subject carries no node; the EA side is pinned by TestEAWireMatchesContract
+// (SUBJ_DISCOVER == natsbridge.SubjectDiscover).
+func TestDiscoverClearsEveryNode(t *testing.T) {
+	url := runNATS(t, 0)
+	a, subsA := subsEA("nodeA")
+	b, subsB := subsEA("nodeB")
+	srv := newServer(t, url, natsbridge.Config{HeartbeatTimeout: -1}) // first: the connect hellos are accepted
+	connectEA(t, url, a)
+	connectEA(t, url, b)
+	terms := map[string]*mt5.Terminal{}
+	for len(terms) < 2 {
+		term := accept(t, srv)
+		terms[term.Hello().Node] = term
+	}
+	for _, n := range []string{"nodeA", "nodeB"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := terms[n].SubscribeTicks(ctx, "EURUSD")
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !subsA.has("EURUSD") || !subsB.has("EURUSD") {
+		t.Fatal("setup: both nodes should hold the subscription")
+	}
+	obs := dial(t, url)
+	waitA, waitB := helloWaiter(t, obs, "nodeA"), helloWaiter(t, obs, "nodeB")
+	newServer(t, url, natsbridge.Config{HeartbeatTimeout: -1}) // a second Go process, say for nodeB only
+	waitA("nodeA's reply to the second Go process's discover: the discover did not reach every node (docs/protocol.md)")
+	waitB("nodeB's reply to the second Go process's discover: the discover did not reach every node (docs/protocol.md)")
+	if subsA.has("EURUSD") || subsB.has("EURUSD") {
+		t.Fatalf("after a second Go process's discover: nodeA subscribed=%v nodeB subscribed=%v, want both cleared: gomql5.discover is one subject for every node (docs/protocol.md)", subsA.has("EURUSD"), subsB.has("EURUSD"))
+	}
 }

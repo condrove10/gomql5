@@ -13,7 +13,8 @@
 //	g  rpc with a reply subject gets exactly one reply with the same id
 //	h  tiny max_payload: error reply instead of an oversized PUB
 //	i  gomql5.discover gets a hello at once, off the heartbeat schedule, and
-//	   clears the tick subscriptions before it (no tick for an old one)
+//	   clears the tick subscriptions before it (no tick for an old one);
+//	   a subscribe_ticks right behind a discover is served after the clear
 //	j  an event over max_payload is dropped and logged; the connection stays up
 //	k  a server that goes silent (no PONG, no FIN or RST): the EA's own PINGs
 //	   find it dead and it reconnects

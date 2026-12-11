@@ -165,7 +165,12 @@ func scenarioI(ctx context.Context, r *runner) error {
 // a discover, no tick may come until the next heartbeat (an EA that kept the
 // subscription streams it on a moving quote, or re-sends it), and
 // subscribe_ticks must bring a tick at once (on the still quote, an EA that
-// kept it sends none).
+// kept it sends none). Last, in flight: a Go process subscribes right after
+// Accept, so its subscribe_ticks can reach the EA right behind its discover,
+// in one timer pass. Both go out in one write; the EA serves them in wire
+// order (NatsTimer's Next loop), so the clear comes first and the
+// subscription that follows must bring its tick. An EA that serves the
+// request first loses it to the clear.
 func (r *runner) discoverClears(ctx context.Context, s *natsfake.Session) error {
 	sym := fmt.Sprintf(`,"symbol":%q`, r.cfg.symbol)
 	evt := "gomql5." + r.cfg.node + ".evt.tick"
@@ -220,14 +225,59 @@ func (r *runner) discoverClears(ctx context.Context, s *natsfake.Session) error 
 	if err := tick("a tick for the renewed subscription"); err != nil {
 		return fmt.Errorf("subscribe_ticks %s after gomql5.discover brought no tick: the EA kept the subscription made before the discover, so the symbol was not new to it (docs/protocol.md: a discover clears the tick subscriptions): %w", r.cfg.symbol, err)
 	}
-	res, _, err := r.call(ctx, s, 7604, "unsubscribe_ticks", "", "_INBOX.t3i.4", 0)
+	renewed := time.Since(t0)
+	if err := r.inFlight(ctx, s, 7604, sym, isTick); err != nil {
+		return err
+	}
+	res, _, err := r.call(ctx, s, 7605, "unsubscribe_ticks", "", "_INBOX.t3i.5", 0)
 	if err != nil {
 		return err
 	}
 	if err := wantOK(res); err != nil {
 		return err
 	}
-	r.notef("discover cleared the tick subscriptions: no %s tick in one heartbeat after it, one %s after the renewed subscribe_ticks", r.cfg.symbol, time.Since(t0).Round(time.Millisecond))
+	r.notef("discover cleared the tick subscriptions: no %s tick in one heartbeat after it, one %s after the renewed subscribe_ticks; a subscribe_ticks right behind a discover (one write) kept its tick", r.cfg.symbol, renewed.Round(time.Millisecond))
+	return nil
+}
+
+// inFlight writes a discover and subscribe_ticks (request id) in one write,
+// with the symbol subscribed, and requires the request's OK reply and a
+// tick: the discover's clear must come first (see discoverClears).
+func (r *runner) inFlight(ctx context.Context, s *natsfake.Session, id int64, sym string, isTick func(natsfake.Event) bool) error {
+	inbox := fmt.Sprintf("_INBOX.t3i.%d", id-7600)
+	b := append(natsfake.Discover(s.DiscSid), s.Request(r.cfg.node, inbox, id, "subscribe_ticks", sym)...)
+	if err := s.Write(b, 0); err != nil {
+		return fmt.Errorf("in-flight: %w", err)
+	}
+	sctx, cancel := context.WithTimeout(ctx, r.cfg.step)
+	defer cancel()
+	replied, ticked := false, false
+	for !replied || !ticked {
+		e, err := s.Until(sctx, "the reply and a tick", func(e natsfake.Event) bool {
+			return isTick(e) || (e.Kind == natsfake.KindPub && e.Subject == inbox)
+		})
+		if err != nil {
+			if replied {
+				return fmt.Errorf("in-flight: subscribe_ticks %s sent right behind gomql5.discover (one write) brought no tick: the EA served it before the discover's clear and lost it (it must serve them in wire order, docs/protocol.md): %w", r.cfg.symbol, err)
+			}
+			return fmt.Errorf("in-flight: subscribe_ticks %s sent right behind gomql5.discover (one write): %w", r.cfg.symbol, err)
+		}
+		if isTick(e) {
+			ticked = true
+			continue
+		}
+		var res natsfake.Response
+		if err := json.Unmarshal(e.Data, &res); err != nil {
+			return natsfake.Contractf("in-flight: reply on %s is not JSON: %v (%.200q)", inbox, err, e.Data)
+		}
+		if res.ID != id {
+			return fmt.Errorf("in-flight: reply on %s has id %d, want %d", inbox, res.ID, id)
+		}
+		if err := wantOK(res); err != nil {
+			return fmt.Errorf("in-flight: %w", err)
+		}
+		replied = true
+	}
 	return nil
 }
 

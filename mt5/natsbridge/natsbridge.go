@@ -135,10 +135,11 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// Discover publishes gomql5.discover; every connected EA clears its tick
-// subscriptions, then replies with its hello (docs/protocol.md: one Go
-// process controls them). NewServer calls it once, so subscribe after
-// Accept; another process's NewServer clears this one's subscriptions.
+// Discover publishes gomql5.discover; every connected EA, of every node,
+// clears its tick subscriptions, then replies with its hello
+// (docs/protocol.md: one Go process controls them). NewServer calls it once,
+// so subscribe after Accept; another process's NewServer clears this one's
+// subscriptions on every node.
 func (s *Server) Discover() error {
 	if err := s.nc.Publish(SubjectDiscover, []byte("{}")); err != nil {
 		return fmt.Errorf("natsbridge: publish %s: %w", SubjectDiscover, err)

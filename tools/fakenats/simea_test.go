@@ -40,6 +40,7 @@ type simEA struct {
 	beatSession bool          // fault: every heartbeat hello names a new session
 	onDiscover  discoverSubs  // what gomql5.discover does to the tick subscriptions
 	resendTick  bool          // fault: every subscribe_ticks sends the tick, new or not
+	rpcFirst    bool          // fault: an rpc already received right behind a discover is served before the discover
 }
 
 type discoverSubs int
@@ -130,6 +131,7 @@ type op struct {
 	name    string
 	args    []string
 	payload []byte
+	more    bool // more bytes were already received behind it (e.g. the same frame)
 }
 
 // readOps decodes the server's frames and NATS operations onto ops until the
@@ -170,6 +172,7 @@ func (w *wsConn) readOps(ops chan<- op) {
 				o.payload, rest = rest[:n], rest[n+2:]
 			}
 			buf = rest
+			o.more = len(rest) > 0
 			ops <- o
 		}
 	}
@@ -234,6 +237,33 @@ func (ea *simEA) conn(ctx context.Context, addr string) error {
 		ev := fmt.Sprintf(`{"type":"event","event":"tick","data":{"symbol":%q,"time_msc":1700000000000,"bid":1.1,"ask":1.2}}`, sym)
 		return fmt.Sprintf("PUB gomql5.%s.evt.tick %d\r\n%s\r\n", ea.node, len(ev), ev)
 	}
+	serveRPC := func(o op) error {
+		var req struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+			Symbol string `json:"symbol"`
+		}
+		_ = json.Unmarshal(o.payload, &req)
+		res := fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":{"pong":true}}`, req.ID)
+		after := "" // PollTicks, in the same timer pass after the reply
+		switch req.Method {
+		case "subscribe_ticks":
+			res = fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":true}`, req.ID)
+			if !subs[req.Symbol] || ea.resendTick {
+				after = tick(req.Symbol)
+			}
+			subs[req.Symbol] = true
+		case "unsubscribe_ticks":
+			res = fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":true}`, req.ID)
+			if req.Symbol == "" {
+				clear(subs)
+			} else {
+				delete(subs, req.Symbol)
+			}
+		}
+		return w.send(fmt.Sprintf("PUB %s %d\r\n%s\r\n", o.args[2], len(res), res) + after)
+	}
+	isRPC := func(o op) bool { return o.name == "MSG" && o.args[1] == "1" && len(o.args) == 4 }
 	for {
 		select {
 		case <-ctx.Done():
@@ -276,34 +306,25 @@ func (ea *simEA) conn(ctx context.Context, addr string) error {
 				}
 			case "MSG":
 				switch {
-				case o.args[1] == "1" && len(o.args) == 4:
-					var req struct {
-						ID     int64  `json:"id"`
-						Method string `json:"method"`
-						Symbol string `json:"symbol"`
-					}
-					_ = json.Unmarshal(o.payload, &req)
-					res := fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":{"pong":true}}`, req.ID)
-					after := "" // PollTicks, in the same timer pass after the reply
-					switch req.Method {
-					case "subscribe_ticks":
-						res = fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":true}`, req.ID)
-						if !subs[req.Symbol] || ea.resendTick {
-							after = tick(req.Symbol)
-						}
-						subs[req.Symbol] = true
-					case "unsubscribe_ticks":
-						res = fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":true}`, req.ID)
-						if req.Symbol == "" {
-							clear(subs)
-						} else {
-							delete(subs, req.Symbol)
-						}
-					}
-					if err := w.send(fmt.Sprintf("PUB %s %d\r\n%s\r\n", o.args[2], len(res), res) + after); err != nil {
+				case isRPC(o):
+					if err := serveRPC(o); err != nil {
 						return err
 					}
 				case o.args[1] == "2" && ea.discover:
+					if ea.rpcFirst && o.more {
+						// The fault: what was received behind the discover
+						// (in one timer pass on the EA) is served first.
+						o2, ok := <-ops
+						if !ok {
+							return nil
+						}
+						if !isRPC(o2) {
+							return fmt.Errorf("simEA rpcFirst: %s behind a discover", o2.name)
+						}
+						if err := serveRPC(o2); err != nil {
+							return err
+						}
+					}
 					after := ""
 					switch ea.onDiscover {
 					case discoverClears:
@@ -479,5 +500,10 @@ func TestHeartbeatSim(t *testing.T) {
 		t.Parallel()
 		simCase(t, "i", scenarioI, func(_ *runner, ea *simEA) { ea.resendTick = true },
 			"control, after a repeated subscribe_ticks EURUSD", "unexpected publish")
+	})
+	t.Run("i rpc behind a discover served first", func(t *testing.T) {
+		t.Parallel()
+		simCase(t, "i", scenarioI, func(_ *runner, ea *simEA) { ea.rpcFirst = true },
+			"in-flight: subscribe_ticks EURUSD sent right behind gomql5.discover (one write) brought no tick", "the EA served it before the discover's clear")
 	})
 }

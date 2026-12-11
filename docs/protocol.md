@@ -126,7 +126,7 @@ framing and the routing change.
 | Subject | Direction | Payload |
 |---|---|---|
 | `gomql5.hello` | EA → Go | The `hello` object without `token`, plus `node`, `session` (a new random value per EA connection) and `transport` (`nats-ws` or `nats-tcp`). Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
-| `gomql5.discover` | Go → EA | `{}`. Every EA first clears its tick subscriptions, then answers by publishing its hello at once, so a restarted Go side finds running terminals with no subscriptions left from before |
+| `gomql5.discover` | Go → EA | `{}`. One subject for every node: every EA connected to the NATS server first clears its tick subscriptions, then answers by publishing its hello at once, so a restarted Go side finds running terminals with no subscriptions left from before. The EA serves `discover` and `rpc` messages in the order they arrive, so a request sent after a discover on the same connection is served after its clear |
 | `gomql5.<node>.rpc` | Go → EA | A request object, sent as a NATS request (with a reply subject) |
 | reply subject | EA → Go | The response object |
 | `gomql5.<node>.evt.<event>` | EA → Go | An event object, e.g. `gomql5.12345678.evt.tick` |
@@ -149,8 +149,11 @@ Lifecycle, as seen from Go:
   before the EA answers with its hello, so subscriptions do not outlive the
   process that made them: a restarted Go side finds the same session
   through `discover`, with no subscriptions, and **must (re)subscribe after
-  `Accept`**. A second Go process that starts against the same EA clears
-  the first one's subscriptions the same way; the first one is not told.
+  `Accept`**. A second Go process that starts clears the first one's
+  subscriptions the same way, on **every** node, not only on the nodes it
+  uses (the subject carries no node); the first one is not told, so run
+  one Go process per NATS server. Only the `go` user may publish
+  `discover`, and it may already send `unsubscribe_ticks` to every node.
   Events reach every Go client subscribed to the node. An EA reconnect or
   node change also clears the subscriptions. (`tools/e2eprobe` checks
   `clients` and `restart` pin this. They accept the second or restarted Go

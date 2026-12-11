@@ -394,7 +394,9 @@ func TestClientsFails(t *testing.T) {
 	}{
 		{"every subscribe sends a tick", mResendOnSubscribe, "the first client's repeated subscribe_ticks EURUSD brought a tick", false},
 		{"discover keeps the subscriptions", mKeepSubsOnDiscover, "second client, subscribe_ticks EURUSD after its discover: no tick within 2s: the EA kept the first client's subscription across the second client's discover", false},
-		{"subscriptions per client", mPerClient, "the first client's subscribe_ticks EURUSD after the second client's brought a tick to the first client: tick subscriptions are no longer one set per EA", false},
+		// Both clients get the tick (one event subject), so the probe names
+		// whichever one it read first: the substring leaves the name out.
+		{"subscriptions per client", mPerClient, "client: tick subscriptions are no longer one set per EA", false},
 		{"unsubscribe all keeps the other client's", mUnsubAllKeepsOthers, "the second client no longer removes the first one's subscription", false},
 		{"discover reconnects", mNewSessionOnDiscover, "want the first client's node default session", false},
 		{"discover unanswered", mIgnoreDiscover, "second client: no terminal within 150ms of gomql5.discover", false},
