@@ -151,11 +151,15 @@ func (p *probe) run(ctx context.Context) error {
 			p.nc.Close()
 		}
 	}()
-	actx, cancel := context.WithTimeout(ctx, p.cfg.AcceptWait)
+	wait := p.cfg.AcceptWait
+	if d := time.Until(p.liveDeadline()); p.cfg.Live && d < wait {
+		wait = d // live: the EA's first hello is within the budget too
+	}
+	actx, cancel := context.WithTimeout(ctx, wait)
 	term, err := p.acc.Accept(actx)
 	cancel()
 	if err != nil {
-		return failf("accept", "no EA within %v: %w", p.cfg.AcceptWait, err)
+		return failf("accept", "no EA within %v: %w", wait.Round(time.Millisecond), err)
 	}
 	defer func() { term.Close() }() // the checks below may replace term
 	p.printHello(term.Hello())

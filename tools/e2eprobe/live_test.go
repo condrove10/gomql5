@@ -349,6 +349,26 @@ func TestLiveFails(t *testing.T) {
 	}
 }
 
+// With -live the EA's first hello must come within the budget too, not
+// within -accept-wait (10 minutes by default).
+func TestLiveNoEA(t *testing.T) {
+	srv, err := mt5.Listen("127.0.0.1:0", mt5.Config{Token: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	cfg := baseConfig()
+	cfg.AcceptWait = 10 * time.Second
+	cfg.Live, cfg.ExpectLogin, cfg.ExpectServer = true, liveLogin, liveServer
+	cfg.Start, cfg.LiveBudget, cfg.LiveFresh, cfg.LivePoll, cfg.MaxLag = time.Now(), 300*time.Millisecond, 1, 50*time.Millisecond, time.Minute
+	cfg.LiveDir = t.TempDir()
+	_, err = runProbe(t, &probe{cfg: cfg, acc: srv})
+	wantFail(t, err, "accept", "no EA within ")
+	if took := time.Since(cfg.Start); took > 2*time.Second {
+		t.Errorf("accept failed after %v, want it at the %v live budget", took, cfg.LiveBudget)
+	}
+}
+
 // The direct transport has no node and no heartbeat hello: account_info and
 // the classifier decide.
 func TestLiveDirect(t *testing.T) {
