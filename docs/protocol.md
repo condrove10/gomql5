@@ -128,7 +128,13 @@ framing and the routing change.
   logs) a hello or bye whose `node` differs from the subject's last token.
 * **Node.** Each terminal has a node id, `InpNode`, or the account login
   when it is empty and the terminal is logged in, else `default`. It must be
-  one subject token: letters, digits, `-` and `_`.
+  one subject token: letters, digits, `-` and `_`. `hello` and `bye` are
+  reserved (`natsbridge.ReservedNodes`): node `hello`'s rpc subject
+  `gomql5.hello.rpc` is node `rpc`'s hello subject, so with both, EA `rpc`
+  could publish a request there with a reply subject it reads, and node
+  `hello`'s EA would run and answer it (`bye` likewise). The EA refuses a
+  reserved `InpNode` at init, `tools/natsusers` refuses to write a user for
+  one, and Go drops a hello that names one.
 * **Payload size.** One message holds one JSON object. nats-server's default
   `max_payload` is 1 MB; the bundled config raises it to 32 MiB to match
   `MAX_FRAME`. Over `max_payload`, the publishing client refuses the
@@ -161,9 +167,10 @@ Lifecycle, as seen from Go:
   `DefaultHeartbeatTimeout` (6 s). A `heartbeat_ms` outside
   [100, 600000] (`MinHeartbeatMs`, `MaxHeartbeatMs`; the EA refuses an
   `InpHeartbeatMs` below 100) falls back to the 6 s default with a logged
-  warning; a hello without the key (an EA older than `heartbeat_ms`) gets
-  the default silently. A `heartbeat_ms` that is not a JSON integer makes the
-  hello undecodable, and it is dropped like any malformed hello.
+  warning, `0` included; a hello without the key (an EA older than
+  `heartbeat_ms`) or with `null` gets the default silently. A
+  `heartbeat_ms` that is not a JSON integer makes the hello undecodable,
+  and it is dropped like any malformed hello.
 * A request with no subscriber (NATS "no responders") fails at once with
   `ErrClosed`. Request ids stay unique per Go client.
 * Tick subscriptions belong to the EA, not to a Go client. Every Go client

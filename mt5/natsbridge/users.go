@@ -2,6 +2,7 @@ package natsbridge
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -37,6 +38,9 @@ func UsersConf(nodes []string) (string, error) {
 	}
 	seen := map[string]string{} // EAPassVar -> node
 	for _, n := range nodes {
+		if slices.Contains(ReservedNodes(), n) {
+			return "", fmt.Errorf("natsbridge: node %q is reserved (%s): its subjects would be another node's", n, strings.Join(ReservedNodes(), ", "))
+		}
 		if !validNode(n) {
 			return "", fmt.Errorf("natsbridge: node %q is not a single subject token (letters, digits, '-', '_')", n)
 		}

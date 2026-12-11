@@ -649,7 +649,8 @@ func scenarioN(ctx context.Context, r *runner) error {
 	return nil
 }
 
-// v: InpNode is not a single subject token ('a.b', '*', '>', 'a b'): OnInit
+// v: InpNode is not a single subject token ('a.b', '*', '>', 'a b') or is
+// reserved ('hello', 'bye'; docs/protocol.md "Node"): OnInit
 // refuses it, so the EA never connects. The log check (log-v) requires the
 // refusal line, which also shows that the EA did start.
 func scenarioV(ctx context.Context, r *runner) error {
@@ -671,7 +672,7 @@ func scenarioV(ctx context.Context, r *runner) error {
 			}
 			cancel()
 		}
-		return fmt.Errorf("the EA connected (%s, SUBs %s) although InpNode %q is not a single subject token",
+		return fmt.Errorf("the EA connected (%s, SUBs %s) although InpNode %q is invalid or reserved",
 			c.Transport, strings.Join(subs, " "), r.cfg.node)
 	case <-vctx.Done():
 	}

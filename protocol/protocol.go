@@ -94,7 +94,8 @@ type Hello struct {
 	// HeartbeatMs is the EA's hello period (InpHeartbeatMs), NATS transport
 	// only. Go closes the Terminal when hellos stop for 3 x this
 	// (natsbridge.Config.HeartbeatTimeout). 0 when absent (direct TCP, or
-	// an EA from before this key).
+	// an EA from before this key), null or 0; natsbridge tells a present 0,
+	// which it warns about, from the other two.
 	HeartbeatMs int `json:"heartbeat_ms,omitempty"`
 }
 

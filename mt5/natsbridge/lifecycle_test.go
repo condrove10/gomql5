@@ -537,28 +537,33 @@ func TestEAHeartbeatAboveDefaultTimeout(t *testing.T) {
 // hello's heartbeat_ms, as the Server logs it on creating the Terminal. An
 // explicit HeartbeatTimeout wins; otherwise 3 x heartbeat_ms in
 // [MinHeartbeatMs, MaxHeartbeatMs]; otherwise DefaultHeartbeatTimeout, with
-// a warning unless the key is absent (an EA from before heartbeat_ms).
+// a warning unless the key is absent (an EA from before heartbeat_ms) or
+// null. A present 0 is out of range like any other: it is warned.
 func TestHeartbeatTimeoutFromHello(t *testing.T) {
 	def := natsbridge.DefaultHeartbeatTimeout
 	for _, c := range []struct {
 		name string
 		cfg  time.Duration // Config.HeartbeatTimeout
-		ms   int           // hello heartbeat_ms (0: key absent)
+		ms   int           // hello heartbeat_ms (0: key absent, unless raw)
 		want time.Duration
 		warn bool
+		raw  string // the heartbeat_ms JSON value sent instead of ms
 	}{
-		{"absent", 0, 0, def, false},
-		{"EA default 2000", 0, 2000, 6 * time.Second, false},
-		{"7000", 0, 7000, 21 * time.Second, false},
-		{"minimum", 0, natsbridge.MinHeartbeatMs, 300 * time.Millisecond, false},
-		{"maximum", 0, natsbridge.MaxHeartbeatMs, 30 * time.Minute, false},
-		{"below minimum", 0, natsbridge.MinHeartbeatMs - 1, def, true},
-		{"above maximum", 0, natsbridge.MaxHeartbeatMs + 1, def, true},
-		{"negative", 0, -2000, def, true},
-		{"3 x ms overflows int64 ns", 0, 1 << 62, def, true},
-		{"explicit timeout wins", time.Minute, 7000, time.Minute, false},
-		{"explicit timeout wins over a bad value", time.Minute, -1, time.Minute, false},
-		{"disabled", -1, 7000, -1, false},
+		{"absent", 0, 0, def, false, ""},
+		{"present 0", 0, 0, def, true, "0"},
+		{"null", 0, 0, def, false, "null"},
+		{"explicit timeout wins over a present 0", time.Minute, 0, time.Minute, false, "0"},
+		{"EA default 2000", 0, 2000, 6 * time.Second, false, ""},
+		{"7000", 0, 7000, 21 * time.Second, false, ""},
+		{"minimum", 0, natsbridge.MinHeartbeatMs, 300 * time.Millisecond, false, ""},
+		{"maximum", 0, natsbridge.MaxHeartbeatMs, 30 * time.Minute, false, ""},
+		{"below minimum", 0, natsbridge.MinHeartbeatMs - 1, def, true, ""},
+		{"above maximum", 0, natsbridge.MaxHeartbeatMs + 1, def, true, ""},
+		{"negative", 0, -2000, def, true, ""},
+		{"3 x ms overflows int64 ns", 0, 1 << 62, def, true, ""},
+		{"explicit timeout wins", time.Minute, 7000, time.Minute, false, ""},
+		{"explicit timeout wins over a bad value", time.Minute, -1, time.Minute, false, ""},
+		{"disabled", -1, 7000, -1, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			logs := &logSink{}
@@ -569,7 +574,18 @@ func TestHeartbeatTimeoutFromHello(t *testing.T) {
 				HeartbeatTimeout: c.cfg,
 				Config:           mt5.Config{PingInterval: time.Minute, Logger: slog.New(logs)},
 			})
-			connectEA(t, url, ea)
+			if c.raw == "" {
+				connectEA(t, url, ea)
+			} else {
+				// The fake EA leaves out a heartbeat_ms of 0; send this
+				// hello as bytes, with the key spelled out.
+				b := helloBytes(t, ea.Hello)
+				b = append(b[:len(b)-1], `,"heartbeat_ms":`+c.raw+`}`...)
+				nc := dial(t, url)
+				if err := nc.Publish(natsbridge.HelloSubject(node), b); err != nil {
+					t.Fatal(err)
+				}
+			}
 			term := acceptWithin(t, srv, 5*time.Second, "the connect hello")
 			if got := term.Hello().HeartbeatMs; got != c.ms {
 				t.Fatalf("Hello().HeartbeatMs = %d, want %d", got, c.ms)
@@ -637,6 +653,37 @@ func TestHeartbeatTimeoutFromHelloFires(t *testing.T) {
 		waitDone(t, term, natsbridge.DefaultHeartbeatTimeout/2)
 		if n := logs.count("WARN natsbridge: heartbeat timeout", "session="+ea.Hello.Session, "after=300ms"); n != 1 {
 			t.Fatalf("%d heartbeat-timeout warnings with after=300ms, want 1; log:\n%s", n, strings.Join(logs.lines, "\n"))
+		}
+	})
+	// The timeout is fixed by the session's first hello: later hellos of the
+	// session that carry another heartbeat_ms only reset the timer to it.
+	// The three hellos go out back to back on one connection, so Go handles
+	// them in order, long before the first one's 600 ms run out. Then the
+	// EA is silent: the Terminal closes 600 ms after the last hello, not the
+	// 21 s the later hellos' heartbeat_ms would give.
+	t.Run("later hellos keep the first timeout", func(t *testing.T) {
+		logs := &logSink{}
+		url := runNATS(t, 0)
+		srv := newServer(t, url, natsbridge.Config{Config: mt5.Config{PingInterval: time.Minute, Logger: slog.New(logs)}})
+		h := mt5test.NewNATS(node).Hello
+		nc := dial(t, url)
+		for _, ms := range []int{200, 7000, 7000} {
+			h.HeartbeatMs = ms
+			if err := nc.Publish(natsbridge.HelloSubject(node), helloBytes(t, h)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		term := acceptWithin(t, srv, 5*time.Second, "the first hello")
+		waitDone(t, term, natsbridge.DefaultHeartbeatTimeout/2)
+		sess := "session=" + h.Session
+		if n := logs.count("WARN natsbridge: heartbeat timeout", sess, "after=600ms"); n != 1 {
+			t.Fatalf("%d heartbeat-timeout warnings with after=600ms, want 1; log:\n%s", n, strings.Join(logs.lines, "\n"))
+		}
+		if n := logs.count("DEBUG natsbridge: new terminal", sess); n != 1 {
+			t.Fatalf("%d new-terminal lines, want 1 (the later hellos are the same session); log:\n%s", n, strings.Join(logs.lines, "\n"))
 		}
 	})
 }

@@ -140,6 +140,11 @@ func TestEAStrings(t *testing.T) {
 	if sm := reBadNode.FindStringSubmatch(render(fBadNode, "a b")); sm == nil || sm[1] != "a b" {
 		t.Errorf("bad node: submatches %q", sm)
 	}
+	const fReservedNode = "GoBridge: InpNode '%s' is reserved (hello and bye are subject names)"
+	lit(fReservedNode)
+	if sm := reBadNode.FindStringSubmatch(render(fReservedNode, "hello")); sm == nil || sm[1] != "hello" {
+		t.Errorf("reserved node: submatches %q", sm)
+	}
 	const fInit = "GoBridge %s: will connect to NATS at %s (ws port %u, tcp port %u)"
 	lit(fInit)
 	contains("init", render(fInit, "0.1.0", "172.30.0.2", "8080", "4222"), msgInit)

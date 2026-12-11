@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -91,7 +92,8 @@ type Config struct {
 	// whatever period the EA announces. 0 (the default) takes the timeout
 	// per Terminal from its first hello: 3 x heartbeat_ms when it lies in
 	// [MinHeartbeatMs, MaxHeartbeatMs], else DefaultHeartbeatTimeout (a
-	// warning is logged when heartbeat_ms is present but out of range).
+	// warning is logged when heartbeat_ms is present but out of range, 0
+	// included; a missing or null heartbeat_ms is not warned).
 	// Negative disables.
 	HeartbeatTimeout time.Duration
 }
@@ -236,13 +238,21 @@ func (s *Server) unsubscribe() error {
 	return errors.Join(errs...)
 }
 
-// validNode reports whether node is one subject token of letters, digits,
-// '-' and '_'.
 // subjectNode is the node token of a hello or bye subject (its last token).
 func subjectNode(subject string) string { return subject[strings.LastIndexByte(subject, '.')+1:] }
 
+// ReservedNodes are the node ids UsersConf, the Server and GoBridge.mq5
+// refuse: the second tokens of the hello and bye subjects. Node hello's rpc
+// subject gomql5.hello.rpc is node rpc's hello subject (bye likewise), so
+// with both nodes, EA rpc could publish a request on its own hello subject,
+// with a reply subject it reads, and node hello's EA would run and answer
+// it (docs/protocol.md, "Node").
+func ReservedNodes() []string { return []string{"hello", "bye"} }
+
+// validNode reports whether node is one subject token of letters, digits,
+// '-' and '_', and not one of ReservedNodes.
 func validNode(node string) bool {
-	if node == "" {
+	if node == "" || slices.Contains(ReservedNodes(), node) {
 		return false
 	}
 	for _, c := range node {
@@ -256,10 +266,20 @@ func validNode(node string) bool {
 }
 
 func (s *Server) onHello(m *nats.Msg) {
-	var h protocol.Hello
-	if err := json.Unmarshal(m.Data, &h); err != nil {
+	var in struct {
+		protocol.Hello
+		// HeartbeatMs shadows Hello.HeartbeatMs (encoding/json takes the
+		// shallower field) to tell a present 0, which is out of range, from
+		// an absent key; null counts as absent.
+		HeartbeatMs *int `json:"heartbeat_ms"`
+	}
+	if err := json.Unmarshal(m.Data, &in); err != nil {
 		s.log.Warn("natsbridge: bad hello", "err", err)
 		return
+	}
+	h, beatSet := in.Hello, in.HeartbeatMs != nil
+	if beatSet {
+		h.HeartbeatMs = *in.HeartbeatMs
 	}
 	switch {
 	case h.Type != protocol.TypeHello:
@@ -291,7 +311,7 @@ func (s *Server) onHello(m *nats.Msg) {
 		s.mu.Unlock()
 		return
 	}
-	p := s.newPeer(h)
+	p := s.newPeer(h, beatSet)
 	s.nodes[h.Node] = p
 	s.mu.Unlock()
 
@@ -358,11 +378,12 @@ type peer struct {
 	timeout time.Duration
 }
 
-// newPeer builds the Terminal. Called with s.mu held; makes no NATS calls.
-func (s *Server) newPeer(h protocol.Hello) *peer {
+// newPeer builds the Terminal. beatSet says whether the hello carries
+// heartbeat_ms (heartbeatTimeout). Called with s.mu held; makes no NATS calls.
+func (s *Server) newPeer(h protocol.Hello, beatSet bool) *peer {
 	p := &peer{s: s, node: h.Node, session: h.Session, addr: addr{node: h.Node, session: h.Session}}
 	p.term, p.feed = mt5.NewLinkTerminal(p, h, s.cfg.Config)
-	p.timeout = s.heartbeatTimeout(h)
+	p.timeout = s.heartbeatTimeout(h, beatSet)
 	s.log.Debug("natsbridge: new terminal", "node", h.Node, "session", h.Session, "heartbeat_ms", h.HeartbeatMs, "heartbeat_timeout", p.timeout)
 	if d := p.timeout; d > 0 {
 		p.timer = time.AfterFunc(d, func() {
@@ -375,13 +396,14 @@ func (s *Server) newPeer(h protocol.Hello) *peer {
 
 // heartbeatTimeout is the timeout for a Terminal announced by h: an explicit
 // Config.HeartbeatTimeout (negative: none), else 3 x h.HeartbeatMs when it is
-// in range, else DefaultHeartbeatTimeout.
-func (s *Server) heartbeatTimeout(h protocol.Hello) time.Duration {
+// in range, else DefaultHeartbeatTimeout, silently when the hello has no
+// heartbeat_ms (beatSet false: absent or null).
+func (s *Server) heartbeatTimeout(h protocol.Hello, beatSet bool) time.Duration {
 	if d := s.cfg.HeartbeatTimeout; d != 0 {
 		return d
 	}
 	switch ms := h.HeartbeatMs; {
-	case ms == 0:
+	case !beatSet:
 		return DefaultHeartbeatTimeout
 	case ms < MinHeartbeatMs || ms > MaxHeartbeatMs:
 		s.log.Warn("natsbridge: hello heartbeat_ms out of range, using the default timeout",

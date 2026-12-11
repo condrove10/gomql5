@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"maps"
 	"net"
 	"net/url"
@@ -56,7 +57,13 @@ type confServer struct {
 
 func runConfNATS(t *testing.T, tweak func(*server.Options)) confServer {
 	t.Helper()
-	opts := testConf(t, confNodes...)
+	return runConfNATSFor(t, confNodes, tweak)
+}
+
+// runConfNATSFor is runConfNATS with users for nodes instead of confNodes.
+func runConfNATSFor(t *testing.T, nodes []string, tweak func(*server.Options)) confServer {
+	t.Helper()
+	opts := testConf(t, nodes...)
 	opts.Host, opts.Port = "127.0.0.1", -1
 	opts.Websocket.Host, opts.Websocket.Port = "127.0.0.1", -1
 	opts.NoLog, opts.NoSigs = true, true
@@ -541,6 +548,100 @@ func TestWireConfAuth(t *testing.T) {
 	})
 }
 
+// Node ids that are subject tokens: node hello's rpc subject
+// gomql5.hello.rpc is node rpc's hello subject (node bye's likewise). EA rpc
+// publishes an order_send request on its own hello and bye subjects, which
+// the server allows, with its own rpc subject as the reply subject, which it
+// may read. UsersConf refuses the node ids hello and bye
+// (natsbridge.ReservedNodes), so no EA takes those requests: only Go's hello
+// and bye wildcards get them, and drop them.
+// The victims are the node ids hello and bye when UsersConf accepts them:
+// without the reservation their EAs log in, run the request and answer it to
+// EA rpc.
+func TestWireNodeIDCollision(t *testing.T) {
+	eachTransport(t, func(t *testing.T, wt wireTransport) {
+		nodes := []string{"rpc"}
+		for _, n := range []string{"hello", "bye"} {
+			if _, err := natsbridge.UsersConf([]string{n}); err == nil {
+				nodes = append(nodes, n)
+			}
+		}
+		cs := runConfNATSFor(t, nodes, nil)
+		logs := &logSink{}
+		srv := goServer(t, cs, natsbridge.Config{HeartbeatTimeout: -1, Config: mt5.Config{Logger: slog.New(logs)}})
+		ran := make(chan string, len(nodes))
+		var victims []*mt5.Terminal
+		for _, n := range nodes[1:] {
+			v := mt5test.NewWire(n, "", eaPassFor(n))
+			v.Handlers[mt5.MethodOrderSend] = func(map[string]any) (any, *protocol.Error) {
+				ran <- n
+				return map[string]any{"retcode": 10009, "order": 42}, nil
+			}
+			wt.connect(t, cs, v)
+			victims = append(victims, accept(t, srv))
+		}
+		rogue := mt5test.NewWire("rpc", "", eaPassFor("rpc"))
+		wt.connect(t, cs, rogue)
+		if h := accept(t, srv).Hello(); h.Node != "rpc" {
+			t.Fatalf("accepted %+v, want node rpc", h)
+		}
+		// A second connection of ea-rpc reads the reply subject.
+		spy, err := nats.Connect(cs.ns.ClientURL(), nats.UserInfo(natsbridge.EAUser("rpc"), eaPassFor("rpc")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(spy.Close)
+		answers, err := spy.SubscribeSync(natsbridge.RPCSubject("rpc"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := spy.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		req := []byte(`{"id":7,"method":"order_send","params":{"symbol":"EURUSD","volume":1,"action":1}}`)
+		for _, subj := range []string{natsbridge.HelloSubject("rpc"), natsbridge.ByeSubject("rpc")} {
+			if err := rogue.Publish(subj, natsbridge.RPCSubject("rpc"), req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rogue.Flush(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if errs := rogue.ServerErrors(); len(errs) != 0 {
+			t.Fatalf("server errors %q: ea-rpc may publish its own hello and bye subjects", errs)
+		}
+		// Barriers. Go: the requests reached its hello and bye wildcards
+		// and were dropped. Victims: each answers a ping sent after the
+		// requests, and an EA serves its rpc subject in order, so it has
+		// handled them by then; its answers, published before the ping's,
+		// are queued at the spy before the spy's flush returns.
+		eventually(t, 5*time.Second, func() bool {
+			return logs.count("WARN natsbridge: hello with wrong type") >= 1 && logs.count("WARN natsbridge: bad bye", "order_send") >= 1
+		}, func() string {
+			return "Go did not drop the requests on its hello and bye wildcards; log:\n" + strings.Join(logs.lines, "\n")
+		})
+		for _, vt := range victims {
+			if _, err := vt.Ping(context.Background()); err != nil {
+				t.Fatalf("node %s: %v", vt.Hello().Node, err)
+			}
+		}
+		for len(ran) > 0 {
+			t.Errorf("node %s's EA ran an order_send ea-rpc published on its own hello or bye subject", <-ran)
+		}
+		if err := spy.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, err := answers.Pending(); err != nil || n != 0 {
+			first := ""
+			if m, _ := answers.NextMsg(time.Second); m != nil {
+				first = string(m.Data)
+			}
+			t.Errorf("ea-rpc read %d answers on %s (%v), first %s", n, natsbridge.RPCSubject("rpc"), err, first)
+		}
+	})
+}
+
 // Isolation between nodes under nats.conf with one user per node
 // (natsbridge.UsersConf, docs/protocol.md "Auth"): an EA logged in as
 // ea-rogue can neither take node victim's requests (order_send included) nor
@@ -957,6 +1058,22 @@ func TestEAWireMatchesContract(t *testing.T) {
 	}
 	if mt5test.WireNatsUser("u", "pass", "N") != "u" || mt5test.WireNatsUser("", "", "N") != "" {
 		t.Errorf("WireNatsUser: an explicit user or no password must not derive ea-<node>")
+	}
+
+	// ReservedNode: the EA refuses an InpNode of natsbridge.ReservedNodes,
+	// with its own log line, after the subject-token check.
+	rn := one(ea, `(?s)\nbool ReservedNode\(const string n\)\s*\{(.*?)\n  \}`)[1]
+	var reserved []string
+	for _, m := range regexp.MustCompile(`n=="([^"]*)"`).FindAllStringSubmatch(rn, -1) {
+		reserved = append(reserved, m[1])
+	}
+	if got, want := strings.Join(reserved, ","), strings.Join(natsbridge.ReservedNodes(), ","); got != want {
+		t.Errorf("EA ReservedNode %q, natsbridge.ReservedNodes %q", got, want)
+	}
+	ni := one(ea, `(?s)\nbool NatsInit\(\)\s*\{(.*?)\n  \}`)[1]
+	if i, j := strings.Index(ni, `!ValidNode(n)`), strings.Index(ni, "if(ReservedNode(n))\n     {\n      PrintFormat(\"GoBridge: InpNode '%s' is reserved"); i < 0 || j < i ||
+		!strings.Contains(ni[j:], "return false;") || strings.Count(ea, "ReservedNode(") != 2 {
+		t.Errorf("GoBridge.mq5 NatsInit does not refuse a reserved InpNode after the subject-token check")
 	}
 
 	// ByeJson: {"node","session"} (docs/protocol.md; natsbridge onBye).

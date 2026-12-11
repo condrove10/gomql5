@@ -1141,6 +1141,15 @@ bool ValidNode(const string n)
    return true;
   }
 
+// Node ids the hello and bye subjects use as their second token: node
+// hello's rpc subject gomql5.hello.rpc would be node rpc's hello subject
+// (bye likewise), so node rpc could send requests to node hello
+// (docs/protocol.md, "Node"; natsbridge.ReservedNodes).
+bool ReservedNode(const string n)
+  {
+   return n=="hello" || n=="bye";
+  }
+
 string TrimmedNode()
   {
    string n=InpNode;
@@ -1207,6 +1216,11 @@ bool NatsInit()
    if(n!="" && !ValidNode(n))
      {
       PrintFormat("GoBridge: InpNode '%s' is not a single subject token (letters, digits, '-', '_')",n);
+      return false;
+     }
+   if(ReservedNode(n))
+     {
+      PrintFormat("GoBridge: InpNode '%s' is reserved (hello and bye are subject names)",n);
       return false;
      }
    if(InpNatsHost=="")

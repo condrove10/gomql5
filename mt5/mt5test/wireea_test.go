@@ -208,6 +208,30 @@ func TestWireEAMatchesMQL5Source(t *testing.T) {
 	if len(eaKeys) == 0 || !slices.Equal(helloKeys, eaKeys) {
 		t.Fatalf("hello keys %q, GoBridge.mq5 PublishHello %q", helloKeys, eaKeys)
 	}
+	// The hello and bye subjects: every GoBridge.mq5 Publish on SUBJ_HELLO or
+	// SUBJ_BYE appends "."+g_node, as WireHelloSubject and WireByeSubject do
+	// (one NATS user per node may publish only its own node's subjects).
+	// natsbridge's TestEAWireMatchesContract also compares them with the Go side.
+	for _, s := range []struct{ def, prefix, wire string }{
+		{"SUBJ_HELLO", WireSubjectHello, WireHelloSubject("n1")},
+		{"SUBJ_BYE", WireSubjectBye, WireByeSubject("n1")},
+	} {
+		if m := regexp.MustCompile(`(?m)^#define `+s.def+`\s+"([^"]*)"`).FindAllStringSubmatch(ea, -1); len(m) != 1 || m[0][1] != s.prefix {
+			t.Errorf("GoBridge.mq5 #define %s %q, WireEA %q", s.def, m, s.prefix)
+		}
+		if s.wire != s.prefix+".n1" {
+			t.Errorf("WireEA %s subject of node n1 %q, want %q", s.def, s.wire, s.prefix+".n1")
+		}
+		pubs := regexp.MustCompile(`\.Publish\(`+s.def+`([^,]*),`).FindAllStringSubmatch(ea, -1)
+		if len(pubs) == 0 {
+			t.Errorf("GoBridge.mq5 never publishes on %s", s.def)
+		}
+		for _, p := range pubs {
+			if p[1] != `+"."+g_node` {
+				t.Errorf("GoBridge.mq5 publishes on %s%s, want %s+\".\"+g_node (WireEA %s)", s.def, p[1], s.def, s.wire)
+			}
+		}
+	}
 	// heartbeat_ms is InpHeartbeatMs, whose default WireEA sends.
 	if !regexp.MustCompile(`w\.KLong\("heartbeat_ms",InpHeartbeatMs\)`).MatchString(ph) {
 		t.Errorf("GoBridge.mq5 PublishHello does not send InpHeartbeatMs as heartbeat_ms")

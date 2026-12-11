@@ -26,7 +26,8 @@
 //
 //	w  InpNatsWsPort=0: TCP only, the WebSocket port is never dialled
 //	n  empty InpNode and no login: node "default", and it stays put
-//	v  invalid InpNode: refused at init, the EA never connects (no setup)
+//	v  invalid or reserved InpNode: refused at init, the EA never connects
+//	   (no setup)
 //
 // y and z need the runner script to act on the terminal: the server prints
 // "fakenats: TRIGGER <action> <n>" and the script answers by writing
