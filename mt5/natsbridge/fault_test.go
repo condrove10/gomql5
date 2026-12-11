@@ -397,15 +397,11 @@ func TestNATSRestartSameSessionRecovers(t *testing.T) {
 }
 
 // An outage longer than PingInterval, with a heartbeat timeout far beyond
-// it. docs/protocol.md ("NATS transport", Lifecycle) names only ErrClosed
-// closures for a NATS Terminal, while mt5.Config documents that a missed ping
-// closes a Terminal, and pingLoop then closes it with "mt5: heartbeat failed:
-// ...", which is not ErrClosed. Either the ping must not close a NATS Terminal
-// (liveness comes from hellos) or that close must wrap ErrClosed; which one is
-// a design decision, so the test is skipped until it is made. It accepts both
-// outcomes: the Terminal stays open, or it closes with ErrClosed.
+// it. A missed ping closes the Terminal (mt5.Config.PingInterval), and the
+// lifecycle in docs/protocol.md names only ErrClosed closures for a NATS
+// Terminal, so that close must match mt5.ErrClosed. pingLoop wraps the ping's
+// own error (here the call deadline) under ErrClosed.
 func TestNATSOutageLongerThanPingInterval(t *testing.T) {
-	t.Skip("Class B divergence, unresolved: pingLoop closes a NATS Terminal during an outage with a non-ErrClosed error (see the comment)")
 	const ping = 50 * time.Millisecond
 	ns := startNATS(t, localOpts(-1))
 	url := ns.ClientURL()
@@ -441,12 +437,11 @@ func TestNATSOutageLongerThanPingInterval(t *testing.T) {
 		_, _ = term.Ping(ctx)
 		cancel()
 	}
-	select {
-	case <-term.Done():
-		if !errors.Is(term.Err(), mt5.ErrClosed) {
-			t.Fatalf("Terminal closed during the outage with %v; the NATS lifecycle names only ErrClosed", term.Err())
-		}
-	default:
+	// pingLoop must have failed the Terminal by now; wait for it (bounded)
+	// rather than poll, so the check cannot pass before the close happens.
+	waitDone(t, term, 5*time.Second)
+	if !errors.Is(term.Err(), mt5.ErrClosed) {
+		t.Fatalf("Terminal closed during the outage with %v; the NATS lifecycle names only ErrClosed", term.Err())
 	}
 }
 

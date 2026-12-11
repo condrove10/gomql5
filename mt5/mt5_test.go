@@ -350,6 +350,9 @@ func TestHeartbeatClosesDeadPeer(t *testing.T) {
 		if term.Err() == nil {
 			t.Fatal("Err() nil after heartbeat failure")
 		}
+		if !errors.Is(term.Err(), mt5.ErrClosed) {
+			t.Fatalf("heartbeat close %v does not match ErrClosed", term.Err())
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("dead peer not detected")
 	}

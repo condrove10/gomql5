@@ -139,6 +139,11 @@ Lifecycle, as seen from Go:
   subscriptions must be renewed the same way.
 * A terminal whose heartbeats stop for 3 × `InpHeartbeatMs`, or that sends
   `bye`, is closed with `ErrClosed`.
+* A Go-side ping that fails (`Config.PingInterval`, default 15 s; the ping's
+  deadline passes or the NATS request fails) closes the terminal with an error
+  that matches `ErrClosed` under `errors.Is`. The ping's own error is wrapped
+  under it, so an outage longer than `PingInterval` closes the terminal the
+  same way as the EA going quiet.
 * A request with no subscriber (NATS "no responders") fails at once with
   `ErrClosed`. Request ids stay unique per Go client.
 * When the Go client's own NATS connection closes for good (the caller

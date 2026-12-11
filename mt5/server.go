@@ -36,7 +36,8 @@ type Config struct {
 	// RequestTimeout is applied to calls whose context has no deadline. Default 30s.
 	RequestTimeout time.Duration
 	// PingInterval is the heartbeat period; a missed heartbeat closes the
-	// Terminal. Default 15s; negative disables.
+	// Terminal with an error that matches ErrClosed (errors.Is) and also
+	// wraps the ping's own error. Default 15s; negative disables.
 	PingInterval time.Duration
 	// MaxFrame is the largest accepted frame in bytes. Default protocol.DefaultMaxFrame.
 	MaxFrame int
@@ -390,7 +391,7 @@ func (t *Terminal) pingLoop() {
 			err := t.Call(ctx, "ping", nil, nil)
 			cancel()
 			if err != nil && !errors.Is(err, ErrClosed) {
-				t.fail(fmt.Errorf("mt5: heartbeat failed: %w", err))
+				t.fail(fmt.Errorf("mt5: heartbeat failed: %w: %w", ErrClosed, err))
 				return
 			}
 		}

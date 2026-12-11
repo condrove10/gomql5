@@ -16,13 +16,14 @@
 // Terminal with mt5.ErrClosed before the new one is offered to Accept (renew
 // tick subscriptions on it, as after a reconnect in direct mode). A Terminal
 // also closes with mt5.ErrClosed when its hellos stop for HeartbeatTimeout,
-// when the EA says bye, and when a request finds no subscriber on the node's
-// rpc subject (NATS "no responders"). A node whose event subject the NATS
-// server refuses to the Go user is not offered: its Terminal is closed with
-// that error. When the *nats.Conn closes for good (the caller closes it, or
-// its reconnect attempts run out), the Server shuts down: every Terminal
-// closes with mt5.ErrClosed and Accept returns an error matching both
-// mt5.ErrServerClosed and nats.ErrConnectionClosed.
+// when a ping fails (mt5.Config.PingInterval; the close error also wraps the
+// ping's own error), when the EA says bye, and when a request finds no
+// subscriber on the node's rpc subject (NATS "no responders"). A node whose
+// event subject the NATS server refuses to the Go user is not offered: its
+// Terminal is closed with that error. When the *nats.Conn closes for good
+// (the caller closes it, or its reconnect attempts run out), the Server shuts
+// down: every Terminal closes with mt5.ErrClosed and Accept returns an error
+// matching both mt5.ErrServerClosed and nats.ErrConnectionClosed.
 package natsbridge
 
 import (
