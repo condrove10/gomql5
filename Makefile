@@ -31,7 +31,7 @@ endif
 
 .DEFAULT_GOAL := help
 .PHONY: help session session-live check test shell fuzz image probe probe-net probe-api \
-	e2e e2e-goldrec e2e-live build goldrec fakenats-ea clean clean-docker
+	e2e e2e-goldrec e2e-live e2e-live-nats build goldrec fakenats-ea clean clean-docker
 
 help: ## list targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-14s %s\n", $$1, $$2}'
@@ -77,6 +77,9 @@ e2e-goldrec: ## recorder pipeline against the real terminal, with a restart (no 
 
 e2e-live: ## recorder with a broker account: first live tick within LIVE_BUDGET s of container start (MT5_* set)
 	$(SESSION) env e2e-live
+
+e2e-live-nats: ## NATS transports with a broker account: login node + live tick within LIVE_BUDGET s (MT5_* set)
+	$(SESSION) env e2e-live-nats
 
 ## --- plain developer targets (no session log) -----------------------------------
 test: ## fast: go vet + go test -race

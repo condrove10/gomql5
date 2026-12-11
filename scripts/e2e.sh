@@ -74,6 +74,40 @@
 #                    with large/reconnect)
 #   --out DIR        evidence directory (default e2e-out/<timestamp>), one
 #                    subdirectory per transport
+#   --account        the terminal logs in to a broker account (host mode; any
+#                    transport, made for nats-ws,nats-tcp). MT5_LOGIN,
+#                    MT5_PASSWORD (the read-only/investor password) and
+#                    MT5_SERVER come from the environment or, for those not set
+#                    there, from E2E_ENV (default .env; linted by
+#                    scripts/envlint.sh first, as scripts/session.sh does),
+#                    with MT5_EXPECT_SERVER and MT5_SERVERS_DAT as for
+#                    scripts/goldrec-e2e.sh --require-live (scripts/lib/live.sh
+#                    runs the same preflight: route, expected server, image,
+#                    broker reachable). They reach the terminal as docker -e
+#                    NAME only, never in an argv. Each transport then uses
+#                    tools/e2eprobe -live and passes only when, within
+#                    LIVE_BUDGET seconds: the EA's node is the login (after a
+#                    'default' node during the login race; GOBRIDGE_NODE, when
+#                    set, instead), its hello and account_info name MT5_LOGIN on
+#                    the expected server, and goldrec's live classifier sees a
+#                    live tick (not the cached quote). nats-*: the NATS users
+#                    file has the login's node and 'default' (tools/natsusers),
+#                    both with the run's one EA password. The login is masked
+#                    as <login> in all output. A login the broker rejects (the
+#                    journal) stops the run at once (exit 23): no other
+#                    transport starts, nothing is retried. --check large and
+#                    reconnect work with it; clients and restart need the
+#                    unchanging quote of a terminal without an account, node
+#                    sets fake logins: those three, and --compose, are refused
+#   --servers-dat F  with --account: the terminal's config/servers.dat (default
+#                    $MT5_SERVERS_DAT), as goldrec-e2e.sh --servers-dat
+#   --state DIR      with --account: the verified servers.dat kept in DIR, as
+#                    goldrec-e2e.sh --state (seeded per transport; a passed
+#                    transport promotes its terminal's copy)
+#   --symbol S       with --account: the symbol to tick (default EURUSD; a 24/7
+#                    one such as BTCUSD when the forex market is closed)
+#   --live-budget S  with --account: seconds from each transport's start to a
+#                    live tick (default $LIVE_BUDGET, else 60)
 #
 # Host mode runs the Go app on the host. direct: the terminal uses host
 # networking and dials 127.0.0.1:P. nats-*: the terminal and the nats server
@@ -104,9 +138,16 @@
 #   (tools/e2eprobe -large-refused); an EA that drops the response fails.
 #
 # Exit 0 = a tick (and every --check) over every transport; 1 = failure (reasons printed, evidence
-# in --out); 2 = bad usage.
+# in --out); 2 = bad usage. --account adds: 11 = E2E_ENV has a line the shell
+# would run (env_unsafe); 12-17 = goldrec-e2e.sh's preflight reasons
+# (expect_server_missing, no_route, route_unverified, image_stale,
+# broker_unreachable, terminal_running); 22 = fallback_server (the journal
+# shows the terminal fell back to another server and the transport failed);
+# 23 = auth_rejected (the broker rejected the login): both stop the run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lib/live.sh
+. scripts/lib/live.sh # --account: goldrec-e2e.sh's preflight, journal checks, masking
 
 NATS_IMAGE=nats:2.15.3
 # nats-tcp: the EA's WebSocket port. nats.conf opens 4222 and 8080 only, so the
@@ -119,6 +160,7 @@ val() { [ -n "${2:-}" ] || usage_err "$1 needs a value"; }
 
 IMAGE_ONLY=0 BUILD=0 COMPOSE=0 KEEP=0 TOKEN=e2e-token APP_TOKEN="" PORT=7788 TIMEOUT="" OUT=""
 TRANSPORTS=direct ID="" CHECKS=tick
+ACCOUNT=0 SERVERS_DAT="" STATE_DIR="" SYMBOL="" BUDGET_OPT=""
 while [ $# -gt 0 ]; do
   case $1 in
     --build) BUILD=1 ;;
@@ -133,6 +175,11 @@ while [ $# -gt 0 ]; do
     --port) val "$1" "${2:-}"; PORT=$2; shift ;;
     --timeout) val "$1" "${2:-}"; TIMEOUT=$2; shift ;;
     --out) val "$1" "${2:-}"; OUT=$2; shift ;;
+    --account) ACCOUNT=1 ;;
+    --servers-dat) val "$1" "${2:-}"; SERVERS_DAT=$2; shift ;;
+    --state) val "$1" "${2:-}"; STATE_DIR=$2; shift ;;
+    --symbol) val "$1" "${2:-}"; SYMBOL=$2; shift ;;
+    --live-budget) val "$1" "${2:-}"; BUDGET_OPT=$2; shift ;;
     -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) usage_err "unknown option $1" ;;
   esac
@@ -176,7 +223,55 @@ for c in "${CLIST[@]}"; do
     [ $HAS_NATS = 1 ] || usage_err "--check $c needs a nats-* transport" ;;
   esac
 done
-PROBE=$((LARGE | CLIENTS | RESTART | NODE | RECONNECT))
+if [ $ACCOUNT = 1 ]; then
+  [ $COMPOSE = 0 ] || usage_err "--account is host mode only: --compose runs no account"
+  [ $NODE = 0 ] || usage_err "--check node sets fake logins on a terminal without an account: not with --account"
+  [ $CLIENTS = 0 ] || usage_err "--check clients needs the unchanging quote of a terminal without an account: not with --account"
+  [ $RESTART = 0 ] || usage_err "--check restart needs the unchanging quote of a terminal without an account (its repeated subscribe_ticks must bring no tick): not with --account"
+elif [ -n "$SERVERS_DAT$STATE_DIR$SYMBOL$BUDGET_OPT" ]; then
+  usage_err "--servers-dat, --state, --symbol and --live-budget need --account"
+fi
+# load_account_env: MT5_LOGIN/MT5_PASSWORD/MT5_SERVER from the environment; for
+# any not set there, E2E_ENV (default .env) is linted, then sourced as
+# scripts/session.sh does, and the environment keeps what it already set.
+# Errors name variables and keys, never values.
+load_account_env() {
+  local v f=${E2E_ENV:-.env} missing="" kv keep=()
+  for v in MT5_LOGIN MT5_PASSWORD MT5_SERVER; do [ -n "${!v:-}" ] || missing+=" $v"; done
+  if [ -n "$missing" ] && [ -f "$f" ]; then
+    bash scripts/envlint.sh "$f" >&2 || { echo "e2e: FAIL reason=env_unsafe: $f has a line the shell would run (key above); nothing ran" >&2; exit 11; }
+    for v in MT5_LOGIN MT5_PASSWORD MT5_SERVER MT5_EXPECT_SERVER MT5_SERVERS_DAT GOBRIDGE_NODE LIVE_BUDGET; do
+      [ -z "${!v:-}" ] || keep+=("$v=${!v}")
+    done
+    set -a
+    # shellcheck disable=SC1090
+    . "$f"
+    set +a
+    # shellcheck disable=SC2163 # kv is NAME=VALUE: export it, not a variable named kv
+    for kv in ${keep[@]+"${keep[@]}"}; do export "$kv"; done
+    missing=""
+    for v in MT5_LOGIN MT5_PASSWORD MT5_SERVER; do [ -n "${!v:-}" ] || missing+=" $v"; done
+  fi
+  [ -z "$missing" ] || usage_err "--account needs$missing (set in the environment or in ${E2E_ENV:-.env})"
+  [[ "$MT5_LOGIN" =~ ^[0-9]+$ ]] && [ "$((10#$MT5_LOGIN))" -gt 0 ] || usage_err "--account: MT5_LOGIN is not an account login (digits, not 0)"
+  [ -z "${GOBRIDGE_NODE:-}" ] || [[ "$GOBRIDGE_NODE" =~ ^[A-Za-z0-9_-]+$ ]] || usage_err "--account: GOBRIDGE_NODE is not one subject token ([A-Za-z0-9_-])"
+  export MT5_LOGIN MT5_PASSWORD MT5_SERVER
+}
+if [ $ACCOUNT = 1 ]; then
+  load_account_env
+  LIVE_BUDGET=${BUDGET_OPT:-${LIVE_BUDGET:-60}}
+  [[ "$LIVE_BUDGET" =~ ^[1-9][0-9]*$ ]] || usage_err "--live-budget (LIVE_BUDGET): want whole seconds > 0"
+  SYMBOL=${SYMBOL:-EURUSD}
+  [[ "$SYMBOL" =~ ^[A-Za-z0-9._#-]+$ ]] || usage_err "--symbol '$SYMBOL': not a symbol name"
+  # The node the EA derives from the login (no leading zeros), or GOBRIDGE_NODE.
+  LOGIN_NODE=$((10#$MT5_LOGIN))
+  EXPECT_NODE=${GOBRIDGE_NODE:-$LOGIN_NODE}
+  SERVERS_DAT=${SERVERS_DAT:-${MT5_SERVERS_DAT:-}}
+  # From here on every line this script and its children print has the login
+  # replaced by <login> (scripts/lib/live.sh mask_login).
+  exec > >(mask_login_stream) 2> >(mask_login_stream >&2)
+fi
+PROBE=$((LARGE | CLIENTS | RESTART | NODE | RECONNECT | ACCOUNT))
 if [ $PROBE = 1 ] && [ $COMPOSE = 1 ]; then usage_err "--check other than tick: host mode only"; fi
 # The file in the terminal's MQL5\Files that the node test build reads as its
 # login (GoBridge.mq5 NodeLogin).
@@ -215,6 +310,17 @@ POLL=${E2E_POLL:-5}
 
 say() { echo "[e2e] $*"; }
 
+# --account: goldrec-e2e.sh's preflight (scripts/lib/live.sh), before anything
+# starts. Sets EXPECT_SERVER.
+EXPECT_SERVER=""
+if [ $ACCOUNT = 1 ]; then
+  live_fail() { say "FAIL reason=$1: $3"; exit "$2"; }
+  live_preflight_env --account
+  case ",$TRANSPORTS," in *,direct,*) live_preflight_port "$PORT" ;; esac # direct: host networking on PORT
+  live_preflight_broker
+  say "account: login <login>, expected server $EXPECT_SERVER, node $EXPECT_NODE, symbol $SYMBOL, live budget ${LIVE_BUDGET}s"
+fi
+
 # --check node: the nats-* terminals compile a copy of the EA tree whose
 # GoBridge.mq5 starts with the GOBRIDGE_E2E_LOGIN_FILE define.
 NODE_MOUNT=()
@@ -250,6 +356,8 @@ if [ $BUILD = 1 ]; then
     { say "FAIL: image build failed"; tail -20 "$OUT/build.log"; exit 1; }
 fi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || { say "FAIL: $IMAGE missing (use --build)"; exit 1; }
+# The image must hold the local EA and entrypoint (an E2E_MQL5 tree is mounted over it).
+if [ $ACCOUNT = 1 ] && [ $IMAGE_ONLY = 0 ] && [ -z "${E2E_MQL5:-}" ]; then live_preflight_image; fi
 if [ $IMAGE_ONLY = 1 ]; then
   say "PASS: image $IMAGE $(docker image inspect -f '{{.Id}} {{.Created}}' "$IMAGE")"
   exit 0
@@ -263,6 +371,17 @@ if [ $PROBE = 1 ]; then
     USERS_CONF="$OUT/users.conf"
     go build -o "$OUT/natsusers" ./tools/natsusers
     "$OUT/natsusers" -nodes "$NATS_NODES" -o "$USERS_CONF"
+  fi
+  if [ $ACCOUNT = 1 ] && [ $HAS_NATS = 1 ]; then
+    # The EA's node follows the login: "default" while the terminal logs in,
+    # then the login's (GOBRIDGE_NODE pins it). One user each, sharing the EA's
+    # one password (InpNatsPass), so the node change does not fail auth. The
+    # nodes go by environment: the login is in no argv.
+    NATS_NODES="default $LOGIN_NODE"
+    [ -z "${GOBRIDGE_NODE:-}" ] || NATS_NODES=$GOBRIDGE_NODE
+    USERS_CONF="$OUT/users.conf"
+    go build -o "$OUT/natsusers" ./tools/natsusers
+    NATS_EA_NODES="$NATS_NODES" "$OUT/natsusers" -o "$USERS_CONF"
   fi
 elif [ $COMPOSE = 0 ]; then
   go build -o "$OUT/basic" ./examples/basic
@@ -300,12 +419,31 @@ app_cmd() {
   APP=("$OUT/e2eprobe") APP_ARGS=(-tick-wait 60s -checks "$c")
   [ "${E2E_LARGE_REFUSED:-}" != 1 ] || APP_ARGS+=(-large-refused)
   [ $NODE = 0 ] || [ "$1" = direct ] || APP_ARGS+=(-node-logins "$NODE_LOGINS")
+  # -live reads the login from MT5_LOGIN (the environment), never from argv.
+  if [ $ACCOUNT = 1 ]; then
+    APP_ARGS+=(-live -expect-server "$EXPECT_SERVER" -live-budget "${LIVE_BUDGET}s" -live-dir "$TOUT/live" -symbol "$SYMBOL")
+    [ "$1" = direct ] || [ -z "${GOBRIDGE_NODE:-}" ] || APP_ARGS+=(-expect-node "$GOBRIDGE_NODE")
+  fi
 }
+# acct_args: the terminal's account (ACCT): names only (-e NAME takes the
+# exported value), the servers.dat and the run's own state copy.
+acct_args() {
+  ACCT=()
+  [ $ACCOUNT = 1 ] || return 0
+  ACCT=(-e MT5_LOGIN -e MT5_PASSWORD -e MT5_SERVER)
+  [ -z "${GOBRIDGE_NODE:-}" ] || ACCT+=(-e GOBRIDGE_NODE)
+  if [ -n "$SERVERS_DAT" ]; then
+    ACCT+=(-v "$(cd "$(dirname "$SERVERS_DAT")" && pwd)/$(basename "$SERVERS_DAT"):/gomql5/servers.dat:ro" -e MT5_SERVERS_DAT=/gomql5/servers.dat)
+  fi
+  [ -z "$STATE_DIR" ] || ACCT+=(-v "$TOUT/state:/gomql5-state" -e GOMQL5_STATE_DIR=/gomql5-state)
+}
+# journal_failure: login_failure (scripts/lib/live.sh) on the terminal's journal.
+journal_failure() { scripts/mt5ctl.sh -c "$CONTAINER" logs terminal 5000 2>/dev/null | login_failure "${MT5_SERVER:-}"; }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]; }
 
 # State of the transport being run; cleanup_one undoes what it names.
 T="" TOUT="" CONTAINER="" NATS_C="" NET="" PROJECT="" ENVF="" APP_PID=""
-CFILES=() APP=() APP_ARGS=()
+CFILES=() APP=() APP_ARGS=() ACCT=() JOURNAL_HINT=""
 
 app_log() {
   if [ -n "$PROJECT" ]; then
@@ -360,9 +498,11 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
     app_cmd "$t"
     [ $RECONNECT = 0 ] || say "$t: --check reconnect is for nats-* (direct: scripts/goldrec-e2e.sh --restart)"
     [ $((CLIENTS | RESTART | NODE)) = 0 ] || say "$t: --check clients, restart and node are for nats-*"
-    GOBRIDGE_TOKEN="$APP_TOKEN" "${APP[@]}" -listen "127.0.0.1:$PORT" "${APP_ARGS[@]}" >"$TOUT/app.log" 2>&1 &
+    acct_args
+    # The app never needs the account password.
+    (unset MT5_PASSWORD; GOBRIDGE_TOKEN="$APP_TOKEN" exec "${APP[@]}" -listen "127.0.0.1:$PORT" "${APP_ARGS[@]}") >"$TOUT/app.log" 2>&1 &
     APP_PID=$!
-    docker run -d --name "$CONTAINER" --network host --shm-size 512m "${MQL5_MOUNT[@]}" \
+    docker run -d --name "$CONTAINER" --network host --shm-size 512m "${MQL5_MOUNT[@]}" ${ACCT[@]+"${ACCT[@]}"} \
       -e GOBRIDGE_TOKEN="$TOKEN" -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT="$PORT" "$IMAGE" >/dev/null ||
       { START_ERR="docker run $CONTAINER failed"; return 1; }
     return 0
@@ -378,7 +518,14 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
   # '_'), all the EA's. The subshell exports them with the shell builtin and
   # docker takes them by name (-e NAME), so no password is in any command's argv.
   local n passvars=()
-  for n in $NATS_NODES; do passvars+=(-e "NATS_EA_PASS_${n//-/_}"); done
+  if [ $ACCOUNT = 1 ]; then
+    # A node is the login: the variable names go in a file (names only: docker
+    # takes each value from its environment), so the login is in no argv either.
+    for n in $NATS_NODES; do echo "NATS_EA_PASS_${n//-/_}"; done >"$TOUT/nats-ea-pass.names"
+    passvars=(--env-file "$TOUT/nats-ea-pass.names")
+  else
+    for n in $NATS_NODES; do passvars+=(-e "NATS_EA_PASS_${n//-/_}"); done
+  fi
   (
     for n in $NATS_NODES; do export "NATS_EA_PASS_${n//-/_}=$eap"; done
     export NATS_GO_PASS="$gop"
@@ -401,11 +548,12 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
   # The probe writes each login to stdin; the file is replaced whole (mv), so
   # the EA never reads half a login.
   [ $NODE = 0 ] || APP_ARGS+=(-set-login "docker exec -i $CONTAINER sh -c 'f=\"\$MT5_DIR/MQL5/Files/$E2E_LOGIN_FILE\"; mkdir -p \"\${f%/*}\" && cat >\"\$f.tmp\" && mv -f \"\$f.tmp\" \"\$f\"'")
-  NATS_GO_USER=go NATS_GO_PASS=$gop "${APP[@]}" -transport nats -nats-url "nats://$addr" "${APP_ARGS[@]}" >"$TOUT/app.log" 2>&1 &
+  (unset MT5_PASSWORD; NATS_GO_USER=go NATS_GO_PASS=$gop exec "${APP[@]}" -transport nats -nats-url "nats://$addr" "${APP_ARGS[@]}") >"$TOUT/app.log" 2>&1 &
   APP_PID=$!
   local mount=("${MQL5_MOUNT[@]}")
   [ $NODE = 0 ] || mount=("${NODE_MOUNT[@]}")
-  NATS_EA_PASS=$eap docker run -d --name "$CONTAINER" --network "$NET" --shm-size 512m "${mount[@]}" \
+  acct_args
+  NATS_EA_PASS=$eap docker run -d --name "$CONTAINER" --network "$NET" --shm-size 512m "${mount[@]}" ${ACCT[@]+"${ACCT[@]}"} \
     -e GOBRIDGE_TRANSPORT=nats -e NATS_HOST="$NATS_C" -e NATS_WS_PORT="$ws" -e NATS_EA_PASS "$IMAGE" >/dev/null ||
     { START_ERR="docker run $CONTAINER failed"; return 1; }
 }
@@ -447,6 +595,14 @@ wait_tick() { # -> RESULT=pass|fail, REASON
     if grep -q 'handshake rejected' <<<"$log"; then
       RESULT=fail REASON="Go server rejected the EA: $(grep -o 'handshake rejected[^"]*' <<<"$log" | head -1)"; return
     fi
+    # --account: a login the broker rejects ends the run (D3: never sent again).
+    # A fallback to another server is a hint until the probe decides.
+    if [ $ACCOUNT = 1 ] && why=$(journal_failure); then
+      case $why in
+        *'fell back to'*) JOURNAL_HINT=$why ;;
+        *) RESULT=rejected REASON=$why; return ;;
+      esac
+    fi
     if [ $alive = 0 ]; then RESULT=fail REASON="Go app exited: $(tail -1 <<<"$log")"; return; fi
     if docker logs "$CONTAINER" 2>&1 | grep -qE 'compilation failed|cannot resolve'; then
       RESULT=fail REASON="container: $(docker logs "$CONTAINER" 2>&1 | grep -E 'compilation failed|cannot resolve' | head -1)"; return
@@ -465,6 +621,27 @@ wait_tick() { # -> RESULT=pass|fail, REASON
   done
 }
 
+# check_live TRANSPORT LOG (--account): the probe's "live: ok" line must name
+# the expected login (masked by the probe as <login>), the expected server
+# and node (- on direct); else RESULT=fail with the mismatch.
+check_live() {
+  local line login server node wantnode=$EXPECT_NODE
+  [ "$1" != direct ] || wantnode=-
+  [ "$wantnode" != "$LOGIN_NODE" ] || wantnode="<login>"
+  line=$(grep -m1 '^live: ok ' <<<"$2" || true)
+  if [ -z "$line" ]; then RESULT=fail REASON="the probe passed without a live verdict (no 'live: ok' line)"; return; fi
+  login=$(sed -n 's/^live: ok login=\([^ ]*\) .*/\1/p' <<<"$line")
+  server=$(sed -n 's/^live: ok .* server="\([^"]*\)" node=.*/\1/p' <<<"$line")
+  node=$(sed -n 's/^live: ok .* node=\([^ ]*\) .*/\1/p' <<<"$line")
+  if [ "$login" != "<login>" ] && [ "$login" != "$MT5_LOGIN" ]; then
+    RESULT=fail REASON="the live verdict names login '$login', not MT5_LOGIN"
+  elif [ "$server" != "$EXPECT_SERVER" ]; then
+    RESULT=fail REASON="the live verdict names server '$server', not the expected $EXPECT_SERVER"
+  elif [ "$node" != "$wantnode" ] && ! { [ "$wantnode" = "<login>" ] && [ "$node" = "$LOGIN_NODE" ]; }; then
+    RESULT=fail REASON="the live verdict names node '$node', want $wantnode"
+  fi
+}
+
 run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL line
   local t=$1 want="" ws=8080 eap="" gop="" log got conn node tick
   T=$t TOUT="$OUT/$t"
@@ -474,6 +651,8 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     nats-tcp) want=nats-tcp ws=$NATS_CLOSED_WS_PORT ;;
   esac
   [ -z "$want" ] || { eap=$(randhex); gop=$(randhex); }
+  JOURNAL_HINT=""
+  [ -z "$STATE_DIR" ] || seed_state "$TOUT/state"
   START_ERR=""
   if [ $COMPOSE = 0 ]; then start_host "$t" "$ws" "$eap" "$gop" || true; else start_compose "$t" "$ws" "$eap" "$gop" || true; fi
   if [ -n "$START_ERR" ]; then
@@ -484,6 +663,7 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
   log=$(app_log || true)
   printf '%s\n' "$log" >"$TOUT/app.log.final"
   [ -z "$CONTAINER" ] || collect
+  [ "$RESULT" != pass ] || [ $ACCOUNT = 0 ] || check_live "$t" "$log"
   if [ "$RESULT" = pass ] && [ -n "$want" ]; then
     got=$(grep -m1 -o ' NATS node=.* transport=[a-z-]*' <<<"$log" | sed 's/.*transport=//' || true)
     [ "$got" = "$want" ] || RESULT=fail REASON="EA connected via '${got:-?}', want '$want'"
@@ -493,7 +673,24 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     fi
   fi
   cleanup_one
-  if [ "$RESULT" = pass ]; then
+  if [ "$RESULT" = rejected ]; then
+    say "FAIL $t: reason=auth_rejected: $REASON"
+    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
+    say "stopped: the broker rejected the login; no other transport is started and nothing is retried with these credentials"
+    exit 23
+  fi
+  if [ "$RESULT" != pass ] && [ -n "$JOURNAL_HINT" ]; then
+    say "FAIL $t: reason=fallback_server: $JOURNAL_HINT ($REASON)"
+    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
+    say "stopped: the terminal sent the login to another server; no other transport is started"
+    exit 22
+  fi
+  if [ "$RESULT" = pass ] && [ $ACCOUNT = 1 ]; then
+    say "PASS $t (account <login> on $EXPECT_SERVER): $(grep -m1 '^live: ok ' <<<"$log")"
+    while IFS= read -r l; do say "      $l"; done < <(grep -E '^(large|reconnect): ok ' <<<"$log" || true)
+    [ -z "$STATE_DIR" ] || [ $KEEP = 1 ] || promote_state "$TOUT/state"
+    PASSED+=("$t")
+  elif [ "$RESULT" = pass ]; then
     conn=$(grep -m1 'connected:' <<<"$log" | sed 's/^[0-9/: ]*//' || true)
     node=$(grep -m1 ' NATS node=' <<<"$log" | sed 's/^.* NATS //' || true)
     tick=$(grep -m1 '^tick ' <<<"$log" || true)

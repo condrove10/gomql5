@@ -17,6 +17,10 @@
 #   e2e-live     scripts/goldrec-e2e.sh --require-live on $BROKER_SYMBOL with a restart
 #                (needs MT5_LOGIN/MT5_PASSWORD/MT5_SERVER; SKIP in the default run,
 #                FAIL rc 10 when named on the command line)
+#   e2e-live-nats  scripts/e2e.sh --account --transport nats-ws,nats-tcp on $BROKER_SYMBOL:
+#                the EA ends on the login's node and a live tick arrives within
+#                LIVE_BUDGET s, per transport (named runs only: not in the default
+#                run; FAIL rc 10 without MT5_LOGIN/MT5_PASSWORD/MT5_SERVER)
 #
 # Credentials come from the environment, or from the file $E2E_ENV (default
 # .env, never committed). Use the account's READ-ONLY (investor) password: the
@@ -223,6 +227,21 @@ s_e2e_live() {
   return $rc
 }
 
+# e2e-live-nats: on the command line only (a second live login per session).
+s_e2e_live_nats() {
+  if ! { have MT5_LOGIN && have MT5_PASSWORD && have MT5_SERVER; }; then
+    mkdir -p "$OUT/e2e-live-nats"
+    printf 'reason=env_missing\nrc=10\nstage=preflight\nelapsed=0\n' >"$OUT/e2e-live-nats/result.txt"
+    echo "FAIL reason=env_missing: MT5_LOGIN/MT5_PASSWORD/MT5_SERVER not set (in $E2E_ENV or the environment)"
+    return 10
+  fi
+  local args=(--account --transport "nats-ws,nats-tcp" --symbol "$BROKER_SYMBOL" --live-budget "${LIVE_BUDGET:-60}"
+    --timeout "$E2E_TIMEOUT" --out "$OUT/e2e-live-nats" --state "$ROOT/mt5-state")
+  [ -n "${MT5_SERVERS_DAT:-}" ] && args+=(--servers-dat "$MT5_SERVERS_DAT")
+  echo "-- servers.dat: ${MT5_SERVERS_DAT:-not given}; state dir mt5-state/ $(servers_state_status "$ROOT/mt5-state")"
+  scripts/e2e.sh "${args[@]}"
+}
+
 ALL=(env check shell fuzz image probe-net probe-api e2e e2e-goldrec e2e-live)
 EXPLICIT=0; [ $# -gt 0 ] && EXPLICIT=1 # steps named on the command line never skip for missing credentials
 STEPS=("$@")
@@ -241,7 +260,8 @@ for s in "${STEPS[@]}"; do
     e2e) step e2e s_e2e ;;
     e2e-goldrec) step e2e-goldrec s_e2e_goldrec ;;
     e2e-live) step e2e-live s_e2e_live ;;
-    *) echo "unknown step '$s' (have: ${ALL[*]})"; RESULT[$s]="FAIL (unknown step)"; ORDER+=("$s") ;;
+    e2e-live-nats) step e2e-live-nats s_e2e_live_nats ;;
+    *) echo "unknown step '$s' (have: ${ALL[*]} e2e-live-nats)"; RESULT[$s]="FAIL (unknown step)"; ORDER+=("$s") ;;
   esac
 done
 
