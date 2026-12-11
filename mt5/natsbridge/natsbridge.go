@@ -122,7 +122,10 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	}
 	// Registered before the first Subscribe: if nc closes after that, the
 	// CLOSED event waits in the channel's buffer for watch. If nc is already
-	// closed, Subscribe fails.
+	// closed, Subscribe fails. This order is reviewed, not tested: a close
+	// that lands between Subscribe and the end of NewServer cannot be timed
+	// from outside, and registering later would leave Accept and idle
+	// Terminals waiting after such a close. Keep it first.
 	s.status = nc.StatusChanged(nats.CLOSED)
 	fail := func(err error) (*Server, error) {
 		nc.RemoveStatusListener(s.status)

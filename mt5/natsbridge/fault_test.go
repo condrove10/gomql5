@@ -1505,7 +1505,9 @@ func TestSubscribePermissionDenied(t *testing.T) {
 	}
 
 	for user, subj := range map[string]string{"nohello": natsbridge.SubjectHello, "nobye": natsbridge.SubjectBye} {
-		srv, err := natsbridge.NewServer(conn(user, "go"), natsbridge.Config{})
+		nc := conn(user, "go")
+		n0 := closedListeners(t, nc)
+		srv, err := natsbridge.NewServer(nc, natsbridge.Config{})
 		if err == nil {
 			srv.Close()
 			t.Fatalf("%s: NewServer succeeded although the subscription to %s is refused", user, subj)
@@ -1516,6 +1518,10 @@ func TestSubscribePermissionDenied(t *testing.T) {
 		if !errors.Is(err, nats.ErrPermissionViolation) || !strings.Contains(err.Error(), `"`+subj+`"`) ||
 			!strings.HasPrefix(err.Error(), "natsbridge: subscribe "+subj+": ") {
 			t.Fatalf("%s: NewServer err = %v, want \"natsbridge: subscribe %s: \" and nats.ErrPermissionViolation for %q", user, err, subj, subj)
+		}
+		// The failed NewServer leaves no status listener on the caller's nc.
+		if n := closedListeners(t, nc); n != n0 {
+			t.Fatalf("%s: CLOSED listeners %d -> %d after a failed NewServer, want unchanged", user, n0, n)
 		}
 	}
 
