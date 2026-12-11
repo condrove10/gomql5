@@ -38,8 +38,9 @@ import (
 //     and a UTF-8 byte count, 4096-byte line limit. SendConnect: the exact
 //     CONNECT object. Subscribe/Publish: SUB and PUB lines, sids from 1.
 //     Flush: PING and wait for its PONG.
-//   - GoBridge.mq5 NatsOnReady/PublishHello/NatsRpc/NatsEvent/ByeJson: SUB
-//     rpc (sid 1), SUB discover (sid 2), hello, replies (an E_FAIL reply when
+//   - GoBridge.mq5 NatsOnReady/PublishHello/NatsRpc/NatsEvent/ByeJson/
+//     NatsDiscover: SUB rpc (sid 1), SUB discover (sid 2), hello (after
+//     OnDiscover on a discover), replies (an E_FAIL reply when
 //     the response exceeds max_payload), events, bye. Respond, ErrorJson and
 //     PollTicks: the reply and event objects, with the EA's keys in the EA's
 //     order (WireResult, WireError, WireEvent). The result and data values
@@ -63,6 +64,11 @@ type WireEA struct {
 	FragmentSize int
 	// ConnectTimeout bounds each TCP connect (Open's connect_ms, default 3 s).
 	ConnectTimeout time.Duration
+	// OnDiscover runs on gomql5.discover, on the read loop, before the hello
+	// that answers it: GoBridge.mq5 NatsDiscover clears its tick
+	// subscriptions there (docs/protocol.md). A test whose Handlers keep
+	// subscription state resets it here.
+	OnDiscover func()
 
 	ea         *FakeEA
 	conn       net.Conn
@@ -874,8 +880,8 @@ func (w *WireEA) connectLine() string {
 }
 
 // onMsg dispatches a received message like NatsTimer: rpc requests are
-// answered on the reply subject (also on SubscribeRPC's sids), discover is
-// answered with the hello.
+// answered on the reply subject (also on SubscribeRPC's sids), discover runs
+// OnDiscover (NatsDiscover's clear) and is then answered with the hello.
 func (w *WireEA) onMsg(sid int, reply string, data []byte) error {
 	w.mu.Lock()
 	rpc := sid == sidRPC || w.rpcSids[sid]
@@ -901,6 +907,9 @@ func (w *WireEA) onMsg(sid int, reply string, data []byte) error {
 		}
 		return w.Publish(reply, "", out)
 	case sid == sidDiscover:
+		if w.OnDiscover != nil {
+			w.OnDiscover()
+		}
 		return w.PublishHello()
 	}
 	return nil

@@ -164,7 +164,11 @@ func (t *Terminal) OrderSend(ctx context.Context, req TradeRequest) (OrderSendRe
 	return r, t.Call(ctx, MethodOrderSend, req.params(), &r)
 }
 
-// SubscribeTicks asks the EA to stream ticks for symbol to Ticks().
+// SubscribeTicks asks the EA to stream ticks for symbol to Ticks(). The
+// subscriptions are the EA's, one set for all Go clients: the EA clears them
+// when it reconnects and, over NATS, on every gomql5.discover (each
+// natsbridge.NewServer, a Go process starting), so subscribe again on every
+// Terminal that Accept returns (docs/protocol.md).
 func (t *Terminal) SubscribeTicks(ctx context.Context, symbol string) error {
 	return t.Call(ctx, MethodSubscribeTicks, map[string]any{"symbol": symbol}, nil)
 }

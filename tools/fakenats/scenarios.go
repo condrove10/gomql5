@@ -28,7 +28,7 @@ var scenarios = []scenario{
 	{"d", "-ERR 'Authorization Violation': reconnect with backoff, no tight loop", scenarioD, false, false},
 	{"f", "WebSocket upgrade refused (HTTP 400): fallback to nats-tcp", scenarioF, false, false},
 	{"h", "tiny max_payload: error reply instead of an oversized PUB", scenarioH, false, false},
-	{"i", "gomql5.discover gets a hello at once, off the heartbeat schedule", scenarioI, false, false},
+	{"i", "gomql5.discover gets a hello at once, off the heartbeat schedule, after clearing the tick subscriptions", scenarioI, false, false},
 	{"j", "event over max_payload: dropped and logged, the connection stays up", scenarioJ, false, false},
 	{"k", "silent server (no PONG, no FIN/RST): the EA's PINGs find it dead, it reconnects", scenarioK, false, false},
 	{"y", "bye on OnDeinit: own connection, new connection, none for an unannounced session", scenarioY, false, false},

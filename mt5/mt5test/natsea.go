@@ -16,8 +16,13 @@ import (
 // NATSFakeEA behaves like GoBridge.mq5 with InpTransport=nats: it connects
 // to a NATS server, answers requests on gomql5.<node>.rpc with the same
 // Handlers as FakeEA, publishes its hello on gomql5.hello (on connect, every
-// HeartbeatInterval and in reply to gomql5.discover), publishes events on
+// HeartbeatInterval and in reply to gomql5.discover, after OnDiscover), publishes events on
 // gomql5.<node>.evt.<event> and says bye on gomql5.bye.
+//
+// Requests and discovers are served by one goroutine in the order the NATS
+// server delivered them, as NatsTimer's Next loop does on the EA: a request
+// sent right behind a discover on the same connection is served after the
+// discover's OnDiscover, never before it.
 //
 // The subjects are spelled out here, not taken from mt5/natsbridge, so the
 // fake checks the wire contract of docs/protocol.md independently.
@@ -34,6 +39,11 @@ type NATSFakeEA struct {
 	// ticks share the one MQL5 thread: a handler that blocks also stops the
 	// heartbeat, and the hello that was due goes out right after it returns.
 	SingleThreaded bool
+	// OnDiscover runs on gomql5.discover before the hello that answers it
+	// (on the EA's thread when SingleThreaded). GoBridge.mq5 clears its tick
+	// subscriptions there (docs/protocol.md: one Go process controls them);
+	// a test whose Handlers keep subscription state resets it here.
+	OnDiscover func()
 
 	ea     *FakeEA // request recording and dispatch
 	nc     *nats.Conn
@@ -42,7 +52,13 @@ type NATSFakeEA struct {
 	thread sync.Mutex // the MQL5 thread when SingleThreaded
 	stopHB chan struct{}
 	hbDone chan struct{}
+	stopRx chan struct{} // ends the dispatch goroutine
 }
+
+// dispatchBuffer bounds the requests and discovers waiting for the dispatch
+// goroutine; past it nats.go drops the message as a slow consumer, as it
+// would for an async subscription past its pending limit.
+const dispatchBuffer = 4096
 
 // NewNATS returns a NATS fake EA for node with the same default hello and
 // handlers as New and a fresh random session.
@@ -69,31 +85,21 @@ func (f *NATSFakeEA) Connect(url string, opts ...nats.Option) error {
 		return err
 	}
 	f.nc = nc
-	rpc, err := nc.Subscribe("gomql5."+f.Hello.Node+".rpc", func(m *nats.Msg) {
-		defer f.onThread()()
-		out, reply, err := f.ea.answer(m.Data)
-		if err != nil || !reply {
-			return
-		}
-		if err := m.Respond(out); err != nil && nc.IsConnected() {
-			// As GoBridge.mq5 NatsRpc does: a response the client refuses
-			// (over the server's max_payload) is replaced by an error
-			// response, so the call fails at once instead of timing out.
-			_ = m.Respond(tooLarge(m.Data, err))
-		}
-	})
+	// One channel for both subjects: nats.go fills it from its read loop in
+	// wire order (two async subscriptions would each get a goroutine).
+	msgs := make(chan *nats.Msg, dispatchBuffer)
+	rpc, err := nc.ChanSubscribe("gomql5."+f.Hello.Node+".rpc", msgs)
 	if err != nil {
 		nc.Close()
 		return err
 	}
 	f.rpc = rpc
-	if _, err := nc.Subscribe("gomql5.discover", func(*nats.Msg) {
-		defer f.onThread()()
-		_ = f.PublishHello()
-	}); err != nil {
+	if _, err := nc.ChanSubscribe("gomql5.discover", msgs); err != nil {
 		nc.Close()
 		return err
 	}
+	f.stopRx = make(chan struct{})
+	go f.dispatch(msgs, rpc, f.stopRx)
 	if err := f.PublishHello(); err != nil {
 		nc.Close()
 		return err
@@ -107,6 +113,43 @@ func (f *NATSFakeEA) Connect(url string, opts ...nats.Option) error {
 		go f.heartbeat(f.HeartbeatInterval, f.stopHB, f.hbDone)
 	}
 	return nil
+}
+
+// dispatch serves requests and discovers one at a time, in wire order.
+func (f *NATSFakeEA) dispatch(msgs <-chan *nats.Msg, rpc *nats.Subscription, stop <-chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case m := <-msgs:
+			if m.Sub == rpc {
+				if rpc.IsValid() { // StopServing drops what is still queued
+					f.serveRPC(m)
+				}
+				continue
+			}
+			release := f.onThread()
+			if f.OnDiscover != nil {
+				f.OnDiscover()
+			}
+			_ = f.PublishHello()
+			release()
+		}
+	}
+}
+
+func (f *NATSFakeEA) serveRPC(m *nats.Msg) {
+	defer f.onThread()()
+	out, reply, err := f.ea.answer(m.Data)
+	if err != nil || !reply {
+		return
+	}
+	if err := m.Respond(out); err != nil && f.nc.IsConnected() {
+		// As GoBridge.mq5 NatsRpc does: a response the client refuses
+		// (over the server's max_payload) is replaced by an error
+		// response, so the call fails at once instead of timing out.
+		_ = m.Respond(tooLarge(m.Data, err))
+	}
 }
 
 func (f *NATSFakeEA) heartbeat(every time.Duration, stop, done chan struct{}) {
@@ -223,5 +266,9 @@ func (f *NATSFakeEA) Close() error {
 	}
 	f.StopHeartbeat()
 	f.nc.Close()
+	if f.stopRx != nil {
+		close(f.stopRx) // a handler still running finishes first
+		f.stopRx = nil
+	}
 	return nil
 }

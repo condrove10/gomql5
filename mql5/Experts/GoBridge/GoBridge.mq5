@@ -1267,6 +1267,20 @@ void NatsLost()
    g_next_connect=GetTickCount64()+(ulong)MathMax(InpReconnectMs,100);
   }
 
+// gomql5.discover: a Go process started. One Go process controls the tick
+// subscriptions (docs/protocol.md), so the ones made before are dropped
+// first; the hello that answers the discover then finds none, and the new
+// process subscribes after Accept.
+void NatsDiscover()
+  {
+   int n=ArraySize(g_subs);
+   ArrayResize(g_subs,0);
+   ArrayResize(g_sub_last,0);
+   if(n>0)
+      PrintFormat("GoBridge: discover cleared %d tick subscription(s)",n);
+   PublishHello();
+  }
+
 void NatsOnReady()
   {
    g_sid_rpc=g_nats.Subscribe("gomql5."+g_node+".rpc");
@@ -1353,7 +1367,7 @@ void NatsTimer()
          NatsRpc(reply,data);
       else
          if(sid==g_sid_discover)
-            PublishHello();
+            NatsDiscover();
      }
    if(g_nats.Ready() && now>=g_next_hello)
      {

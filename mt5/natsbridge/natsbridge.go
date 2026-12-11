@@ -95,7 +95,7 @@ type Server struct {
 
 // NewServer subscribes to gomql5.hello and gomql5.bye on nc and publishes
 // gomql5.discover, so EAs that are already running announce themselves at
-// once. It fails with an error wrapping nats.ErrPermissionViolation when the
+// once (and drop the tick subscriptions they had; see Discover). It fails with an error wrapping nats.ErrPermissionViolation when the
 // NATS server refuses either subscription. The caller keeps ownership of nc:
 // Server.Close does not close it. The Server watches nc for nats.CLOSED with
 // its own status listener (the caller's ClosedHandler is left alone) and
@@ -169,8 +169,11 @@ func (s *Server) watch() {
 	}
 }
 
-// Discover publishes gomql5.discover; every connected EA replies with its
-// hello. NewServer calls it once.
+// Discover publishes gomql5.discover; every connected EA, of every node,
+// clears its tick subscriptions, then replies with its hello
+// (docs/protocol.md: one Go process controls them). NewServer calls it once,
+// so subscribe after Accept; another process's NewServer clears this one's
+// subscriptions on every node.
 func (s *Server) Discover() error {
 	if err := s.nc.Publish(SubjectDiscover, []byte("{}")); err != nil {
 		return fmt.Errorf("natsbridge: publish %s: %w", SubjectDiscover, err)

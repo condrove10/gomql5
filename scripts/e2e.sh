@@ -36,14 +36,18 @@
 #                                 connection and natsbridge.Server) gets the same
 #                                 node and session from the EA's reply to
 #                                 discover (within 1s of a heartbeat hello, so
-#                                 not the next heartbeat, 2s later); tick
-#                                 subscriptions are the EA's, shared by both
-#                                 clients (pinned 2c: its unsubscribe_ticks("")
+#                                 not the next heartbeat, 2s later); that
+#                                 discover clears the first client's tick
+#                                 subscription (decision 2c); after that the
+#                                 subscriptions are the EA's, one set shared
+#                                 by both clients (its unsubscribe_ticks("")
 #                                 removes the first one's)
 #                      restart    nats-* only: the Go side closes and starts
 #                                 again; discover finds the same session (timed
-#                                 as for clients), which kept the dead
-#                                 process's tick subscriptions (pinned 2c)
+#                                 as for clients) and clears the dead
+#                                 process's tick subscriptions (decision 2c):
+#                                 no tick before the new process subscribes,
+#                                 one right after
 #                      node       nats-* only: the EA's node id follows the login
 #                                 while it runs (424242, 777001, then logged out):
 #                                 bye for the old node, the new node with a new

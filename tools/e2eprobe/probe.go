@@ -28,8 +28,8 @@ type config struct {
 	Symbol    string
 	Large     bool
 	Reconnect bool
-	Clients   bool // a second Go client on the same EA (shared subscriptions)
-	Restart   bool // the Go side restarts while the EA keeps running
+	Clients   bool // a second Go client on the same EA (its discover clears the subscriptions, then one shared set)
+	Restart   bool // the Go side restarts while the EA keeps running (its discover clears the subscriptions)
 	Node      bool // the EA's node id follows the login (SetLogin)
 
 	AcceptWait time.Duration // first EA hello
@@ -442,26 +442,42 @@ func (p *probe) call(ctx context.Context, check, who string, term *mt5.Terminal,
 // client (a, subscribed to Symbol with its first tick received) uses, and
 // pins down what docs/protocol.md "NATS transport" says about it: both get a
 // Terminal for the same (node, session), the second one from the EA's reply
-// to its discover (discoverAccept); tick subscriptions belong to the EA,
-// not to a client (PINNED 2c: steps 2 and 3 encode today's shared
-// subscriptions; fix F3 flips them); events reach every client. The EA sends a symbol's tick
-// when it is new to the subscription or when the quote changes, so the check
-// needs the unchanging quote of a terminal without an account (scripts/e2e.sh
-// never logs in):
+// to its discover (discoverAccept); tick subscriptions belong to the EA, one
+// set for all clients, and one Go process controls them: the second client's
+// discover clears the first one's (decision 2c); events reach every client.
+// The EA sends a symbol's tick when it is new to the subscription or when the
+// quote changes, so the check needs the unchanging quote of a terminal
+// without an account (scripts/e2e.sh never logs in):
 //
-//  1. control: a's repeated subscribe_ticks brings no tick (a's subscription
-//     is live and the quote has not moved);
-//  2. b's subscribe_ticks brings no tick either: b shares a's subscription;
-//  3. b's unsubscribe_ticks("") and then a's subscribe_ticks bring a tick to
-//     a: b removed a's subscription. The same tick reaches b.
+//  1. control, before the second client starts: a's repeated
+//     subscribe_ticks brings no tick (a's subscription is live and the quote
+//     has not moved);
+//  2. after b's discover, b's subscribe_ticks brings a tick, to b and to a:
+//     the discover dropped a's subscription, so the symbol is new again;
+//  3. a's subscribe_ticks then brings none: the set is the EA's, shared;
+//  4. b's unsubscribe_ticks("") and then a's subscribe_ticks bring a tick to
+//     a: b removed the subscription a shares. The same tick reaches b.
 func (p *probe) clients(ctx context.Context, a *mt5.Terminal) error {
 	const check = "clients"
 	ah := a.Hello()
+	sym := p.cfg.Symbol
 	nc, err := p.cfg.Dial()
 	if err != nil {
 		return failf(check, "second client: connect: %w", err)
 	}
 	defer nc.Close()
+
+	if err := p.call(ctx, check, "first client", a, true, sym); err != nil {
+		return err
+	}
+	tk, who, err := p.quietHellos(ctx, check, nc, ah, a, nil, "first client", "")
+	if err != nil {
+		return err
+	}
+	if tk != nil {
+		return failf(check, "the first client's repeated subscribe_ticks %s brought a tick to the %s: the check needs an unchanging quote (a terminal without an account) and an EA that sends a tick only when it is new to the subscription", sym, who)
+	}
+
 	srv, b, took, err := p.discoverAccept(ctx, check, "second client", nc, ah)
 	if srv != nil {
 		defer srv.Close()
@@ -474,27 +490,25 @@ func (p *probe) clients(ctx context.Context, a *mt5.Terminal) error {
 	if bh.Node != ah.Node || bh.Session != ah.Session {
 		return failf(check, "second client got node=%s session=%s, want the first client's node %s session %s", bh.Node, bh.Session, ah.Node, ah.Session)
 	}
-	sym := p.cfg.Symbol
-
-	if err := p.call(ctx, check, "first client", a, true, sym); err != nil {
-		return err
-	}
-	tk, who, err := p.quietHellos(ctx, check, nc, ah, a, b, "first client", "second client")
-	if err != nil {
-		return err
-	}
-	if tk != nil {
-		return failf(check, "the first client's repeated subscribe_ticks %s brought a tick to the %s: the check needs an unchanging quote (a terminal without an account) and an EA that sends a tick only when it is new to the subscription", sym, who)
-	}
 
 	if err := p.call(ctx, check, "second client", b, true, sym); err != nil {
+		return err
+	}
+	if _, err := p.waitTick(ctx, b); err != nil {
+		return failf(check, "second client, subscribe_ticks %s after its discover: %v: the EA kept the first client's subscription across the second client's discover (decision 2c, docs/protocol.md: a discover clears the tick subscriptions)", sym, err)
+	}
+	if _, err := p.waitTick(ctx, a); err != nil {
+		return failf(check, "first client: the tick the second client subscribed to: %v: events no longer reach every Go client of the node (docs/protocol.md)", err)
+	}
+
+	if err := p.call(ctx, check, "first client", a, true, sym); err != nil {
 		return err
 	}
 	if tk, who, err = p.quietHellos(ctx, check, nc, ah, a, b, "first client", "second client"); err != nil {
 		return err
 	}
 	if tk != nil {
-		return failf(check, "the second client's subscribe_ticks %s brought a tick to the %s: tick subscriptions are no longer shared by the Go clients of an EA (pinned 2c, docs/protocol.md: if fix F3 changed this on purpose, flip this check)", sym, who)
+		return failf(check, "the first client's subscribe_ticks %s after the second client's brought a tick to the %s: tick subscriptions are no longer one set per EA, shared by its Go clients (docs/protocol.md)", sym, who)
 	}
 
 	if err := p.call(ctx, check, "second client", b, false, ""); err != nil {
@@ -505,12 +519,12 @@ func (p *probe) clients(ctx context.Context, a *mt5.Terminal) error {
 	}
 	ta, err := p.waitTick(ctx, a)
 	if err != nil {
-		return failf(check, "first client, subscribe_ticks %s after the second client's unsubscribe_ticks(all): %v: the second client no longer removes the first one's subscription (pinned 2c, docs/protocol.md: if fix F3 changed this on purpose, flip this check)", sym, err)
+		return failf(check, "first client, subscribe_ticks %s after the second client's unsubscribe_ticks(all): %v: the second client no longer removes the first one's subscription (docs/protocol.md: an empty unsubscribe_ticks clears the EA's set)", sym, err)
 	}
 	if _, err := p.waitTick(ctx, b); err != nil {
 		return failf(check, "second client: the tick the first client subscribed to: %v: events no longer reach every Go client of the node (docs/protocol.md)", err)
 	}
-	p.printf("clients: ok second client on node=%s session=%s, found by discover in %v (bound %v); its subscribe_ticks %s: no tick in %d hellos (shares the first client's subscription); after its unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (%s), delivered to both clients",
+	p.printf("clients: ok second client on node=%s session=%s, found by discover in %v (bound %v); its discover cleared the first client's subscription (its subscribe_ticks %s gave a tick to both clients); the first client's subscribe_ticks then gave none in %d hellos (one set per EA); after the second client's unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (%s), delivered to both clients",
 		bh.Node, bh.Session, took.Round(time.Millisecond), p.cfg.DiscoverWithin, sym, p.cfg.QuietHellos, mt5.ServerTimeMsc(ta.TimeMsc).Format("15:04:05.000"))
 	return nil
 }
@@ -559,15 +573,15 @@ func (p *probe) discoverAccept(ctx context.Context, check, who string, nc *nats.
 
 // restart replaces the Go side as a restarted process would: the first
 // process goes away without unsubscribing anything (its natsbridge.Server and
-// NATS connection close), a new connection and Server start. It pins down
-// what docs/protocol.md "NATS transport" says: the running EA is found again
-// as the same (node, session) by its reply to discover (discoverAccept), and it kept the tick subscriptions of the dead
-// process (PINNED 2c: fix F3 flips this part; Symbol was subscribed): either its ticks arrive before the new
-// process subscribes (a moving quote), or the new process's subscribe_ticks
-// brings no tick, because the symbol is already subscribed (the unchanging
-// quote of a terminal without an account). unsubscribe_ticks("") then
-// subscribe_ticks must bring a tick: that is how an application starts from
-// a clean state. Returns the new Terminal (old on failure, for run to close).
+// NATS connection close; Symbol was subscribed), a new connection and Server
+// start. It pins down what docs/protocol.md "NATS transport" says: the
+// running EA is found again as the same (node, session) by its reply to
+// discover (discoverAccept), and that discover cleared the dead process's
+// tick subscriptions (decision 2c): no tick arrives before the new process
+// subscribes, even on a moving quote, and its subscribe_ticks brings a tick
+// at once, even on the unchanging quote of a terminal without an account
+// (the symbol is new to the EA's set again). A repeated subscribe_ticks then
+// brings none. Returns the new Terminal (old on failure, for run to close).
 func (p *probe) restart(ctx context.Context, old *mt5.Terminal) (*mt5.Terminal, error) {
 	const check = "restart"
 	oh := old.Hello()
@@ -598,48 +612,36 @@ func (p *probe) restart(ctx context.Context, old *mt5.Terminal) (*mt5.Terminal, 
 		return term, failf(check, "restarted process got node=%s session=%s, want the running EA's node %s session %s", nh.Node, nh.Session, oh.Node, oh.Session)
 	}
 	sym := p.cfg.Symbol
-	how := ""
 	tk, _, err := p.quietHellos(ctx, check, nc, nh, term, nil, "new", "")
 	if err != nil {
 		return term, err
 	}
 	if tk != nil {
-		how = fmt.Sprintf("its %s ticks arrived before the new process subscribed", tk.Symbol)
-	} else {
-		if err := p.call(ctx, check, "new process", term, true, sym); err != nil {
-			return term, err
-		}
-		if tk, _, err = p.quietHellos(ctx, check, nc, nh, term, nil, "new", ""); err != nil {
-			return term, err
-		}
-		if tk != nil {
-			// A tick after the first subscribe does not yet prove the EA
-			// dropped the old subscription: a subscribe that re-sends the
-			// tick on every call brings one too. Repeat the subscribe to
-			// tell the two apart; otherwise a resend fault is blamed on the
-			// restart.
-			if err := p.call(ctx, check, "new process", term, true, sym); err != nil {
-				return term, err
-			}
-			again, _, err := p.quietHellos(ctx, check, nc, nh, term, nil, "new", "")
-			if err != nil {
-				return term, err
-			}
-			if again != nil {
-				return term, failf(check, "the restarted process's repeated subscribe_ticks %s brought a tick: subscribe_ticks re-sends the tick on every call (not a restart problem)", sym)
-			}
-			return term, failf(check, "the restarted process's subscribe_ticks %s brought a tick: the EA no longer keeps the dead process's tick subscriptions (pinned 2c, docs/protocol.md: if fix F3 changed this on purpose, flip this check)", sym)
-		}
-		how = fmt.Sprintf("subscribe_ticks %s gave no tick in %d hellos", sym, p.cfg.QuietHellos)
+		return term, failf(check, "a %s tick reached the restarted process before it subscribed: the EA still streams the dead process's subscription after the discover (decision 2c, docs/protocol.md: a discover clears the tick subscriptions)", tk.Symbol)
 	}
-	if err := p.call(ctx, check, "new process", term, false, ""); err != nil {
+	if err := p.call(ctx, check, "new process", term, true, sym); err != nil {
 		return term, err
 	}
-	if err := p.tickAfterSubscribe(ctx, term, check, "restart: tick"); err != nil {
+	first, err := p.waitTick(ctx, term)
+	if err != nil {
+		return term, failf(check, "the restarted process's subscribe_ticks %s: %v: the EA kept the dead process's subscription across the discover, so the symbol was not new to it (decision 2c, docs/protocol.md: a discover clears the tick subscriptions)", sym, err)
+	}
+	p.printf("restart: tick %s %s bid=%v ask=%v", first.Symbol,
+		mt5.ServerTimeMsc(first.TimeMsc).Format("15:04:05.000"), first.Bid, first.Ask)
+	if err := p.call(ctx, check, "new process", term, true, sym); err != nil {
 		return term, err
 	}
-	p.printf("restart: ok node=%s session %s found again by discover in %v (bound %v); the dead process's subscription was kept (%s); tick after unsubscribe_ticks(all) + subscribe_ticks",
-		nh.Node, nh.Session, took.Round(time.Millisecond), p.cfg.DiscoverWithin, how)
+	again, _, err := p.quietHellos(ctx, check, nc, nh, term, nil, "new", "")
+	if err != nil {
+		return term, err
+	}
+	if again != nil {
+		// The tick after the first subscribe proves the clear only when
+		// subscribe_ticks does not re-send the tick on every call.
+		return term, failf(check, "the restarted process's repeated subscribe_ticks %s brought a tick: subscribe_ticks re-sends the tick on every call, so the tick after the first one proves nothing", sym)
+	}
+	p.printf("restart: ok node=%s session %s found again by discover in %v (bound %v); the discover cleared the dead process's subscription (no tick in %d hellos before subscribing; subscribe_ticks %s gave a tick, a repeated one none in %d hellos)",
+		nh.Node, nh.Session, took.Round(time.Millisecond), p.cfg.DiscoverWithin, p.cfg.QuietHellos, sym, p.cfg.QuietHellos)
 	return term, nil
 }
 

@@ -184,7 +184,9 @@ as the record, on reconnect and periodically.
 ### Reconnects
 
 A reconnecting EA is a **new** `Terminal` from `Accept`, and subscriptions do
-not carry over. Loop:
+not carry over. Over NATS the same holds for a running EA that a (re)started
+Go process finds through `gomql5.discover`: the discover clears its tick
+subscriptions, and one Go process controls them. Loop:
 
 ```go
 for {
