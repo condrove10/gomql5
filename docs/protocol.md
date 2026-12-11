@@ -141,6 +141,12 @@ Lifecycle, as seen from Go:
   `bye`, is closed with `ErrClosed`.
 * A request with no subscriber (NATS "no responders") fails at once with
   `ErrClosed`. Request ids stay unique per Go client.
+* When the Go client's own NATS connection closes for good (the caller
+  closes it, or its reconnect attempts run out), the `natsbridge.Server`
+  shuts down: every terminal it created closes with `ErrClosed`, and
+  `Accept` returns an error matching both `ErrServerClosed` and
+  `nats.ErrConnectionClosed`. `Server.Close` alone returns plain
+  `ErrServerClosed` from `Accept` and leaves the connection open.
 * Tick subscriptions belong to the EA, not to a Go client. Every Go client
   of a node shares them, and an empty `unsubscribe_ticks` clears them for
   all of them. They outlive a Go client that goes away without
