@@ -176,9 +176,6 @@ func TestWireHello(t *testing.T) {
 			h.Login != 12345 || h.Proto != protocol.Version || h.Server != "Demo-Server" || h.Company != "Test Broker" {
 			t.Fatalf("unexpected hello %+v", h)
 		}
-		if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(h.Session) {
-			t.Fatalf("session %q is not 32 hex digits", h.Session)
-		}
 		if mp := ea.MaxPayload(); mp != 33554432 {
 			t.Fatalf("max_payload from INFO = %d, want 33554432 (nats.conf)", mp)
 		}

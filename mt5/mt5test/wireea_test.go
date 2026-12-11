@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -185,6 +186,25 @@ func TestWireEAMatchesMQL5Source(t *testing.T) {
 	}
 	if len(eaKeys) == 0 || !slices.Equal(helloKeys, eaKeys) {
 		t.Fatalf("hello keys %q, GoBridge.mq5 PublishHello %q", helloKeys, eaKeys)
+	}
+	// The quoted string values in PublishHello must equal what the WireEA
+	// sends. type is the only literal, and it must be protocol.TypeHello,
+	// or natsbridge rejects every real hello.
+	eaLit := map[string]string{}
+	for _, m := range regexp.MustCompile(`w\.KStr\("([a-z_]+)","([^"]*)"\)`).FindAllStringSubmatch(ph, -1) {
+		eaLit[m[1]] = m[2]
+	}
+	if want := map[string]string{"type": protocol.TypeHello}; !maps.Equal(eaLit, want) {
+		t.Fatalf("PublishHello literals %v, want %v", eaLit, want)
+	}
+	var hm map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSuffix(body, "\r\n")), &hm); err != nil {
+		t.Fatalf("hello %q: %v", body, err)
+	}
+	for k, v := range eaLit {
+		if hm[k] != v {
+			t.Errorf("hello %s = %v, GoBridge.mq5 PublishHello %q", k, hm[k], v)
+		}
 	}
 	w.Close()
 	srv.close()
