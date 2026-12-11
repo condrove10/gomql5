@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Build: F1-F6 (approved) | ATTENDED | On | 2026-12-11 |
+| NATS bridge (EA ws/tcp + Go nats.go) | Finish: T1-T4 + F1-F6 merged on feat/nats-bridge; final gate PASS; docs + maps done | ATTENDED | On | 2026-12-11 |
 | CODEX session-6 review: diff + claim parity | Done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
@@ -31,15 +31,15 @@ gitGraph
 
 | Worktree path | Branch | Task | Stage | Last commit | Next step | Tier |
 |---|---|---|---|---|---|---|
-| /home/condrove10/github/gomql5 | feat/nats-bridge (local only) | NATS bridge | Gate | 83e1f4f ea: read the WebSocket close code before echoing the close frame | approve F1-F6 | top |
+| /home/condrove10/github/gomql5 | feat/nats-bridge (local only) | NATS bridge | Finish | 80f8967 maps: NATS transport in the area maps | user: push/PR decision | top |
 | /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-1 | test/t1 | T1 | Merged | 558f370 client: pin both subDenied guards and fix a lifecycle failure message | - | - |
 | /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-2 | test/t2 | T2 | Merged | 3adb1e9 client: build wire EA replies and events from the EA source, test decoder limits | - | - |
 | /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-3 | test/t3 | T3 | Merged | ecb8309 ea: fakenats checks tested without a terminal, heartbeat hellos checked, usage errors before docker | - | - |
 | /home/condrove10/github/gomql5/.claude/worktrees/t4 | test/t4 | T4 | Merged | 0663e3e tooling: e2eprobe clients and restart time the discover reply against the heartbeat | - | - |
-| /home/condrove10/github/gomql5/.claude/worktrees/fix-f12 | fix/f12 | F1+F2 | Build | f2e0b0c tooling: status after merging T1-T4 and the F1-F6 plan | build | top |
-| /home/condrove10/github/gomql5/.claude/worktrees/fix-f3 | fix/f3 | F3 | Build | f2e0b0c tooling: status after merging T1-T4 and the F1-F6 plan | build | top |
-| /home/condrove10/github/gomql5/.claude/worktrees/fix-f4 | fix/f4 | F4 | Build | f2e0b0c tooling: status after merging T1-T4 and the F1-F6 plan | build | top |
-| /home/condrove10/github/gomql5/.claude/worktrees/fix-f56 | fix/f56 | F5+F6 | Build | f2e0b0c tooling: status after merging T1-T4 and the F1-F6 plan | build | top |
+| /home/condrove10/github/gomql5/.claude/worktrees/fix-f12 | fix/f12 | F1+F2 | Merged | b8dff19 nats: reserve node ids hello and bye; warn on a present heartbeat_ms 0 | - | - |
+| /home/condrove10/github/gomql5/.claude/worktrees/fix-f3 | fix/f3 | F3 | Merged | d988e51 tooling: discover and a request behind it in wire order; global discover documented | - | - |
+| /home/condrove10/github/gomql5/.claude/worktrees/fix-f4 | fix/f4 | F4 | Merged | aaea116 tests: pin the F4 refusal block, the MAX_FRAME boundary and the refused ping | - | - |
+| /home/condrove10/github/gomql5/.claude/worktrees/fix-f56 | fix/f56 | F5+F6 | Merged | 0eb42b2 client: pin that NewServer failures and Server.Close remove the status listener | - | - |
 | /home/condrove10/github/gomql5-nats-go | feat/nats-go | N2-N4 | Merged | d4b2c59 examples: -transport nats and -nats-url for examples/basic | - | - |
 | /home/condrove10/github/gomql5-nats-ea | feat/nats-ea | N5-N7 | Merged | 9bc02aa ea: nats.conf and entrypoint presets for the NATS transport | - | - |
 
@@ -54,23 +54,23 @@ gitGraph
 | N5 | MQL5 WebSocket client (RFC 6455, masked binary, ping/pong/close, no compression) | `mql5/Include/GoBridge/Ws.mqh` (new) | MetaEditor compile 0 errors; e2e | top | Done (merged 67d9430) |
 | N6 | MQL5 NATS client (INFO/CONNECT/PING/PONG/SUB/PUB/MSG/-ERR), ws then nats:// fallback | `mql5/Include/GoBridge/Nats.mqh` (new) | e2e nats-ws and forced fallback | top | Done (merged 67d9430) |
 | N7 | EA transport input `direct` / `nats`, node id, publish events | `GoBridge.mq5` | e2e all transports | top | Done (merged 67d9430) |
-| N8 | nats-server service + config (ws listener, auth), copy new .mqh, allow-list NATS host | `docker-compose.yml`, `docker/nats/`, `entrypoint.sh` | e2e | cheap | Planned |
-| N9 | e2e: `--transport direct|nats-ws|nats-tcp` | `scripts/e2e.sh`, shell tests | stub tests fail first; real PASS lines | top | Planned |
-| N10 | Docs and maps | README, `docs/docker.md`, ROADMAP, `.claude/maps` | anchors one hit | cheap | Planned |
-| T1 | Go fault tests: natsbridge + NATS FakeEA on embedded nats-server (server restart, slow consumer/drops, oversized payload, malformed hello, duplicate session, permission -ERR, discover race) | `mt5/natsbridge`, `mt5/mt5test` | each fails first; race x20 | top | Approved |
-| T2 | Wire-conformance fake EA in Go: raw RFC 6455 masked frames + raw NATS text (no nats.go), byte-for-byte what Ws.mqh/Nats.mqh send, against embedded server and `docker/nats/nats.conf` (ws listener, users, permissions, 32 MiB) | `mt5/mt5test` (new) | fails on a broken frame/permission | top | Approved |
-| T3 | Scripted fake NATS server (Go, TCP + WS) the REAL compiled EA connects to in the container: split frames, partial MSG, server PING, -ERR, close, ws upgrade refused -> nats-tcp fallback | `tools/fakenats` (new), `docker/mt5/test` | real EA log + assertions; each fault shown | top | Approved |
-| T4 | e2e: `scripts/e2e.sh --transport direct,nats-ws,nats-tcp` real terminal | `scripts/e2e.sh` | PASS line per transport | top | Approved |
+| N8 | nats-server service + config (ws listener, auth), copy new .mqh, allow-list NATS host | `docker-compose.yml`, `docker/nats/`, `entrypoint.sh` | e2e | cheap | Done (N8-N10 row) |
+| N9 | e2e: `--transport direct|nats-ws|nats-tcp` | `scripts/e2e.sh`, shell tests | stub tests fail first; real PASS lines | top | Done (T4) |
+| N10 | Docs and maps | README, `docs/docker.md`, ROADMAP, `.claude/maps` | anchors one hit | cheap | Done (N8-N10 row) |
+| T1 | Go fault tests: natsbridge + NATS FakeEA on embedded nats-server (server restart, slow consumer/drops, oversized payload, malformed hello, duplicate session, permission -ERR, discover race) | `mt5/natsbridge`, `mt5/mt5test` | each fails first; race x20 | top | Done |
+| T2 | Wire-conformance fake EA in Go: raw RFC 6455 masked frames + raw NATS text (no nats.go), byte-for-byte what Ws.mqh/Nats.mqh send, against embedded server and `docker/nats/nats.conf` (ws listener, users, permissions, 32 MiB) | `mt5/mt5test` (new) | fails on a broken frame/permission | top | Done |
+| T3 | Scripted fake NATS server (Go, TCP + WS) the REAL compiled EA connects to in the container: split frames, partial MSG, server PING, -ERR, close, ws upgrade refused -> nats-tcp fallback | `tools/fakenats` (new), `docker/mt5/test` | real EA log + assertions; each fault shown | top | Done |
+| T4 | e2e: `scripts/e2e.sh --transport direct,nats-ws,nats-tcp` real terminal | `scripts/e2e.sh` | PASS line per transport | top | Done |
 | T4g2 | Critic-2 gaps: EA node change at runtime, Go restart while EA runs, two Go clients on one EA (e2eprobe checks + modelEA) | `tools/e2eprobe` | fail-first per check; real e2e --check | top | Done (684055f, fixes 77e631f, 0663e3e) |
 | M1 | Challenge (Haiku robustness + Opus coverage), fix, merge test/t1-t4 into feat/nats-bridge | merges 1b3407a..873a2bd; gate fixes acaec3c (noexec TMPDIR), 83e1f4f (EA: Ws.mqh close code read before echo) | make check PASS; shell 24/24; e2e direct, nats-ws, nats-tcp x tick,large,clients,restart,node,reconnect PASS; fakenats 29 ok + w,n,v ok; race x20 | cheap+top | Done (race x20: 6 packages ok, 0 FAIL) |
-| F1 (2a) | Per-node NATS users; hello/bye move to node-scoped subjects `gomql5.hello.<node>` / `gomql5.bye.<node>`, Go drops a body whose node differs from the subject token | `docker/nats/nats.conf`, `entrypoint.sh` presets, `GoBridge.mq5` PublishHello/bye, `natsbridge` SubjectHello/Bye, `mt5test` NATSFakeEA + WireEA, `tools/fakenats`, `docs/protocol.md` Auth | TestWireNodeIsolation first two subtests flip (fail first on today's conf); forged hello on other node dropped; e2e nats-ws/tcp | top (docs cheap) | Planned |
-| F2 (2b) | Hello `heartbeat_ms` (int, optional); per-peer timeout = explicit Config.HeartbeatTimeout, else 3 x heartbeat_ms, else 6 s | `protocol.Hello`, `natsbridge` onHello/peer timer, `GoBridge.mq5` PublishHello, `mt5test`, fakenats, `docs/protocol.md` | unskip TestEAHeartbeatAboveDefaultTimeout (fails first); WireEA source parity; e2e | top (docs cheap) | Planned |
-| F3 (2c) | EA clears g_subs/g_sub_last on discover, then hello; docs: one controlling Go process, resubscribe after Accept | `GoBridge.mq5` discover branch, e2eprobe clients/restart pins + model rows, fakenats discover scenario, `docs/protocol.md` | model mResetOnDiscover becomes the correct row; real e2e --check restart,clients fail first on today's EA | top (pin flips cheap) | Planned |
-| F4 (2d) | Direct mode: oversize response -> ErrorJson(id,E_FAIL,"response too large") | `GoBridge.mq5` HandleMessage SendFrame, `docs/protocol.md`, `docs/TESTING.md` | e2e --check large direct fails fast (not 30 s); fails first on today's EA | top (docs cheap) | Planned |
-| F5 | Server watches nc CLOSED: Accept returns ErrServerClosed (wrapping nats.ErrConnectionClosed), live Terminals fail with ErrClosed | `natsbridge` NewServer/Accept | unskip TestAcceptReturnsWhenConnCloses (fails first) | top | Approved |
-| F6 | Heartbeat-failed close wraps ErrClosed (`%w: %w`) | `mt5/server.go` pingLoop | unskip TestNATSOutageLongerThanPingInterval (fails first); direct tests unchanged | cheap (exact) | Approved |
-| R | Opus review of squashed diff F1-F6; full gate; maps (cheap) | feat/nats-bridge | make check, shell, e2e all, fakenats all | top + cheap | Planned |
-| N8-N10 | compose NATS service review, e2e transports (T4 covers), docs + maps | compose, README, docs, `.claude/maps` | anchors one hit | cheap | Planned |
+| F1 (2a) | Per-node NATS users; hello/bye move to node-scoped subjects `gomql5.hello.<node>` / `gomql5.bye.<node>`, Go drops a body whose node differs from the subject token | `docker/nats/nats.conf`, `entrypoint.sh` presets, `GoBridge.mq5` PublishHello/bye, `natsbridge` SubjectHello/Bye, `mt5test` NATSFakeEA + WireEA, `tools/fakenats`, `docs/protocol.md` Auth | TestWireNodeIsolation first two subtests flip (fail first on today's conf); forged hello on other node dropped; e2e nats-ws/tcp | top (docs cheap) | Done |
+| F2 (2b) | Hello `heartbeat_ms` (int, optional); per-peer timeout = explicit Config.HeartbeatTimeout, else 3 x heartbeat_ms, else 6 s | `protocol.Hello`, `natsbridge` onHello/peer timer, `GoBridge.mq5` PublishHello, `mt5test`, fakenats, `docs/protocol.md` | unskip TestEAHeartbeatAboveDefaultTimeout (fails first); WireEA source parity; e2e | top (docs cheap) | Done |
+| F3 (2c) | EA clears g_subs/g_sub_last on discover, then hello; docs: one controlling Go process, resubscribe after Accept | `GoBridge.mq5` discover branch, e2eprobe clients/restart pins + model rows, fakenats discover scenario, `docs/protocol.md` | model mResetOnDiscover becomes the correct row; real e2e --check restart,clients fail first on today's EA | top (pin flips cheap) | Done |
+| F4 (2d) | Direct mode: oversize response -> ErrorJson(id,E_FAIL,"response too large") | `GoBridge.mq5` HandleMessage SendFrame, `docs/protocol.md`, `docs/TESTING.md` | e2e --check large direct fails fast (not 30 s); fails first on today's EA | top (docs cheap) | Done |
+| F5 | Server watches nc CLOSED: Accept returns ErrServerClosed (wrapping nats.ErrConnectionClosed), live Terminals fail with ErrClosed | `natsbridge` NewServer/Accept | unskip TestAcceptReturnsWhenConnCloses (fails first) | top | Done |
+| F6 | Heartbeat-failed close wraps ErrClosed (`%w: %w`) | `mt5/server.go` pingLoop | unskip TestNATSOutageLongerThanPingInterval (fails first); direct tests unchanged | cheap (exact) | Done |
+| R | Opus review of squashed diff F1-F6 (1 important = gate gap, fixed by run; 2 nits fixed ea2aa28, 36f071f); full gate; maps | feat/nats-bridge | make check, shell 24, e2e direct/nats-ws/nats-tcp all checks, fakenats 29 + w/n/v, 197 anchors | top + cheap | Done |
+| N8-N10 | compose NATS service review (no mismatch), e2e transports (T4), docs + maps | 51112c3, 80f8967 | anchors one hit | cheap | Done |
 | C1-C4 | Symbol retry, health poll, server_time, -check-live | `apps/goldrec/record/` | FakeEA tests, injected bugs | top, cheap (C3) | Done |
 | C5-C11, C16 | Live classifier, reasons, preflight, state promotion, title | `scripts/goldrec-e2e.sh` | Stub tests, injected bugs, real runs | top, cheap (C7, C10, C11) | Done |
 | C12-C14 | No silent skip, .env lint, state status | `scripts/session.sh`, `scripts/envlint.sh`, `Makefile` | Shell tests, injected bugs | cheap | Done |
