@@ -75,6 +75,7 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 NET=$ID-net FAKE=$ID-fake MT5=$ID-mt5
 [[ "$WS_PORT" =~ ^[0-9]+$ ]] || { echo "fakenats-ea: bad --ws-port '$WS_PORT'" >&2; exit 2; }
+[[ "$TIMEOUT" =~ ^[0-9]+$ ]] || { echo "fakenats-ea: bad --timeout '$TIMEOUT'" >&2; exit 2; }
 # The node the fake server expects: the EA's own choice when GOBRIDGE_NODE is
 # unset (no login in this container).
 FAKE_NODE=${NODE:-default}
@@ -84,6 +85,21 @@ node_env=()
 PASS=t3-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 
 say() { echo "[fakenats-ea] $*"; }
+
+# --- fake server binary (static: it runs inside the terminal image) -------------
+# Built first: `fakenats run -check` validates --only, --gap and --timeout with
+# the same flags the container gets, before any docker call.
+say "building tools/fakenats"
+CGO_ENABLED=0 go build -o "$OUT/fakenats" ./tools/fakenats || { say "FAIL: go build ./tools/fakenats"; exit 1; }
+FAKE_ARGS=(run -out /out -node "$FAKE_NODE" -user ea -first "${TIMEOUT}s" ${ONLY:+-only "$ONLY"} ${GAP:+-gap "$GAP"})
+rc=0
+"$OUT/fakenats" "${FAKE_ARGS[@]}" -check || rc=$?
+if [ $rc != 0 ]; then
+  rm -f "$OUT/fakenats"
+  [ $rc = 2 ] && { echo "fakenats-ea: bad usage (see the fakenats line above)" >&2; exit 2; }
+  say "FAIL: fakenats run -check exited $rc"
+  exit 1
+fi
 
 # --- image ---------------------------------------------------------------------
 image_current() {
@@ -96,10 +112,6 @@ if [ $BUILD = 1 ] || ! image_current; then
     { say "FAIL: image build (log: $OUT/image/build.log)"; exit 1; }
   image_current || { say "FAIL: $IMAGE still has no GOBRIDGE_TRANSPORT support"; exit 1; }
 fi
-
-# --- fake server binary (static: it runs inside the terminal image) -------------
-say "building tools/fakenats"
-CGO_ENABLED=0 go build -o "$OUT/fakenats" ./tools/fakenats || { say "FAIL: go build ./tools/fakenats"; exit 1; }
 
 cleanup() {
   [ -n "${FOLLOW:-}" ] && kill "$FOLLOW" 2>/dev/null || true
@@ -114,8 +126,7 @@ trap cleanup EXIT
 
 docker network create "$NET" >/dev/null
 docker run -d --name "$FAKE" --network "$NET" --user "$(id -u):$(id -g)" \
-  -v "$OUT:/out" -e FAKENATS_PASS="$PASS" --entrypoint /out/fakenats "$IMAGE" \
-  run -out /out -node "$FAKE_NODE" -user ea -first "${TIMEOUT}s" ${ONLY:+-only "$ONLY"} ${GAP:+-gap "$GAP"} >/dev/null
+  -v "$OUT:/out" -e FAKENATS_PASS="$PASS" --entrypoint /out/fakenats "$IMAGE" "${FAKE_ARGS[@]}" >/dev/null
 docker logs -f "$FAKE" 2>&1 | tee "$OUT/fakenats.log" &
 FOLLOW=$!
 docker run -d --name "$MT5" --network "$NET" --shm-size 512m \
@@ -227,4 +238,6 @@ if [ "$fake_rc" = 0 ] && [ "$log_rc" = 0 ]; then
   exit 0
 fi
 say "FAIL: server rc=$fake_rc, log check rc=$log_rc (evidence: $OUT)"
+# fakenats exits 2 on bad usage; -check above should have caught it first.
+[ "$fake_rc" = 2 ] && exit 2
 exit 1

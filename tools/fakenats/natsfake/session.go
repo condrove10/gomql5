@@ -80,6 +80,9 @@ type Session struct {
 	DiscSid    string
 	Hello      Hello
 	HelloSize  int
+	// Beat is the EA's InpHeartbeatMs; when set, Quiet checks the spacing
+	// of heartbeat hellos (0: no timing check).
+	Beat time.Duration
 }
 
 // Opts says how the handshake is played.
@@ -340,8 +343,31 @@ func (s *Session) Reply(ctx context.Context, reply string) (Response, Event, err
 	return r, e, nil
 }
 
+// BeatSlack widens the heartbeat window of Quiet for timer granularity and
+// scheduling (the EA polls every 10 ms; the reader timestamps on arrival).
+const BeatSlack = 20 * time.Millisecond
+
+// CheckBeat checks the gap between two hellos against the EA's heartbeat
+// period: PublishHello schedules the next one InpHeartbeatMs after the last,
+// so the gap must lie in [0.75, 1.25] x beat, widened by BeatSlack. A hello
+// that comes early (a heartbeat faster than configured) or late (past it Go's
+// 3 x heartbeat liveness timeout comes into reach) fails.
+func CheckBeat(gap, beat time.Duration) error {
+	lo, hi := beat*3/4-BeatSlack, beat*5/4+BeatSlack
+	if gap < lo || gap > hi {
+		return fmt.Errorf("heartbeat hello %s after the previous hello, want about InpHeartbeatMs %s (%s to %s)",
+			gap.Round(100*time.Microsecond), beat, lo, hi)
+	}
+	return nil
+}
+
 // Quiet reads until n more hellos have arrived (the EA's heartbeat is the
 // clock) and fails on any PUB that is not a hello, such as a second reply.
+// Each hello must be a valid hello for the connection (CheckHello) naming
+// the session of the handshake (s.Hello). When s.Beat is set, each one must
+// also come about s.Beat after the previous hello on the connection
+// (CheckBeat); a hello the EA sends off schedule (discover) restarts that
+// clock, as it does in the EA.
 func (s *Session) Quiet(ctx context.Context, n int) error {
 	for got := 0; got < n; {
 		e, err := s.Until(ctx, fmt.Sprintf("%d heartbeat hellos", n), func(e Event) bool { return e.Kind == KindPub })
@@ -351,7 +377,32 @@ func (s *Session) Quiet(ctx context.Context, n int) error {
 		if e.Subject != SubjHello {
 			return Contractf("unexpected publish: %s", e)
 		}
+		var h Hello
+		if err := json.Unmarshal(e.Data, &h); err != nil {
+			return Contractf("heartbeat hello is not JSON: %v (%.200q)", err, e.Data)
+		}
+		if err := CheckHello(h, s.Hello.Node, s.C.Transport); err != nil {
+			return fmt.Errorf("heartbeat %w", err)
+		}
+		if h.Session != s.Hello.Session {
+			return Contractf("heartbeat hello names session %s, the connection's is %s", h.Session, s.Hello.Session)
+		}
+		if prev, ok := s.prevHello(); ok && s.Beat > 0 {
+			if err := CheckBeat(e.At.Sub(prev), s.Beat); err != nil {
+				return err
+			}
+		}
 		got++
 	}
 	return nil
+}
+
+// prevHello is the time of the hello before the last event in s.Seen.
+func (s *Session) prevHello() (time.Time, bool) {
+	for i := len(s.Seen) - 2; i >= 0; i-- {
+		if e := s.Seen[i]; e.Kind == KindPub && e.Subject == SubjHello {
+			return e.At, true
+		}
+	}
+	return time.Time{}, false
 }

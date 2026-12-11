@@ -167,8 +167,9 @@ func (c *Conn) Wrap(b []byte) []byte {
 func (c *Conn) Send(b []byte) error { return c.WriteRaw(c.Wrap(b)) }
 
 // Trickle writes raw bytes one at a time, pausing gap after each. The pause
-// shapes the fault (each byte arrives in its own read on the client); it is
-// not used to wait for the client.
+// shapes the fault (one write per byte, so the client most likely reads
+// them apart; its read boundaries are not observed); it is not used to wait
+// for the client.
 func (c *Conn) Trickle(raw []byte, gap time.Duration) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()

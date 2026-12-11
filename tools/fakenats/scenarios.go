@@ -23,7 +23,7 @@ var scenarios = []scenario{
 	{"g", "rpc with a reply subject gets exactly one reply with the same id", scenarioG, false, false},
 	{"c", "server PING gets PONG (NATS and WebSocket level)", scenarioC, false, false},
 	{"b", "MSG split across WebSocket continuation frames", scenarioB, false, false},
-	{"a", "INFO, PONG and MSG split at every byte boundary (ws and tcp)", scenarioA, false, false},
+	{"a", "INFO, PONG and MSG written one byte per write (ws and tcp)", scenarioA, false, false},
 	{"e", "server closes the socket: reconnect with a new session hello", scenarioE, false, false},
 	{"d", "-ERR 'Authorization Violation': reconnect with backoff, no tight loop", scenarioD, false, false},
 	{"f", "WebSocket upgrade refused (HTTP 400): fallback to nats-tcp", scenarioF, false, false},
@@ -101,9 +101,12 @@ func (r *runner) call(ctx context.Context, s *natsfake.Session, id int64, method
 	return res, ev, nil
 }
 
+// quiet waits for hellos more heartbeat hellos and nothing else; each must
+// come about InpHeartbeatMs after the previous hello (natsfake.CheckBeat).
 func (r *runner) quiet(ctx context.Context, s *natsfake.Session, hellos int) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(hellos+2)*r.cfg.heartbeat+r.cfg.step)
 	defer cancel()
+	s.Beat = r.cfg.heartbeat
 	return s.Quiet(ctx, hellos)
 }
 
@@ -324,7 +327,7 @@ func scenarioB(ctx context.Context, r *runner) error {
 		if err := c.WriteRaw(f); err != nil {
 			return fmt.Errorf("b2: %w", err)
 		}
-		time.Sleep(r.cfg.gap) // fault shaping: each fragment in its own read
+		time.Sleep(r.cfg.gap) // fault shaping: one write per fragment; read boundaries not observed
 	}
 	wantID := map[string]int64{"_INBOX.t3b.2": 7102, "_INBOX.t3b.3": 7103}
 	got := map[string]bool{}
@@ -354,8 +357,11 @@ func scenarioB(ctx context.Context, r *runner) error {
 	return nil
 }
 
-// a: every byte in its own write, so that each byte boundary of INFO, PONG
-// and MSG falls between two reads of the EA.
+// a: every byte in its own write, with a pause above the EA's poll period
+// after each, so that the byte boundaries of INFO, PONG and MSG most likely
+// fall between two reads of the EA. Read boundaries are not observed: the
+// network stack may coalesce writes, and the EA's parser accepts any split,
+// so a run whose writes were coalesced passes too.
 func scenarioA(ctx context.Context, r *runner) error {
 	gap := r.cfg.gap
 	// a/ws: the 101 head, then INFO, PONG and MSG frames, trickled byte by

@@ -281,7 +281,7 @@ func scenarioK(ctx context.Context, r *runner) error {
 	c.SetAutoPong(false)
 	r.factTime("k_silent", time.Now())
 	r.notef("server silent from now on (connection %d still read, nothing written)", c.ID)
-	limit := time.Duration(eaMaxPingsOut+1)*eaPing + r.cfg.step
+	limit := time.Duration(eaMaxPingsOut+1)*r.cfg.ping + r.cfg.step
 	kctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	var pings []time.Time
@@ -313,12 +313,12 @@ func scenarioK(ctx context.Context, r *runner) error {
 	}
 	prev := from
 	for i, at := range append(pings, closed) {
-		if g := at.Sub(prev); g < eaPing*3/4 || g > eaPing*5/4 {
+		if g := at.Sub(prev); g < r.cfg.ping*3/4 || g > r.cfg.ping*5/4 {
 			what := fmt.Sprintf("PING %d", i+1)
 			if i == len(pings) {
 				what = "the drop"
 			}
-			return fmt.Errorf("%s came %s after the previous step, want about NATS_PING_MS %s", what, g.Round(100*time.Millisecond), eaPing)
+			return fmt.Errorf("%s came %s after the previous step, want about NATS_PING_MS %s", what, g.Round(100*time.Millisecond), r.cfg.ping)
 		}
 		prev = at
 	}

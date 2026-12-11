@@ -491,20 +491,33 @@ func TestClientFrameChecks(t *testing.T) {
 	}
 }
 
-// Quiet passes only hellos: a second reply between two heartbeats fails.
+// Quiet passes only valid heartbeat hellos of the connection's session: a
+// second reply between two heartbeats, a hello that is not JSON, names
+// another session or node, and back-to-back hellos when a beat is set fail.
 func TestQuiet(t *testing.T) {
 	s, err := Listen("127.0.0.1:0", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	hello := "PUB gomql5.hello 2\r\n{}\r\n"
+	const sess = "0123456789abcdef0123456789abcdef"
+	pub := func(subject, data string) string { return fmt.Sprintf("PUB %s %d\r\n%s\r\n", subject, len(data), data) }
+	helloOf := func(node, session string) string {
+		return pub(SubjHello, fmt.Sprintf(`{"type":"hello","proto":1,"node":%q,"session":%q,"transport":"nats-tcp"}`, node, session))
+	}
+	hello := helloOf("t3", sess)
 	for _, c := range []struct {
 		name, in, want string
+		beat           time.Duration
+		contract       bool
 	}{
-		{"hellos only", "PING\r\n" + hello + hello, ""},
-		{"reply between hellos", hello + "PUB _INBOX.x.1 2\r\n{}\r\n" + hello, "unexpected publish: PUB _INBOX.x.1"},
-		{"oversized hello", "PUB gomql5.hello 9\r\n123456789\r\n" + hello + hello, "exceeds max_payload 8"},
+		{"hellos only", "PING\r\n" + hello + hello, "", 0, false},
+		{"reply between hellos", hello + pub("_INBOX.x.1", "{}") + hello, "unexpected publish: PUB _INBOX.x.1", 0, true},
+		{"oversized hello", pub(SubjHello, strings.Repeat("x", 513)) + hello + hello, "exceeds max_payload 512", 0, true},
+		{"hello not JSON", pub(SubjHello, "{}x") + hello, "heartbeat hello is not JSON", 0, true},
+		{"hello of another session", hello + helloOf("t3", strings.Repeat("1", 32)), "names session 11111111111111111111111111111111, the connection's is " + sess, 0, true},
+		{"hello of another node", helloOf("t4", sess) + hello, `heartbeat hello: node "t4" (want "t3")`, 0, true},
+		{"hellos back to back", hello + hello, "heartbeat hello", time.Second, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -519,21 +532,44 @@ func TestQuiet(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			conn.SetMaxPayload(8)
+			conn.SetMaxPayload(512)
 			if _, err := nc.Write([]byte(c.in)); err != nil {
 				t.Fatal(err)
 			}
-			err = (&Session{C: conn}).Quiet(ctx, 2)
+			err = (&Session{C: conn, Hello: Hello{Node: "t3", Session: sess}, Beat: c.beat}).Quiet(ctx, 2)
 			if c.want == "" {
 				if err != nil {
 					t.Fatalf("Quiet: %v", err)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), c.want) || !errors.Is(err, ErrContract) {
-				t.Fatalf("got %v, want a contract error containing %q", err, c.want)
+			if err == nil || !strings.Contains(err.Error(), c.want) || errors.Is(err, ErrContract) != c.contract {
+				t.Fatalf("got %v, want an error containing %q (contract violation: %v)", err, c.want, c.contract)
 			}
 		})
+	}
+}
+
+// CheckBeat accepts a gap within [0.75, 1.25] x the beat (plus BeatSlack)
+// and nothing outside it.
+func TestCheckBeat(t *testing.T) {
+	const beat = 2 * time.Second
+	for _, c := range []struct {
+		gap time.Duration
+		ok  bool
+	}{
+		{beat, true},
+		{2013 * time.Millisecond, true}, // the real EA's slowest recorded beat
+		{beat*3/4 - BeatSlack, true},
+		{beat*5/4 + BeatSlack, true},
+		{beat*3/4 - BeatSlack - time.Millisecond, false},
+		{beat*5/4 + BeatSlack + time.Millisecond, false},
+		{beat / 8, false},     // a heartbeat that outruns discover's beat/4 bound
+		{beat * 7 / 2, false}, // past Go's 3 x heartbeat timeout
+	} {
+		if err := CheckBeat(c.gap, beat); (err == nil) != c.ok {
+			t.Errorf("CheckBeat(%s, %s) = %v, want ok=%v", c.gap, beat, err, c.ok)
+		}
 	}
 }
 

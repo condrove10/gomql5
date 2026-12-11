@@ -197,7 +197,7 @@ The fake server checks what reaches the wire:
 
 | id | fault | the EA must |
 |---|---|---|
-| a | the 101 head, INFO, PONG and MSG written one byte per write (`a/ws`, then `a/tcp`), and a MSG sent as one WebSocket frame per byte | reassemble across timer pumps and answer |
+| a | the 101 head, INFO, PONG and MSG written one byte per write (`a/ws`, then `a/tcp`), and a MSG sent as one WebSocket frame per byte | reassemble across reads and answer |
 | b | `b0`: the 101 head and the INFO frame in one write; `b1`: a MSG in 4 continuation fragments with a ping in between; `b2`: two MSGs in 3 fragments across the message boundary | parse the frame that came with the handshake, answer every request once and the ping |
 | c | `c/nats`: server `PING` 3 times; `c/ws`: a WebSocket ping | send `PONG` and a pong with the same payload |
 | d | `-ERR 'Authorization Violation'` after CONNECT, 3 times | close within 1 s of the -ERR (not at its 5 s step deadline) and wait `InpReconnectMs` (0.75x to +1 s) between attempts |
@@ -214,13 +214,28 @@ The fake server checks what reaches the wire:
 | n | (`--node ''`, no account) | resolve the node to `default` (SUB `gomql5.default.rpc`) and keep it over heartbeats |
 | v | (`--node <invalid>`, run alone) | refuse the input at OnInit: no connection for 3 min, no "will connect" line |
 
-A failure names the step (`a/ws`, `b1`, `c/ws`, ...). The trickle gap
-(`--gap`, default 30ms) must exceed the EA's 10 ms timer and fit the trickled
-INFO in 60% of its 5 s `NATS_TIMEOUT_MS`, so at most 50ms; the 101 head uses a
-shorter gap where needed to fit 60% of `WS_HANDSHAKE_MS`. Setup retries a
-first handshake that fails because the connection ended or timed out (the
-terminal invalidates sockets while the allow-list is confirmed), never one
-where the EA broke the contract.
+A failure names the step (`a/ws`, `b1`, `c/ws`, ...). Scenarios a and b
+control the writes, not the EA's reads: one write per byte (a) or per
+fragment (b2), each followed by the trickle gap. Read boundaries are not
+observed. The network stack may still coalesce writes, and the EA's parser
+accepts any split, so a run whose writes were coalesced passes as well. The
+trickle gap (`--gap`, default 30ms) must exceed the EA's 10 ms timer and fit
+the trickled INFO in 60% of its 5 s `NATS_TIMEOUT_MS`, so at most 50ms; the
+101 head uses a shorter gap where needed to fit 60% of `WS_HANDSHAKE_MS`.
+Wherever a scenario waits for quiet heartbeats (setup, g, h, i, j, n), each
+hello is decoded and checked: a valid hello of the connection's node and
+transport, the handshake's session, and about `InpHeartbeatMs` after the
+previous hello (0.75x to 1.25x, plus 20 ms). Setup retries a first
+handshake that fails because the connection ended, timed out or a heartbeat
+came off schedule (the terminal invalidates sockets while the allow-list is
+confirmed), never one where the EA broke the contract.
+
+The scenario code is tested without a terminal as well: `go test
+./tools/fakenats/` runs d, i, k and n against `simEA` (`simea_test.go`), an
+in-process stand-in for the EA on short clocks, once as the EA behaves and
+once per injected fault (socket held after `-ERR`, tight or long backoff, one
+PING too many, slow PINGs, a new session per heartbeat, a slow or fast
+heartbeat, discover ignored). Each fault must fail with its own message.
 
 Then `fakenats checklog` reads the EA's Experts log (`MQL5/Logs`). Every
 session the server accepted must appear there with its transport. No runtime

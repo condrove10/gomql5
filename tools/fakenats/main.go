@@ -4,7 +4,7 @@
 // It plays fault scenarios over NATS-on-TCP and NATS-on-WebSocket and checks
 // the EA's behaviour from what arrives on the wire:
 //
-//	a  INFO, PONG and MSG split at every byte boundary (ws and tcp)
+//	a  INFO, PONG and MSG written one byte per write (ws and tcp)
 //	b  101 head and INFO in one write; MSG split across WebSocket continuation frames
 //	c  server PING gets PONG (NATS and WebSocket level)
 //	d  -ERR 'Authorization Violation': reconnect with backoff, no tight loop
@@ -35,6 +35,7 @@
 // Usage:
 //
 //	fakenats run [-only a,c] [-out DIR] ...   play the scenarios, print ok/FAIL lines
+//	fakenats run -check [flags]               only validate the flags (the runner script, before any docker call)
 //	fakenats checklog -results DIR/results.json LOG...   check the EA's Experts log (MQL5/Logs/*.log)
 //
 // Exit status 1 when a check fails, 2 on bad usage.
@@ -65,7 +66,9 @@ const (
 	// connect), then PONG after CONNECT.
 	eaNATSStep = 5 * time.Second
 	// GoBridge.mq5 InpTimerMs: the EA reads at most once per period, so a
-	// trickle gap above it puts each byte in a read of its own.
+	// trickle gap above it makes each byte likely to land in a read of its
+	// own. Read boundaries are not observed (the network stack may still
+	// coalesce writes, and the EA's parser accepts any split).
 	eaTimer = 10 * time.Millisecond
 	// GoBridge.mq5 InpReconnectMs and InpHeartbeatMs (TestEAConstants pins
 	// them; the -reconnect and -heartbeat defaults are these values).
@@ -85,8 +88,8 @@ func headGap(gap time.Duration) time.Duration {
 	return min(gap, time.Duration(trickleBudget*float64(eaWSHandshake))/time.Duration(upgradeHeadLen))
 }
 
-// checkGap rejects a -gap that would not split the bytes across the EA's
-// reads, or under which the trickled INFO (scenario a, framed short INFO)
+// checkGap rejects a -gap at or below the EA's poll period (bytes would
+// then share reads whatever the network does), or one under which the trickled INFO (scenario a, framed short INFO)
 // would not fit in trickleBudget of NATS_TIMEOUT_MS.
 func checkGap(gap time.Duration) error {
 	if gap <= eaTimer {
@@ -113,6 +116,7 @@ type config struct {
 	reconnectWait time.Duration // deadline for a reconnect
 	settle        time.Duration // how long setup retries failed handshakes
 	heartbeat     time.Duration // the EA's InpHeartbeatMs
+	ping          time.Duration // the EA's NATS_PING_MS (eaPing; tests shorten it)
 	triggerWait   time.Duration // deadline for the runner script to act on a trigger
 	noneFor       time.Duration // v: how long no connection must arrive
 	symbol        string        // j: a symbol with a quote
@@ -282,6 +286,7 @@ func run(args []string, stdout io.Writer) int {
 	fs.DurationVar(&cfg.triggerWait, "trigger-wait", 4*time.Minute, "deadline for the runner script to act on a trigger (y, z)")
 	fs.DurationVar(&cfg.noneFor, "none-for", 3*time.Minute, "v: how long no connection from the EA must arrive")
 	fs.StringVar(&cfg.symbol, "symbol", "EURUSD", "j: a symbol whose quote the terminal has")
+	check := fs.Bool("check", false, "only validate the flags: exit 0, or 2 on bad usage, without listening")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -289,6 +294,7 @@ func run(args []string, stdout io.Writer) int {
 		cfg.pass = os.Getenv("FAKENATS_PASS")
 	}
 	cfg.reconnectWait = cfg.reconnect + 3*cfg.step
+	cfg.ping = eaPing
 	if err := checkGap(cfg.gap); err != nil {
 		fmt.Fprintln(os.Stderr, "fakenats:", err)
 		return 2
@@ -297,6 +303,9 @@ func run(args []string, stdout io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fakenats:", err)
 		return 2
+	}
+	if *check {
+		return 0
 	}
 	srv, err := natsfake.Listen(cfg.tcp, cfg.ws)
 	if err != nil {

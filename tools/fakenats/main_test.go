@@ -67,6 +67,9 @@ func (s *syncBuf) String() string {
 	return s.b.String()
 }
 
+// testRunner is a runner on loopback ports. Its heartbeat is 0 (no spacing
+// check in quiet): fakeEA sends its hellos back to back. Tests that drive a
+// simEA set the heartbeat it keeps.
 func testRunner(t *testing.T) (*runner, *syncBuf) {
 	t.Helper()
 	srv, err := natsfake.Listen("127.0.0.1:0", "127.0.0.1:0")
@@ -76,7 +79,7 @@ func testRunner(t *testing.T) (*runner, *syncBuf) {
 	t.Cleanup(func() { srv.Close() })
 	out := &syncBuf{wrote: make(chan struct{}, 1)}
 	return &runner{srv: srv, out: out, cfg: config{node: "t3", user: "ea", pass: "pw",
-		step: 10 * time.Second, first: 20 * time.Second, settle: 20 * time.Second, heartbeat: 100 * time.Millisecond}}, out
+		step: 10 * time.Second, first: 20 * time.Second, settle: 20 * time.Second}}, out
 }
 
 const (
@@ -253,5 +256,32 @@ func TestPick(t *testing.T) {
 	}
 	if _, err := pick("g,v"); err == nil {
 		t.Fatal("pick(g,v) accepted")
+	}
+}
+
+// run -check validates the flags without listening: 2 on bad usage, else 0.
+// The fixed ports show it does not listen: a second -check on them passes
+// while the first listener still holds them.
+func TestRunCheck(t *testing.T) {
+	hold, err := natsfake.Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	ports := []string{"-tcp", hold.TCPAddr().String(), "-ws", hold.WSAddr().String()}
+	for _, c := range []struct {
+		args []string
+		rc   int
+	}{
+		{[]string{"-gap", "5ms"}, 2},
+		{[]string{"-only", "zz"}, 2},
+		{[]string{"-only", "v,a"}, 2},
+		{[]string{"-first", "xs"}, 2},
+		{[]string{"-only", "a,c", "-gap", "30ms", "-first", "600s"}, 0},
+	} {
+		var out bytes.Buffer
+		if rc := run(append(append([]string{"-check"}, ports...), c.args...), &out); rc != c.rc {
+			t.Errorf("run -check %v: rc %d, want %d; output:\n%s", c.args, rc, c.rc, out.String())
+		}
 	}
 }
