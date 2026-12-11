@@ -84,7 +84,8 @@ between polls and during a disconnect are not delivered and nothing counts
 them; `DroppedTicks` counts only Go-side overflow. A consumer that needs every
 tick should use `CopyTicksRange` from the last stored `time_msc` as the
 record, on reconnect and periodically. Subscriptions are cleared on
-disconnect, so **Go must re-subscribe after a reconnect**.
+disconnect and, over NATS, on every `gomql5.discover` (a Go process
+starting), so **Go must re-subscribe after a reconnect, and after `Accept`**.
 
 ## Time
 
@@ -125,7 +126,7 @@ framing and the routing change.
 | Subject | Direction | Payload |
 |---|---|---|
 | `gomql5.hello` | EA → Go | The `hello` object without `token`, plus `node`, `session` (a new random value per EA connection) and `transport` (`nats-ws` or `nats-tcp`). Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
-| `gomql5.discover` | Go → EA | `{}`. Every EA answers by publishing its hello at once, so a restarted Go side finds running terminals |
+| `gomql5.discover` | Go → EA | `{}`. Every EA first clears its tick subscriptions, then answers by publishing its hello at once, so a restarted Go side finds running terminals with no subscriptions left from before |
 | `gomql5.<node>.rpc` | Go → EA | A request object, sent as a NATS request (with a reply subject) |
 | reply subject | EA → Go | The response object |
 | `gomql5.<node>.evt.<event>` | EA → Go | An event object, e.g. `gomql5.12345678.evt.tick` |
@@ -141,16 +142,21 @@ Lifecycle, as seen from Go:
   `bye`, is closed with `ErrClosed`.
 * A request with no subscriber (NATS "no responders") fails at once with
   `ErrClosed`. Request ids stay unique per Go client.
-* Tick subscriptions belong to the EA, not to a Go client. Every Go client
-  of a node shares them, and an empty `unsubscribe_ticks` clears them for
-  all of them. They outlive a Go client that goes away without
-  unsubscribing: a restarted Go side finds the same session through
-  `discover`, with the old subscriptions still active. Events reach every Go
-  client subscribed to the node. An EA reconnect or node change clears the
-  subscriptions. (`tools/e2eprobe` checks `clients` and `restart` pin this.
-  They accept the second or restarted Go client's Terminal only within 1s of
-  a discover sent right after a heartbeat hello, so they check the discover
-  reply, not the next heartbeat.)
+* Tick subscriptions belong to the EA, not to a Go client, and one Go
+  process controls them. Every Go client of a node shares the one set, and
+  an empty `unsubscribe_ticks` clears it for all of them. A `discover` (a
+  Go process starting: `natsbridge.NewServer` sends it) clears the set
+  before the EA answers with its hello, so subscriptions do not outlive the
+  process that made them: a restarted Go side finds the same session
+  through `discover`, with no subscriptions, and **must (re)subscribe after
+  `Accept`**. A second Go process that starts against the same EA clears
+  the first one's subscriptions the same way; the first one is not told.
+  Events reach every Go client subscribed to the node. An EA reconnect or
+  node change also clears the subscriptions. (`tools/e2eprobe` checks
+  `clients` and `restart` pin this. They accept the second or restarted Go
+  client's Terminal only within 1s of a discover sent right after a
+  heartbeat hello, so they check the discover reply, not the next
+  heartbeat.)
 * With `InpNode` empty, the node id follows the login while the EA runs. When
   a login appears, changes or goes away, the EA sends `bye` for the old
   `(node, session)` and reconnects as the new node with a new session (check

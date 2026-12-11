@@ -12,16 +12,18 @@
 //	           -quiet-hellos hellos (the EA cleared its tick subscriptions),
 //	           and ticks resume after subscribing on the new Terminal.
 //	clients    (-transport nats) a second Go client (its own connection and
-//	           natsbridge.Server) gets the same node and session; tick
-//	           subscriptions are the EA's, shared by both clients (pinned
-//	           2c, fix F3 flips it): the second one's subscribe_ticks brings
-//	           no tick, its unsubscribe_ticks("") removes the first one's
-//	           subscription, and a tick reaches both. Needs an unchanging
-//	           quote (no account).
+//	           natsbridge.Server) gets the same node and session; its
+//	           discover clears the first one's tick subscription (decision
+//	           2c: one Go process controls them), so its subscribe_ticks
+//	           brings a tick, to both clients; after that the set is the
+//	           EA's, shared: the first one's subscribe_ticks brings none, the
+//	           second one's unsubscribe_ticks("") removes it. Needs an
+//	           unchanging quote (no account).
 //	restart    (-transport nats) the Go side restarts (connection and Server
 //	           closed, new ones opened): the EA is found again as the same
-//	           session and kept the dead process's subscriptions (pinned 2c);
-//	           unsubscribe_ticks("") + subscribe_ticks brings a tick.
+//	           session, and its discover cleared the dead process's
+//	           subscriptions (decision 2c): no tick for -quiet-hellos hellos,
+//	           a tick right after subscribe_ticks, none after a repeated one.
 //	node       (-transport nats) runs -set-login with each of -node-logins on
 //	           stdin (e2e.sh --check node: the EA built with
 //	           GOBRIDGE_E2E_LOGIN_FILE reads it as the login). For

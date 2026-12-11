@@ -23,7 +23,8 @@ import (
 //     client asked; unsubscribe_ticks("") empties it;
 //   - the quote never changes (a terminal without an account), so a symbol's
 //     tick goes out once, when it is new to the set (g_sub_last);
-//   - discover is answered with the hello, nothing else changes;
+//   - discover clears the subscriptions (one Go process controls them,
+//     decision 2c), then is answered with the hello; nothing else changes;
 //   - the node is the login, or "default" without one. When it changes, the
 //     EA says bye for the old (node, session), drops the connection and
 //     connects as the new node with a new session and no subscriptions.
@@ -54,7 +55,8 @@ const (
 	mResendOnSubscribe                // every subscribe_ticks sends the tick again
 	mPerClient                        // each Go client has its own subscriptions
 	mUnsubAllKeepsOthers              // unsubscribe_ticks("") clears nothing another client asked for
-	mResetOnDiscover                  // discover clears the subscriptions
+	mKeepSubsOnDiscover               // discover leaves the subscriptions alone (the EA before fix F3)
+	mKeepSubsMovingQuote              // mKeepSubsOnDiscover, and the quote moves: every heartbeat also sends a tick per subscribed symbol
 	mNewSessionOnDiscover             // discover makes the EA reconnect
 	mNoBye                            // node change without a bye
 	mNoNodeChange                     // the login change goes unnoticed
@@ -139,6 +141,15 @@ func (e *modelEA) heartbeat(stop, done chan struct{}, first time.Duration) {
 			return
 		case <-next.C:
 			_ = e.publishHello()
+			if e.fault == mKeepSubsMovingQuote {
+				e.mu.Lock()
+				for _, set := range e.subs {
+					for range set {
+						e.publishTick()
+					}
+				}
+				e.mu.Unlock()
+			}
 			next.Reset(e.beat)
 		}
 	}
@@ -244,10 +255,7 @@ func (e *modelEA) serve(m *nats.Msg) {
 
 func (e *modelEA) discover(*nats.Msg) {
 	switch e.fault {
-	case mResetOnDiscover:
-		e.mu.Lock()
-		e.subs = map[string]map[string]bool{}
-		e.mu.Unlock()
+	case mKeepSubsOnDiscover, mKeepSubsMovingQuote:
 	case mIgnoreDiscover:
 		return
 	case mNewSessionOnDiscover:
@@ -258,6 +266,10 @@ func (e *modelEA) discover(*nats.Msg) {
 			}
 		}()
 		return
+	default: // NatsDiscover
+		e.mu.Lock()
+		e.subs = map[string]map[string]bool{}
+		e.mu.Unlock()
 	}
 	_ = e.publishHello()
 }
@@ -369,7 +381,7 @@ func TestClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantLines(t, out, "clients: ok second client on node=default session=",
-		", found by discover in ", " (bound 150ms); its subscribe_ticks EURUSD: no tick in 3 hellos (shares the first client's subscription); after its unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (",
+		", found by discover in ", " (bound 150ms); its discover cleared the first client's subscription (its subscribe_ticks EURUSD gave a tick to both clients); the first client's subscribe_ticks then gave none in 3 hellos (one set per EA); after the second client's unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (",
 		"delivered to both clients", "probe: ok\n")
 }
 
@@ -381,7 +393,8 @@ func TestClientsFails(t *testing.T) {
 		kick   bool // beatAfterDial
 	}{
 		{"every subscribe sends a tick", mResendOnSubscribe, "the first client's repeated subscribe_ticks EURUSD brought a tick", false},
-		{"subscriptions per client", mPerClient, "the second client's subscribe_ticks EURUSD brought a tick", false},
+		{"discover keeps the subscriptions", mKeepSubsOnDiscover, "second client, subscribe_ticks EURUSD after its discover: no tick within 2s: the EA kept the first client's subscription across the second client's discover", false},
+		{"subscriptions per client", mPerClient, "the first client's subscribe_ticks EURUSD after the second client's brought a tick to the first client: tick subscriptions are no longer one set per EA", false},
 		{"unsubscribe all keeps the other client's", mUnsubAllKeepsOthers, "the second client no longer removes the first one's subscription", false},
 		{"discover reconnects", mNewSessionOnDiscover, "want the first client's node default session", false},
 		{"discover unanswered", mIgnoreDiscover, "second client: no terminal within 150ms of gomql5.discover", false},
@@ -407,7 +420,7 @@ func TestRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantLines(t, out, "restart: ok node=default session ",
-		" found again by discover in ", " (bound 150ms); the dead process's subscription was kept (subscribe_ticks EURUSD gave no tick in 3 hellos); tick after unsubscribe_ticks(all) + subscribe_ticks",
+		" found again by discover in ", " (bound 150ms); the discover cleared the dead process's subscription (no tick in 3 hellos before subscribing; subscribe_ticks EURUSD gave a tick, a repeated one none in 3 hellos)",
 		"\nrestart: tick EURUSD ", "probe: ok\n")
 }
 
@@ -418,7 +431,8 @@ func TestRestartFails(t *testing.T) {
 		substr string
 		kick   bool // beatAfterDial
 	}{
-		{"discover resets the subscriptions", mResetOnDiscover, "the EA no longer keeps the dead process's tick subscriptions", false},
+		{"discover keeps the subscriptions", mKeepSubsOnDiscover, "the restarted process's subscribe_ticks EURUSD: no tick within 2s: the EA kept the dead process's subscription across the discover", false},
+		{"discover keeps the subscriptions, moving quote", mKeepSubsMovingQuote, "a EURUSD tick reached the restarted process before it subscribed: the EA still streams the dead process's subscription after the discover", false},
 		{"every subscribe sends a tick", mResendOnSubscribe, "the restarted process's repeated subscribe_ticks EURUSD brought a tick", false},
 		{"discover reconnects", mNewSessionOnDiscover, "want the running EA's node default session", false},
 		{"discover unanswered", mIgnoreDiscover, "restarted process: no terminal within 150ms of gomql5.discover", false},

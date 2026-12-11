@@ -46,8 +46,8 @@ Proving a check can fail: examples from sessions 1–2, each with a matching tes
 | `docker/mt5/test/ui_lock_test.sh` | replacing `flock` with `:` (output: `A1 B1 A2 …`) |
 | `scripts/e2e.sh` | `--app-token` mismatch → `FAIL: … bad token`; `UI_OPTIONS_OK="10 10"` → `FAIL: no tick within 180s` |
 | `docker/mt5/test/e2e_transport_test.sh` | nats-tcp's WebSocket port set to the open 8080 → `FAIL direct,nats-ws,nats-tcp` (the fake EA reports nats-ws); the transport comparison removed → `FAIL transport mismatch fails …`; an empty hello transport accepted → `FAIL EA reports 'none' for nats-ws`; each liveness check in `wait_tick`/`start_host` deleted → `FAIL nats server dies` / `Go app exits` / `terminal dies` / `nats server exits before ready`; `until true` for the readiness wait → `FAIL terminal waits for the nats server`; no `cleanup_one` after a failed transport → `containers started [… t4stub-nats-ws-mt5 …] removed [… ]`; compose `CONTAINER` without `-1` → `container.log … No such container`; `APP_IMAGE` dropped from the compose env file → `FAIL compose nats-tcp: env file`; nats.conf's websocket port moved to 8081 → `FAIL NATS_CLOSED_WS_PORT is closed in nats.conf` |
-| `scripts/e2e.sh --check` (real terminal, EA faults via `E2E_MQL5`) | `NatsConnect`/`NatsLost` keep `g_subs`/`g_sub_last` → `FAIL nats-ws: … probe: FAIL reconnect: no EURUSD tick within 1m0s of subscribe_ticks`; they keep `g_subs` and zero `g_sub_last` → `FAIL nats-tcp: … reconnect: tick from session … before Go subscribed`; `CJsonWriter.Add` never starts a new chunk (the quadratic builder) → `FAIL direct: … large: copy_rates_from_pos EURUSD M1 count=100000 after 30.06s: … context deadline exceeded`; `MAX_FRAME` 1 MiB → `FAIL direct: … large: … after 30.00s: … context deadline exceeded` (direct mode drops an oversized response without an error reply); nats.conf `max_payload: 1048576` → `FAIL nats-ws: … large: … mt5 error -1: response too large: payload of 5164057 bytes exceeds the server's max_payload 1048576`; the node-change branch of `NatsTimer` disabled → `FAIL nats-tcp: … probe: FAIL node: login 424242: no bye from node default session … within 1m0s`; discover clears `g_subs` → `FAIL nats-ws: … restart: the restarted process's subscribe_ticks EURUSD brought a tick …`; `unsubscribe_ticks("")` a no-op → `FAIL nats-tcp: … clients: first client, subscribe_ticks EURUSD after the second client's unsubscribe_ticks(all): no tick within 1m0s …` |
-| `tools/e2eprobe` tests | quiet window skipped → `FAIL TestReconnectFails/EA_keeps_tick_subscriptions`; old terminal not awaited → `…/same_session`; a short result not asked again → `FAIL TestLargeRetriesShortResult`; a timeout or "too large" retried → `TestLargeFails/slow` (`sent 17 times, want 1`) / `…/too_large`; size or bar order unchecked → `…/short` / `…/not_increasing`; `-checks reconnect` allowed without nats → `FAIL TestUsage`; the model EA (`model_test.go`, one `modelFault` per departure): per-client subscriptions, unsubscribe-all keeping the other client's, discover resetting subscriptions or reconnecting or going unanswered (`mIgnoreDiscover`, with the model heartbeat slower than the discover bound; a second case puts a heartbeat just after Dial so a probe that skips the heartbeat wait fails), node change without bye / unnoticed / keeping subscriptions / over another transport → the matching `TestClientsFails`, `TestRestartFails`, `TestNodeFails` subtest |
+| `scripts/e2e.sh --check` (real terminal, EA faults via `E2E_MQL5`) | `NatsConnect`/`NatsLost` keep `g_subs`/`g_sub_last` → `FAIL nats-ws: … probe: FAIL reconnect: no EURUSD tick within 1m0s of subscribe_ticks`; they keep `g_subs` and zero `g_sub_last` → `FAIL nats-tcp: … reconnect: tick from session … before Go subscribed`; `CJsonWriter.Add` never starts a new chunk (the quadratic builder) → `FAIL direct: … large: copy_rates_from_pos EURUSD M1 count=100000 after 30.06s: … context deadline exceeded`; `MAX_FRAME` 1 MiB → `FAIL direct: … large: … after 30.00s: … context deadline exceeded` (direct mode drops an oversized response without an error reply); nats.conf `max_payload: 1048576` → `FAIL nats-ws: … large: … mt5 error -1: response too large: payload of 5164057 bytes exceeds the server's max_payload 1048576`; the node-change branch of `NatsTimer` disabled → `FAIL nats-tcp: … probe: FAIL node: login 424242: no bye from node default session … within 1m0s`; discover keeps `g_subs` (the EA before fix F3) → expected `FAIL nats-ws: … clients: second client, subscribe_ticks EURUSD after its discover: no tick within 1m0s …` and, with `--check restart` alone, `restart: the restarted process's subscribe_ticks EURUSD: no tick within 1m0s …` (not yet run in a terminal); `unsubscribe_ticks("")` a no-op → `FAIL nats-tcp: … clients: first client, subscribe_ticks EURUSD after the second client's unsubscribe_ticks(all): no tick within 1m0s …` |
+| `tools/e2eprobe` tests | quiet window skipped → `FAIL TestReconnectFails/EA_keeps_tick_subscriptions`; old terminal not awaited → `…/same_session`; a short result not asked again → `FAIL TestLargeRetriesShortResult`; a timeout or "too large" retried → `TestLargeFails/slow` (`sent 17 times, want 1`) / `…/too_large`; size or bar order unchecked → `…/short` / `…/not_increasing`; `-checks reconnect` allowed without nats → `FAIL TestUsage`; the model EA (`model_test.go`, one `modelFault` per departure): per-client subscriptions, unsubscribe-all keeping the other client's, discover keeping the subscriptions (cached or moving quote) or reconnecting or going unanswered (`mIgnoreDiscover`, with the model heartbeat slower than the discover bound; a second case puts a heartbeat just after Dial so a probe that skips the heartbeat wait fails), node change without bye / unnoticed / keeping subscriptions / over another transport → the matching `TestClientsFails`, `TestRestartFails`, `TestNodeFails` subtest |
 | `docker/mt5/test/e2e_transport_test.sh` (`--check`) | nats liveness checked while the probe restarts it → `FAIL --check large,reconnect over direct,nats-ws: exit 1`; nats published on `127.0.0.1::4222` for reconnect → `nats port not fixed`; no `-disrupt` → `nats probe: …`; reconnect asked of direct → `direct probe: …`; the new session's transport not compared → `FAIL EA reconnects over another transport`; `^tick` as the probe's pass line → `FAIL probe check fails`; `E2E_MQL5` not mounted for nats → `E2E_MQL5 mounts`; check lines not printed → `no large line` |
 | `docker/mt5/test/transport_test.sh` | preset writing `InpNatsHost=$NATS_HOST` (the unresolved service name) → `FAIL nats defaults` |
 | `docker/mt5/test/compose_nats_test.sh` | `${NATS_EA_PASS:-}` instead of the `:?` guard → `FAIL overlay without NATS_EA_PASS fails`; a profiled `nats` service with `:?` guards in docker-compose.yml → `FAIL base needs no NATS settings` (even with the passwords in `.env`: the test reads `--env-file /dev/null`); `networks: [bridge]` deleted from the overlay's nats → `FAIL one network for nats, mt5 and app`; nats.conf's websocket port 8081 → `FAIL EA WebSocket port defaults to nats.conf's` |
@@ -252,16 +252,24 @@ compiled EA. Every check that passes adds one line under the transport's
   reply to `gomql5.discover`: the probe waits for one heartbeat hello on the
   new connection, then starts the Server (which publishes discover) and
   needs the Terminal within `-discover-within` (1s). The next heartbeat is
-  `InpHeartbeatMs` (2000) away, so it cannot stand in for the reply. With
-  the cached quote, its `subscribe_ticks` brings no tick (the subscription is the EA's,
-  shared), and its `unsubscribe_ticks("")` removes the first client's
-  subscription, so the first client's next `subscribe_ticks` brings a tick,
-  which reaches both. The shared subscriptions are today's behaviour (2c),
-  pinned until fix F3 changes them.
+  `InpHeartbeatMs` (2000) away, so it cannot stand in for the reply. That
+  discover clears the first client's tick subscription (decision 2c, one Go
+  process controls them): with the cached quote, the second client's
+  `subscribe_ticks` brings a tick at once (the symbol is new to the EA
+  again), to both clients. After that the set is the EA's, shared: the first
+  client's `subscribe_ticks` brings none, and the second client's
+  `unsubscribe_ticks("")` removes it, so the first client's next
+  `subscribe_ticks` brings a tick, which reaches both. An EA that keeps the
+  subscriptions across discover fails at the second client's
+  `subscribe_ticks` (no tick).
 * **`restart`** (nats-\* only): the Go side closes its Server and connection
   and starts new ones. `discover` must find the same session (timed as for
-  `clients`), which kept the dead process's subscription (pinned 2c); `unsubscribe_ticks("")` then
-  `subscribe_ticks` must bring a tick.
+  `clients`), and that discover cleared the dead process's subscription
+  (decision 2c): no tick during 3 hellos before the new process subscribes
+  (an EA that kept it streams here on a live feed), a tick right after its
+  `subscribe_ticks` (an EA that kept it sends none on the cached quote), and
+  none after a repeated `subscribe_ticks` (otherwise that tick proves
+  nothing).
 * **`node`** (nats-\* only): the terminal has no account, so the run compiles
   a copy of the EA tree whose `GoBridge.mq5` starts with
   `#define GOBRIDGE_E2E_LOGIN_FILE`. That build reads its login from
@@ -305,7 +313,7 @@ The fake server checks what reaches the wire:
 | f | upgrade answered `400 Bad Request` | fall back to `nats://` within the same attempt (hello `transport=nats-tcp`) |
 | g | 3 pipelined requests plus one without a reply subject | send exactly one reply per reply subject, with the same id, and nothing for the 4th |
 | h | INFO `max_payload` below the size of a `terminal_info` reply | send an error reply that names `max_payload`, never an oversized `PUB` |
-| i | `{}` on `gomql5.discover`, sent right after a heartbeat hello, 3 times | publish its hello (same session) within a quarter of `InpHeartbeatMs`, not at the next heartbeat |
+| i | `{}` on `gomql5.discover`, sent right after a heartbeat hello, 3 times; then a tick subscription to `-symbol` (its first tick, and no tick for a repeated `subscribe_ticks`: the cached quote), a 4th discover, and `subscribe_ticks` again | publish its hello (same session) within a quarter of `InpHeartbeatMs`, not at the next heartbeat; clear the tick subscriptions before that hello (decision 2c): no tick between the 4th discover and the next heartbeat, and a tick at once for the renewed `subscribe_ticks` |
 | j | a tick subscription after an INFO that lowers `max_payload` below the tick event (but above the replies) | drop the event and log it, never publish it, keep the connection (ping answered, heartbeat resumes) |
 | k | the server goes silent: it keeps reading but answers nothing, not even PONG, and never closes | send a PING every `NATS_PING_MS` (20 s), drop the connection when the 4th is due with 3 unanswered (`NATS_MAX_PINGS_OUT`), reconnect with a new session |
 | y | the script re-initialises the EA (its chart's timeframe, `ui_ea_chart_timeframe`), 3 times | `y1`: `gomql5.bye {node, session}` on the session's connection, flushed, no second bye; `y2` (the server resets the connection on the bye and never answers the flush): the same bye again on a new connection named `gomql5-ea-<node>-bye`, with no SUB or hello; `y3` (session lost, the reconnect held before PONG): no bye at all |
@@ -335,7 +343,9 @@ The scenario code is tested without a terminal as well: `go test
 in-process stand-in for the EA on short clocks, once as the EA behaves and
 once per injected fault (socket held after `-ERR`, tight or long backoff, one
 PING too many, slow PINGs, a new session per heartbeat, a slow or fast
-heartbeat, discover ignored). Each fault must fail with its own message.
+heartbeat, discover ignored, discover keeping or re-sending the old tick
+subscriptions, every `subscribe_ticks` sending a tick). Each fault must fail
+with its own message.
 
 Then `fakenats checklog` reads the EA's Experts log (`MQL5/Logs`). Every
 session the server accepted must appear there with its transport. No runtime

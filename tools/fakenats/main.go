@@ -12,7 +12,8 @@
 //	f  WebSocket upgrade refused (HTTP 400): fallback to nats-tcp
 //	g  rpc with a reply subject gets exactly one reply with the same id
 //	h  tiny max_payload: error reply instead of an oversized PUB
-//	i  gomql5.discover gets a hello at once, off the heartbeat schedule
+//	i  gomql5.discover gets a hello at once, off the heartbeat schedule, and
+//	   clears the tick subscriptions before it (no tick for an old one)
 //	j  an event over max_payload is dropped and logged; the connection stays up
 //	k  a server that goes silent (no PONG, no FIN or RST): the EA's own PINGs
 //	   find it dead and it reconnects
@@ -119,7 +120,7 @@ type config struct {
 	ping          time.Duration // the EA's NATS_PING_MS (eaPing; tests shorten it)
 	triggerWait   time.Duration // deadline for the runner script to act on a trigger
 	noneFor       time.Duration // v: how long no connection must arrive
-	symbol        string        // j: a symbol with a quote
+	symbol        string        // i, j: a symbol with a quote
 }
 
 // result is one scenario's outcome, written to results.json.
@@ -285,7 +286,7 @@ func run(args []string, stdout io.Writer) int {
 	fs.DurationVar(&cfg.heartbeat, "heartbeat", eaHeartbeat, "the EA's InpHeartbeatMs")
 	fs.DurationVar(&cfg.triggerWait, "trigger-wait", 4*time.Minute, "deadline for the runner script to act on a trigger (y, z)")
 	fs.DurationVar(&cfg.noneFor, "none-for", 3*time.Minute, "v: how long no connection from the EA must arrive")
-	fs.StringVar(&cfg.symbol, "symbol", "EURUSD", "j: a symbol whose quote the terminal has")
+	fs.StringVar(&cfg.symbol, "symbol", "EURUSD", "i, j: a symbol whose quote the terminal has (i: one that stands still, no account)")
 	check := fs.Bool("check", false, "only validate the flags: exit 0, or 2 on bad usage, without listening")
 	if err := fs.Parse(args); err != nil {
 		return 2

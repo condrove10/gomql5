@@ -16,7 +16,7 @@ import (
 // NATSFakeEA behaves like GoBridge.mq5 with InpTransport=nats: it connects
 // to a NATS server, answers requests on gomql5.<node>.rpc with the same
 // Handlers as FakeEA, publishes its hello on gomql5.hello (on connect, every
-// HeartbeatInterval and in reply to gomql5.discover), publishes events on
+// HeartbeatInterval and in reply to gomql5.discover, after OnDiscover), publishes events on
 // gomql5.<node>.evt.<event> and says bye on gomql5.bye.
 //
 // The subjects are spelled out here, not taken from mt5/natsbridge, so the
@@ -34,6 +34,11 @@ type NATSFakeEA struct {
 	// ticks share the one MQL5 thread: a handler that blocks also stops the
 	// heartbeat, and the hello that was due goes out right after it returns.
 	SingleThreaded bool
+	// OnDiscover runs on gomql5.discover before the hello that answers it
+	// (on the EA's thread when SingleThreaded). GoBridge.mq5 clears its tick
+	// subscriptions there (docs/protocol.md: one Go process controls them);
+	// a test whose Handlers keep subscription state resets it here.
+	OnDiscover func()
 
 	ea     *FakeEA // request recording and dispatch
 	nc     *nats.Conn
@@ -89,6 +94,9 @@ func (f *NATSFakeEA) Connect(url string, opts ...nats.Option) error {
 	f.rpc = rpc
 	if _, err := nc.Subscribe("gomql5.discover", func(*nats.Msg) {
 		defer f.onThread()()
+		if f.OnDiscover != nil {
+			f.OnDiscover()
+		}
 		_ = f.PublishHello()
 	}); err != nil {
 		nc.Close()

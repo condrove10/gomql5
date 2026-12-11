@@ -3,7 +3,8 @@ package main
 // simEA: an in-process stand-in for the compiled EA, so that the scenario
 // code itself (its bounds and counts) is tested by `go test`, without
 // MetaEditor and a terminal. It models only what scenarios d, i, k and n
-// look at. Each field is one behaviour of GoBridge.mq5 / Nats.mqh / Ws.mqh; a
+// look at (for i also the tick subscriptions, g_subs, on a quote that stands
+// still: subscribe_ticks sends the tick when the symbol is new to them). Each field is one behaviour of GoBridge.mq5 / Nats.mqh / Ws.mqh; a
 // test changes one field to inject one fault and expects the scenario to
 // name it. The timers below are the simulated EA's own clocks (heartbeat,
 // PING period, reconnect backoff, how long it keeps a socket), not waits for
@@ -37,7 +38,17 @@ type simEA struct {
 	maxPingsOut int           // NATS_MAX_PINGS_OUT
 	discover    bool          // answer gomql5.discover with a hello at once
 	beatSession bool          // fault: every heartbeat hello names a new session
+	onDiscover  discoverSubs  // what gomql5.discover does to the tick subscriptions
+	resendTick  bool          // fault: every subscribe_ticks sends the tick, new or not
 }
+
+type discoverSubs int
+
+const (
+	discoverClears discoverSubs = iota // NatsDiscover: g_subs emptied before the hello
+	discoverKeeps                      // fault: the EA before fix F3
+	discoverRearms                     // fault: g_subs kept, g_sub_last zeroed: the tick goes out again after the hello
+)
 
 // goodEA behaves like the EA, on short clocks.
 func goodEA(r *runner) *simEA {
@@ -53,6 +64,7 @@ func simRunner(t *testing.T, id string) *runner {
 	r.cfg.reconnect = 300 * time.Millisecond
 	r.cfg.ping = 300 * time.Millisecond
 	r.cfg.reconnectWait = r.cfg.reconnect + r.cfg.step
+	r.cfg.symbol = "EURUSD"
 	r.cur = &result{ID: id}
 	return r
 }
@@ -217,6 +229,11 @@ func (ea *simEA) conn(ctx context.Context, addr string) error {
 		}
 	}()
 	ready, pingsOut, beats := false, 0, 0
+	subs := map[string]bool{}
+	tick := func(sym string) string {
+		ev := fmt.Sprintf(`{"type":"event","event":"tick","data":{"symbol":%q,"time_msc":1700000000000,"bid":1.1,"ask":1.2}}`, sym)
+		return fmt.Sprintf("PUB gomql5.%s.evt.tick %d\r\n%s\r\n", ea.node, len(ev), ev)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -261,15 +278,42 @@ func (ea *simEA) conn(ctx context.Context, addr string) error {
 				switch {
 				case o.args[1] == "1" && len(o.args) == 4:
 					var req struct {
-						ID int64 `json:"id"`
+						ID     int64  `json:"id"`
+						Method string `json:"method"`
+						Symbol string `json:"symbol"`
 					}
 					_ = json.Unmarshal(o.payload, &req)
 					res := fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":{"pong":true}}`, req.ID)
-					if err := w.send(fmt.Sprintf("PUB %s %d\r\n%s\r\n", o.args[2], len(res), res)); err != nil {
+					after := "" // PollTicks, in the same timer pass after the reply
+					switch req.Method {
+					case "subscribe_ticks":
+						res = fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":true}`, req.ID)
+						if !subs[req.Symbol] || ea.resendTick {
+							after = tick(req.Symbol)
+						}
+						subs[req.Symbol] = true
+					case "unsubscribe_ticks":
+						res = fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":true}`, req.ID)
+						if req.Symbol == "" {
+							clear(subs)
+						} else {
+							delete(subs, req.Symbol)
+						}
+					}
+					if err := w.send(fmt.Sprintf("PUB %s %d\r\n%s\r\n", o.args[2], len(res), res) + after); err != nil {
 						return err
 					}
 				case o.args[1] == "2" && ea.discover:
-					if err := w.send(hello(session)); err != nil {
+					after := ""
+					switch ea.onDiscover {
+					case discoverClears:
+						clear(subs)
+					case discoverRearms:
+						for sym := range subs {
+							after += tick(sym)
+						}
+					}
+					if err := w.send(hello(session) + after); err != nil {
 						return err
 					}
 					resetBeat()
@@ -420,5 +464,20 @@ func TestHeartbeatSim(t *testing.T) {
 		t.Parallel()
 		simCase(t, "i", scenarioI, func(_ *runner, ea *simEA) { ea.discover = false },
 			"discover 1: no hello within")
+	})
+	t.Run("i discover keeps the subscriptions", func(t *testing.T) {
+		t.Parallel()
+		simCase(t, "i", scenarioI, func(_ *runner, ea *simEA) { ea.onDiscover = discoverKeeps },
+			"subscribe_ticks EURUSD after gomql5.discover brought no tick", "the EA kept the subscription made before the discover")
+	})
+	t.Run("i discover re-sends the old subscriptions", func(t *testing.T) {
+		t.Parallel()
+		simCase(t, "i", scenarioI, func(_ *runner, ea *simEA) { ea.onDiscover = discoverRearms },
+			"after gomql5.discover, before a new subscribe_ticks", "unexpected publish", "evt.tick")
+	})
+	t.Run("i every subscribe sends a tick", func(t *testing.T) {
+		t.Parallel()
+		simCase(t, "i", scenarioI, func(_ *runner, ea *simEA) { ea.resendTick = true },
+			"control, after a repeated subscribe_ticks EURUSD", "unexpected publish")
 	})
 }
