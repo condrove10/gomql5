@@ -141,7 +141,10 @@ Lifecycle, as seen from Go:
   unsubscribing: a restarted Go side finds the same session through
   `discover`, with the old subscriptions still active. Events reach every Go
   client subscribed to the node. An EA reconnect or node change clears the
-  subscriptions. (`tools/e2eprobe` checks `clients` and `restart` pin this.)
+  subscriptions. (`tools/e2eprobe` checks `clients` and `restart` pin this.
+  They accept the second or restarted Go client's Terminal only within 1s of
+  a discover sent right after a heartbeat hello, so they check the discover
+  reply, not the next heartbeat.)
 * With `InpNode` empty, the node id follows the login while the EA runs. When
   a login appears, changes or goes away, the EA sends `bye` for the old
   `(node, session)` and reconnects as the new node with a new session (check

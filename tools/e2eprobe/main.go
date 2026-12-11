@@ -82,6 +82,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&cfg.LargeWait, "large-wait", 2*time.Minute, "wait for enough history (large)")
 	fs.DurationVar(&cfg.LargeRetry, "large-retry", 2*time.Second, "between attempts while the result is short (large)")
 	fs.DurationVar(&cfg.ReconnectWait, "reconnect-wait", 3*time.Minute, "wait for the old terminal to close and the new session (reconnect)")
+	fs.DurationVar(&cfg.DiscoverWithin, "discover-within", time.Second, "the discover reply must come this soon after a heartbeat hello; keep well under the EA's InpHeartbeatMs (clients, restart)")
 	fs.IntVar(&cfg.QuietHellos, "quiet-hellos", 3, "hellos that must pass without a tick (clients, restart, node, reconnect)")
 	fs.DurationVar(&cfg.NodeWait, "node-wait", time.Minute, "per login: the old node's bye and the new node's terminal (node)")
 	fs.DurationVar(&cfg.ByeClose, "bye-close", 2*time.Second, "the old terminal must close this soon after its bye (node)")

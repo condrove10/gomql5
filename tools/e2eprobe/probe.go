@@ -44,6 +44,13 @@ type config struct {
 	ReconnectWait time.Duration // old terminal closed, new session accepted
 	QuietHellos   int           // new-session hellos that must pass without a tick
 
+	// DiscoverWithin bounds the discover reply (clients, restart): the new
+	// Server's Terminal must come within it of NewServer, which is started
+	// right after a heartbeat hello. It must stay well under the EA's
+	// heartbeat period (InpHeartbeatMs, 2000) so that only the reply to
+	// gomql5.discover, not the next heartbeat, can be accepted in time.
+	DiscoverWithin time.Duration
+
 	// Disrupt drops the EA's NATS connection (scripts/e2e.sh: restart the
 	// nats server). Required for Reconnect.
 	Disrupt     func(ctx context.Context) error
@@ -410,7 +417,8 @@ func (p *probe) call(ctx context.Context, check, who string, term *mt5.Terminal,
 // natsbridge.Server, as a second application would) to the EA the first
 // client (a, subscribed to Symbol with its first tick received) uses, and
 // pins down what docs/protocol.md "NATS transport" says about it: both get a
-// Terminal for the same (node, session); tick subscriptions belong to the EA,
+// Terminal for the same (node, session), the second one from the EA's reply
+// to its discover (discoverAccept); tick subscriptions belong to the EA,
 // not to a client (PINNED 2c: steps 2 and 3 encode today's shared
 // subscriptions; fix F3 flips them); events reach every client. The EA sends a symbol's tick
 // when it is new to the subscription or when the quote changes, so the check
@@ -430,16 +438,12 @@ func (p *probe) clients(ctx context.Context, a *mt5.Terminal) error {
 		return failf(check, "second client: connect: %w", err)
 	}
 	defer nc.Close()
-	srv, err := natsbridge.NewServer(nc, p.bridge)
-	if err != nil {
-		return failf(check, "second client: %w", err)
+	srv, b, took, err := p.discoverAccept(ctx, check, "second client", nc, ah)
+	if srv != nil {
+		defer srv.Close()
 	}
-	defer srv.Close()
-	actx, cancel := context.WithTimeout(ctx, p.cfg.ReconnectWait)
-	b, err := srv.Accept(actx)
-	cancel()
 	if err != nil {
-		return failf(check, "second client: no terminal within %v: %w", p.cfg.ReconnectWait, err)
+		return err
 	}
 	defer b.Close()
 	bh := b.Hello()
@@ -482,16 +486,58 @@ func (p *probe) clients(ctx context.Context, a *mt5.Terminal) error {
 	if _, err := p.waitTick(ctx, b); err != nil {
 		return failf(check, "second client: the tick the first client subscribed to: %v: events no longer reach every Go client of the node (docs/protocol.md)", err)
 	}
-	p.printf("clients: ok second client on node=%s session=%s; its subscribe_ticks %s: no tick in %d hellos (shares the first client's subscription); after its unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (%s), delivered to both clients",
-		bh.Node, bh.Session, sym, p.cfg.QuietHellos, mt5.ServerTimeMsc(ta.TimeMsc).Format("15:04:05.000"))
+	p.printf("clients: ok second client on node=%s session=%s, found by discover in %v (bound %v); its subscribe_ticks %s: no tick in %d hellos (shares the first client's subscription); after its unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (%s), delivered to both clients",
+		bh.Node, bh.Session, took.Round(time.Millisecond), p.cfg.DiscoverWithin, sym, p.cfg.QuietHellos, mt5.ServerTimeMsc(ta.TimeMsc).Format("15:04:05.000"))
 	return nil
+}
+
+// discoverAccept starts a natsbridge.Server on nc and accepts the EA of
+// hello h through its reply to gomql5.discover. A heartbeat hello would be
+// accepted too, so it first waits on nc for one heartbeat hello of h's (node,
+// session), then requires the Terminal within DiscoverWithin of NewServer
+// (which publishes discover): the EA's next heartbeat is a whole
+// InpHeartbeatMs away. Returns the Server whenever NewServer succeeded (the
+// caller closes it), the Terminal and how long it took after NewServer.
+func (p *probe) discoverAccept(ctx context.Context, check, who string, nc *nats.Conn, h protocol.Hello) (*natsbridge.Server, *mt5.Terminal, time.Duration, error) {
+	msgs := make(chan *nats.Msg, 64)
+	sub, err := nc.ChanSubscribe(natsbridge.SubjectHello, msgs)
+	if err != nil {
+		return nil, nil, 0, failf(check, "%s: subscribe %s: %w", who, natsbridge.SubjectHello, err)
+	}
+	defer sub.Unsubscribe()
+	if err := nc.Flush(); err != nil {
+		return nil, nil, 0, failf(check, "%s: flush: %w", who, err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, p.cfg.ReconnectWait)
+	defer cancel()
+	for beat := false; !beat; {
+		select {
+		case m := <-msgs:
+			var mh protocol.Hello
+			beat = json.Unmarshal(m.Data, &mh) == nil && mh.Node == h.Node && mh.Session == h.Session
+		case <-wctx.Done():
+			return nil, nil, 0, failf(check, "%s: no heartbeat hello of node %s session %s within %v", who, h.Node, h.Session, p.cfg.ReconnectWait)
+		}
+	}
+	start := time.Now()
+	srv, err := natsbridge.NewServer(nc, p.bridge)
+	if err != nil {
+		return nil, nil, 0, failf(check, "%s: %w", who, err)
+	}
+	actx, cancel := context.WithTimeout(ctx, p.cfg.DiscoverWithin)
+	defer cancel()
+	term, err := srv.Accept(actx)
+	if err != nil {
+		return srv, nil, 0, failf(check, "%s: no terminal within %v of gomql5.discover (started right after a heartbeat hello of node %s session %s): the EA did not answer discover with its hello: %w", who, p.cfg.DiscoverWithin, h.Node, h.Session, err)
+	}
+	return srv, term, time.Since(start), nil
 }
 
 // restart replaces the Go side as a restarted process would: the first
 // process goes away without unsubscribing anything (its natsbridge.Server and
 // NATS connection close), a new connection and Server start. It pins down
 // what docs/protocol.md "NATS transport" says: the running EA is found again
-// as the same (node, session), and it kept the tick subscriptions of the dead
+// as the same (node, session) by its reply to discover (discoverAccept), and it kept the tick subscriptions of the dead
 // process (PINNED 2c: fix F3 flips this part; Symbol was subscribed): either its ticks arrive before the new
 // process subscribes (a moving quote), or the new process's subscribe_ticks
 // brings no tick, because the symbol is already subscribed (the unchanging
@@ -514,15 +560,14 @@ func (p *probe) restart(ctx context.Context, old *mt5.Terminal) (*mt5.Terminal, 
 	if err != nil {
 		return old, failf(check, "restarted process: connect: %w", err)
 	}
-	srv, err := natsbridge.NewServer(nc, p.bridge)
-	if err != nil {
+	srv, term, took, err := p.discoverAccept(ctx, check, "restarted process", nc, oh)
+	if srv == nil {
 		nc.Close()
-		return old, failf(check, "restarted process: %w", err)
+		return old, err
 	}
 	p.acc, p.nc = srv, nc // run closes them
-	term, err := srv.Accept(wctx)
 	if err != nil {
-		return old, failf(check, "restarted process: no terminal within %v: %w", p.cfg.ReconnectWait, err)
+		return old, err
 	}
 	nh := term.Hello()
 	if nh.Node != oh.Node || nh.Session != oh.Session {
@@ -569,8 +614,8 @@ func (p *probe) restart(ctx context.Context, old *mt5.Terminal) (*mt5.Terminal, 
 	if err := p.tickAfterSubscribe(ctx, term, check, "restart: tick"); err != nil {
 		return term, err
 	}
-	p.printf("restart: ok node=%s session %s found again; the dead process's subscription was kept (%s); tick after unsubscribe_ticks(all) + subscribe_ticks",
-		nh.Node, nh.Session, how)
+	p.printf("restart: ok node=%s session %s found again by discover in %v (bound %v); the dead process's subscription was kept (%s); tick after unsubscribe_ticks(all) + subscribe_ticks",
+		nh.Node, nh.Session, took.Round(time.Millisecond), p.cfg.DiscoverWithin, how)
 	return term, nil
 }
 

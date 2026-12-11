@@ -35,6 +35,7 @@ type modelEA struct {
 	t     *testing.T
 	url   string
 	fault modelFault
+	beat  time.Duration // hello heartbeat period (InpHeartbeatMs)
 
 	mu      sync.Mutex
 	login   string
@@ -60,13 +61,22 @@ const (
 	mKeepSubsOnNodeChange             // the new node streams the old subscriptions unasked
 	mTransportOnNodeChange            // the new node comes back over another transport
 	mOldHelloNoBye                    // the old node says hello, not bye, then reconnects as the new node
+	mIgnoreDiscover                   // discover goes unanswered (the hello comes only with the heartbeat)
 )
 
 const modelHeartbeat = 20 * time.Millisecond
 
-func newModelEA(t *testing.T, url string, fault modelFault) *modelEA {
+// The clients and restart tests time the discover reply: the model's
+// heartbeat is slower than the bound, as InpHeartbeatMs (2000) is slower than
+// -discover-within (1s), so a heartbeat hello cannot pass for the reply.
+const (
+	discoverBeat   = 300 * time.Millisecond
+	discoverWithin = 150 * time.Millisecond
+)
+
+func newModelEA(t *testing.T, url string, fault modelFault, beat time.Duration) *modelEA {
 	t.Helper()
-	e := &modelEA{t: t, url: url, fault: fault, login: "0", subs: map[string]map[string]bool{}}
+	e := &modelEA{t: t, url: url, fault: fault, beat: beat, login: "0", subs: map[string]map[string]bool{}}
 	if err := e.connect(); err != nil {
 		t.Fatal(err)
 	}
@@ -114,21 +124,49 @@ func (e *modelEA) connect() error {
 	e.mu.Lock()
 	e.stop, e.hbDone = stop, done
 	e.mu.Unlock()
-	go e.heartbeat(stop, done)
+	go e.heartbeat(stop, done, e.beat)
 	return nil
 }
 
-func (e *modelEA) heartbeat(stop, done chan struct{}) {
+// heartbeat sends the hello first after first, then every beat.
+func (e *modelEA) heartbeat(stop, done chan struct{}, first time.Duration) {
 	defer close(done)
-	tk := time.NewTicker(modelHeartbeat)
-	defer tk.Stop()
+	next := time.NewTimer(first)
+	defer next.Stop()
 	for {
 		select {
 		case <-stop:
 			return
-		case <-tk.C:
+		case <-next.C:
 			_ = e.publishHello()
+			next.Reset(e.beat)
 		}
+	}
+}
+
+// rebeat moves the heartbeat's phase: the next hello goes out after first.
+func (e *modelEA) rebeat(first time.Duration) {
+	e.mu.Lock()
+	stop, done := e.stop, e.hbDone
+	e.mu.Unlock()
+	close(stop)
+	<-done
+	stop, done = make(chan struct{}), make(chan struct{})
+	e.mu.Lock()
+	e.stop, e.hbDone = stop, done
+	e.mu.Unlock()
+	go e.heartbeat(stop, done, first)
+}
+
+// beatAfterDial makes the EA's next heartbeat hello come discoverWithin/3
+// after each Dial, inside the discover bound of a probe that does not wait
+// for a heartbeat before NewServer.
+func beatAfterDial(p *probe, e *modelEA) {
+	dial := p.cfg.Dial
+	p.cfg.Dial = func() (*nats.Conn, error) {
+		nc, err := dial()
+		e.rebeat(discoverWithin / 3)
+		return nc, err
 	}
 }
 
@@ -210,6 +248,8 @@ func (e *modelEA) discover(*nats.Msg) {
 		e.mu.Lock()
 		e.subs = map[string]map[string]bool{}
 		e.mu.Unlock()
+	case mIgnoreDiscover:
+		return
 	case mNewSessionOnDiscover:
 		go func() { // not from this connection's callback
 			e.disconnect()
@@ -274,9 +314,21 @@ func (e *modelEA) setLogin(_ context.Context, login string) error {
 	return e.connect()
 }
 
-// modelProbe: the Go side (with HeartbeatTimeout hb, 0 = default) and a
-// modelEA with fault, on one embedded NATS server.
-func modelProbe(t *testing.T, fault modelFault, hb time.Duration) (*probe, *modelEA) {
+// modelProbe: the Go side and a modelEA with fault and hello heartbeat
+// modelHeartbeat, on one embedded NATS server.
+func modelProbe(t *testing.T, fault modelFault) (*probe, *modelEA) {
+	return modelProbeBeat(t, fault, modelHeartbeat)
+}
+
+// discoverProbe is modelProbe with the heartbeat slower than the discover
+// bound (discoverBeat, discoverWithin).
+func discoverProbe(t *testing.T, fault modelFault) (*probe, *modelEA) {
+	p, e := modelProbeBeat(t, fault, discoverBeat)
+	p.cfg.DiscoverWithin = discoverWithin
+	return p, e
+}
+
+func modelProbeBeat(t *testing.T, fault modelFault, beat time.Duration) (*probe, *modelEA) {
 	t.Helper()
 	url := runNATS(t, 0)
 	nc, err := nats.Connect(url)
@@ -284,13 +336,13 @@ func modelProbe(t *testing.T, fault modelFault, hb time.Duration) (*probe, *mode
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	bridge := natsbridge.Config{HeartbeatTimeout: hb}
+	bridge := natsbridge.Config{}
 	srv, err := natsbridge.NewServer(nc, bridge)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { srv.Close() })
-	e := newModelEA(t, url, fault)
+	e := newModelEA(t, url, fault, beat)
 	cfg := baseConfig()
 	cfg.TickWait, cfg.ReconnectWait = 2*time.Second, 3*time.Second
 	cfg.Dial = func() (*nats.Conn, error) { return nats.Connect(url) }
@@ -310,14 +362,14 @@ func wantLines(t *testing.T, out string, want ...string) {
 }
 
 func TestClients(t *testing.T) {
-	p, _ := modelProbe(t, mOK, 0)
+	p, _ := discoverProbe(t, mOK)
 	p.cfg.Clients = true
 	out, err := runProbe(t, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantLines(t, out, "clients: ok second client on node=default session=",
-		"its subscribe_ticks EURUSD: no tick in 3 hellos (shares the first client's subscription); after its unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (",
+		", found by discover in ", " (bound 150ms); its subscribe_ticks EURUSD: no tick in 3 hellos (shares the first client's subscription); after its unsubscribe_ticks(all) the first client's subscribe_ticks gave a new tick (",
 		"delivered to both clients", "probe: ok\n")
 }
 
@@ -326,15 +378,21 @@ func TestClientsFails(t *testing.T) {
 		name   string
 		fault  modelFault
 		substr string
+		kick   bool // beatAfterDial
 	}{
-		{"every subscribe sends a tick", mResendOnSubscribe, "the first client's repeated subscribe_ticks EURUSD brought a tick"},
-		{"subscriptions per client", mPerClient, "the second client's subscribe_ticks EURUSD brought a tick"},
-		{"unsubscribe all keeps the other client's", mUnsubAllKeepsOthers, "the second client no longer removes the first one's subscription"},
-		{"discover reconnects", mNewSessionOnDiscover, "want the first client's node default session"},
+		{"every subscribe sends a tick", mResendOnSubscribe, "the first client's repeated subscribe_ticks EURUSD brought a tick", false},
+		{"subscriptions per client", mPerClient, "the second client's subscribe_ticks EURUSD brought a tick", false},
+		{"unsubscribe all keeps the other client's", mUnsubAllKeepsOthers, "the second client no longer removes the first one's subscription", false},
+		{"discover reconnects", mNewSessionOnDiscover, "want the first client's node default session", false},
+		{"discover unanswered", mIgnoreDiscover, "second client: no terminal within 150ms of gomql5.discover", false},
+		{"discover unanswered, heartbeat after dial", mIgnoreDiscover, "second client: no terminal within 150ms of gomql5.discover", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, _ := modelProbe(t, tc.fault, 0)
+			p, e := discoverProbe(t, tc.fault)
 			p.cfg.Clients = true
+			if tc.kick {
+				beatAfterDial(p, e)
+			}
 			_, err := runProbe(t, p)
 			wantFail(t, err, "clients", tc.substr)
 		})
@@ -342,14 +400,14 @@ func TestClientsFails(t *testing.T) {
 }
 
 func TestRestart(t *testing.T) {
-	p, _ := modelProbe(t, mOK, 0)
+	p, _ := discoverProbe(t, mOK)
 	p.cfg.Restart = true
 	out, err := runProbe(t, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantLines(t, out, "restart: ok node=default session ",
-		" found again; the dead process's subscription was kept (subscribe_ticks EURUSD gave no tick in 3 hellos); tick after unsubscribe_ticks(all) + subscribe_ticks",
+		" found again by discover in ", " (bound 150ms); the dead process's subscription was kept (subscribe_ticks EURUSD gave no tick in 3 hellos); tick after unsubscribe_ticks(all) + subscribe_ticks",
 		"\nrestart: tick EURUSD ", "probe: ok\n")
 }
 
@@ -358,14 +416,20 @@ func TestRestartFails(t *testing.T) {
 		name   string
 		fault  modelFault
 		substr string
+		kick   bool // beatAfterDial
 	}{
-		{"discover resets the subscriptions", mResetOnDiscover, "the EA no longer keeps the dead process's tick subscriptions"},
-		{"every subscribe sends a tick", mResendOnSubscribe, "the restarted process's repeated subscribe_ticks EURUSD brought a tick"},
-		{"discover reconnects", mNewSessionOnDiscover, "want the running EA's node default session"},
+		{"discover resets the subscriptions", mResetOnDiscover, "the EA no longer keeps the dead process's tick subscriptions", false},
+		{"every subscribe sends a tick", mResendOnSubscribe, "the restarted process's repeated subscribe_ticks EURUSD brought a tick", false},
+		{"discover reconnects", mNewSessionOnDiscover, "want the running EA's node default session", false},
+		{"discover unanswered", mIgnoreDiscover, "restarted process: no terminal within 150ms of gomql5.discover", false},
+		{"discover unanswered, heartbeat after dial", mIgnoreDiscover, "restarted process: no terminal within 150ms of gomql5.discover", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, _ := modelProbe(t, tc.fault, 0)
+			p, e := discoverProbe(t, tc.fault)
 			p.cfg.Restart = true
+			if tc.kick {
+				beatAfterDial(p, e)
+			}
 			_, err := runProbe(t, p)
 			wantFail(t, err, "restart", tc.substr)
 		})
@@ -373,7 +437,7 @@ func TestRestartFails(t *testing.T) {
 }
 
 func TestNode(t *testing.T) {
-	p, _ := modelProbe(t, mOK, 0)
+	p, _ := modelProbe(t, mOK)
 	p.cfg.Node = true
 	out, err := runProbe(t, p)
 	if err != nil {
@@ -402,7 +466,7 @@ func TestNodeFails(t *testing.T) {
 		{"transport changes", mTransportOnNodeChange, "login 424242: accepted node=424242 session="},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p, _ := modelProbe(t, tc.fault, 0)
+			p, _ := modelProbe(t, tc.fault)
 			p.cfg.Node = true
 			_, err := runProbe(t, p)
 			wantFail(t, err, "node", tc.substr)
@@ -413,7 +477,7 @@ func TestNodeFails(t *testing.T) {
 // The checks run in the order large, clients, restart, node, reconnect, each
 // on the Terminal the one before left.
 func TestAllNATSChecks(t *testing.T) {
-	p, e := modelProbe(t, mOK, 0)
+	p, e := modelProbe(t, mOK)
 	p.cfg.Clients, p.cfg.Restart, p.cfg.Node, p.cfg.Reconnect = true, true, true, true
 	p.cfg.Disrupt, p.cfg.DisruptDesc = func(context.Context) error {
 		e.disconnect()

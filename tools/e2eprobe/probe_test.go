@@ -50,7 +50,7 @@ func baseConfig() config {
 	return config{Symbol: "EURUSD", AcceptWait: 5 * time.Second, TickWait: 5 * time.Second,
 		LargeCount: bigRates, LargeMinBytes: 1<<20 + 1, LargeTimeout: 5 * time.Second,
 		LargeWait: 5 * time.Second, LargeRetry: 10 * time.Millisecond,
-		ReconnectWait: 5 * time.Second, QuietHellos: 3}
+		ReconnectWait: 5 * time.Second, QuietHellos: 3, DiscoverWithin: time.Second}
 }
 
 func runProbe(t *testing.T, p *probe) (string, error) {
