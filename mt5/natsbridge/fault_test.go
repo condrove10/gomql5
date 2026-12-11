@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"path/filepath"
 	"runtime"
@@ -1411,6 +1412,19 @@ func TestPermissionsShippedConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitErr(t, goEv.errs, 5*time.Second, violation("Publish", natsbridge.SubjectHello), "Go publish hello")
+		// Go forging the EA's bye and events: also refused. Either would close
+		// or fake the live Terminal.
+		bye, _ := json.Marshal(map[string]string{"node": node, "session": ea.Hello.Session})
+		if err := goNC.Publish(natsbridge.SubjectBye, bye); err != nil {
+			t.Fatal(err)
+		}
+		waitErr(t, goEv.errs, 5*time.Second, violation("Publish", natsbridge.SubjectBye), "Go publish bye")
+		evt := "gomql5." + node + ".evt.tick"
+		if err := goNC.Publish(evt, []byte(`{"type":"event","event":"tick","data":{"symbol":"EURUSD"}}`)); err != nil {
+			t.Fatal(err)
+		}
+		waitErr(t, goEv.errs, 5*time.Second, violation("Publish", evt), "Go publish event")
+		assertOpen(t, term)
 		rawEA, err := nats.Connect(url, nats.UserInfo("ea", eaPass))
 		if err != nil {
 			t.Fatal(err)
@@ -1503,7 +1517,8 @@ func TestSubscribePermissionDenied(t *testing.T) {
 		}
 	}
 
-	srv, err := natsbridge.NewServer(conn("okevt", "go"), natsbridge.Config{HeartbeatTimeout: -1})
+	okNC := conn("okevt", "go")
+	srv, err := natsbridge.NewServer(okNC, natsbridge.Config{HeartbeatTimeout: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1522,4 +1537,40 @@ func TestSubscribePermissionDenied(t *testing.T) {
 	if h := accept(t, srv).Hello(); h.Node != "ok" {
 		t.Fatalf("accepted node %s, want ok: a Terminal whose events are refused was offered", h.Node)
 	}
+	// The refused node's Terminal is closed (package doc), which releases its
+	// event subscription: left are hello, bye and node ok's events.
+	if n := okNC.NumSubscriptions(); n != 3 {
+		t.Fatalf("Go connection has %d subscriptions, want 3: the refused node's Terminal was left open", n)
+	}
+}
+
+// A node whose session is replaced before anyone calls Accept: Accept skips
+// the replaced (closed) Terminal and offers the current session first. A
+// wrong-type hello published last is the barrier: onHello runs serially, so
+// once its warning is logged both earlier hellos have been handled.
+func TestAcceptSkipsTerminalReplacedInQueue(t *testing.T) {
+	logs := &logSink{}
+	url := runNATS(t, 0)
+	srv := newServer(t, url, natsbridge.Config{HeartbeatTimeout: -1, Config: mt5.Config{Logger: slog.New(logs)}})
+	raw := dial(t, url)
+	h1 := mt5test.NewNATS("q").Hello
+	h2 := h1
+	h2.Session = mt5test.NewSession()
+	barrier := h1
+	barrier.Type = protocol.TypeResponse
+	for _, h := range []protocol.Hello{h1, h2, barrier} {
+		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, h)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := raw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 5*time.Second, func() bool { return logs.count("hello with wrong type") == 1 },
+		func() string { return "barrier hello not handled" })
+	term := accept(t, srv)
+	if got := term.Hello().Session; got != h2.Session {
+		t.Fatalf("Accept offered session %s (Err %v), want the current session %s", got, term.Err(), h2.Session)
+	}
+	assertOpen(t, term)
 }
