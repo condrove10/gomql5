@@ -3,6 +3,7 @@
 # copied session.sh with fake tools and a clean environment: no network/Docker.
 # An optional script argument permits mutation checks against a scratch copy.
 set -uo pipefail
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../../.."
 script=${1:-$root/scripts/session.sh}

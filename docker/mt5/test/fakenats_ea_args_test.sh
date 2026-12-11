@@ -7,6 +7,7 @@
 # terminal container and the fake server, then exited 1 (2026-12-11).
 # Run: bash docker/mt5/test/fakenats_ea_args_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 command -v go >/dev/null || { echo "skip fakenats-ea usage checks (no go on PATH)"; exit 0; }

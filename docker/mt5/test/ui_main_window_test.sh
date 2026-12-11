@@ -5,6 +5,7 @@
 # (seen with a live FTMO login, 2026-11-04: "allow-host: terminal window not found").
 # Run: bash docker/mt5/test/ui_main_window_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

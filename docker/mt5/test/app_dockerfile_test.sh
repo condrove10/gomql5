@@ -10,6 +10,7 @@
 # (or GOPROXY) is the host's, so nothing is downloaded once `go test` has run.
 # Run: bash docker/mt5/test/app_dockerfile_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 df="$root/examples/basic/Dockerfile"

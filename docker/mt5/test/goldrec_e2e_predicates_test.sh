@@ -9,6 +9,7 @@
 # 3 fresh records after a restart whatever --min-ticks says.
 # Run: bash docker/mt5/test/goldrec_e2e_predicates_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../../../scripts/goldrec-e2e.sh"
 defs=$(grep -E '^lines\(\)' "$script"

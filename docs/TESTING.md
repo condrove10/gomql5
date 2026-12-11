@@ -52,6 +52,7 @@ Proving a check can fail: examples from sessions 1–2, each with a matching tes
 | `docker/mt5/test/transport_test.sh` | preset writing `InpNatsHost=$NATS_HOST` (the unresolved service name) → `FAIL nats defaults` |
 | `docker/mt5/test/compose_nats_test.sh` | `${NATS_EA_PASS:-}` instead of the `:?` guard → `FAIL overlay without NATS_EA_PASS fails`; a profiled `nats` service with `:?` guards in docker-compose.yml → `FAIL base needs no NATS settings` (even with the passwords in `.env`: the test reads `--env-file /dev/null`); `networks: [bridge]` deleted from the overlay's nats → `FAIL one network for nats, mt5 and app`; nats.conf's websocket port 8081 → `FAIL EA WebSocket port defaults to nats.conf's` |
 | `docker/mt5/test/app_dockerfile_test.sh` | `COPY go.mod ./` without go.sum → `FAIL build stage builds from its COPY lines: … missing go.sum entry … nats.go` |
+| `docker/mt5/test/exectmp_test.sh` | `exectmp.sh` no longer exporting `TMPDIR` → `FAIL noexec TMPDIR (/tmp) is replaced` (and, on a noexec `/tmp`, 12 shell tests fail with `Permission denied`/rc 126); a test whose `mktemp` comes before `source "$(dirname "$0")/exectmp.sh"` → `FAIL <test> makes temp dirs … without sourcing exectmp.sh first` |
 
 ## 2a. One-command sessions (`make session`)
 
@@ -469,6 +470,12 @@ E2E_CA_CERT=/root/.ccr/ca-bundle.crt BASE_IMAGE=mirror.gcr.io/library/debian:tri
 * **Disk:** each image is ~4.4 GB (7.3 GB before the cuts in `docs/docker.md` "Image size"), and repeated builds pile up build cache.
   In session 2 the disk filled to 100 %. Check `df -h /` and prune with
   `docker builder prune -af` and `docker image prune -f`.
+* **noexec `/tmp`:** Go and the shell tests both run programs from temp dirs.
+  `make`/`scripts/session.sh` export `GOTMPDIR` from `scripts/gotmpdir.sh`; each
+  `docker/mt5/test/*_test.sh` sources `exectmp.sh`, which moves `TMPDIR` to
+  the same exec-capable dir (`<repo>/.gotmp`, git-ignored) when `/tmp` can't
+  run programs. A plain `go test` outside make still needs
+  `GOTMPDIR=$(scripts/gotmpdir.sh)`.
 * There's no broker account in the sandbox: the terminal runs against bundled
   history (`connected=false`, `login=0`).
 

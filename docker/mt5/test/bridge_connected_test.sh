@@ -2,6 +2,7 @@
 # Tests lib.sh's bridge_connected() against fake /proc/net tables.
 # Run: bash docker/mt5/test/bridge_connected_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 fn=$(sed -n '/^bridge_connected() {/,/^}/p' "$here/../lib.sh")
 [ -n "$fn" ] || { echo "FAIL: bridge_connected not found in lib.sh"; exit 1; }

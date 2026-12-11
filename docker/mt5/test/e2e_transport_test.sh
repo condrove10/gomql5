@@ -23,6 +23,7 @@
 #   FAKE_RECONNECT_TRANSPORT=T  the EA's new session reports transport T
 # Run: bash docker/mt5/test/e2e_transport_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 tmp=$(mktemp -d)

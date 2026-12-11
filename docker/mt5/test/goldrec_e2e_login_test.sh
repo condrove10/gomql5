@@ -9,6 +9,7 @@
 #   * a synthetic successful login ("authorized on FTMO-Demo through ...").
 # Run: bash docker/mt5/test/goldrec_e2e_login_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../../../scripts/goldrec-e2e.sh"
 wizard="$here/testdata/journal-ftmo-wizard.txt"

@@ -9,6 +9,7 @@
 # container means preflight let the run through.
 # Run: bash docker/mt5/test/goldrec_e2e_preflight_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../../.."
 script="$root/scripts/goldrec-e2e.sh"

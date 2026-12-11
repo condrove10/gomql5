@@ -6,6 +6,7 @@
 # docker, so no session-out/ appears in the repo and no container is touched.
 # Run: bash docker/mt5/test/session_live_refusal_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../../.."
 fail=0

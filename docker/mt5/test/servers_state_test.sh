@@ -4,6 +4,7 @@
 # matches the file. Runs on temp dirs only, so mt5-state/ is never read.
 # Run: bash docker/mt5/test/servers_state_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 fn=$(sed -n '/^servers_state_status() {/,/^}/p' "$here/../../../scripts/session.sh")
 [ -n "$fn" ] || { echo "FAIL: servers_state_status not found in scripts/session.sh"; exit 1; }

@@ -7,6 +7,7 @@
 # 1 argument" (seen on a user's machine, 2026-11-04).
 # Run: bash docker/mt5/test/e2e_build_args_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 tmp=$(mktemp -d)

@@ -4,6 +4,7 @@
 # "fork/exec /tmp/go-build…/x.test: permission denied").
 # Run: bash docker/mt5/test/gotmpdir_test.sh   (the noexec case needs root)
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 helper="$root/scripts/gotmpdir.sh"

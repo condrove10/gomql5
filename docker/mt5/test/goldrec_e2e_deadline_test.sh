@@ -4,6 +4,7 @@
 # no Docker, credentials, Go build, real waiting, or network is involved.
 # An optional script argument permits mutation checks against a scratch copy.
 set -uo pipefail
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 script=${1:-$here/../../../scripts/goldrec-e2e.sh}
 defs=$(sed -n '/^# Live-login phase timings/,/^# collect:/p; /^# wait_until DEADLINE/,/^wait_for()/p; /^# login_failure SERVER/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
