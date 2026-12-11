@@ -319,15 +319,8 @@ account_holds() {
     *) return 1 ;;
   esac
 }
-# title_holds: L3, from the terminal itself and not from the RPC: the main window's
-# title names the expected server and says it is an account (shapes: docker/mt5/lib.sh).
-# Read only: no click, no UI lock. MAIN_TITLE keeps it, without the login, for messages.
-MAIN_TITLE=""
-title_holds() {
-  MAIN_TITLE=$(scripts/mt5ctl.sh -c "$NAME" exec 'w=$(ui_main_window) && xdotool getwindowname "$w"' 2>/dev/null) || MAIN_TITLE=""
-  MAIN_TITLE=${MAIN_TITLE//"$MT5_LOGIN"/<login>}
-  [[ "$MAIN_TITLE" == *"$EXPECT_SERVER"* && "$MAIN_TITLE" == *" Account - "* ]]
-}
+# title_holds (L3, the window title, into MAIN_TITLE), title_read_only and
+# read_only_guard (rc 31): scripts/lib/live.sh, shared with e2e.sh --account.
 # The market rule's age limit, on the broker's clock (assumption; E8 tunes it).
 QUOTE_MAX_AGE=300
 # ticks_fail CONN WHAT: no fresh ticks in time, identity holding: the latest symbol_resync
@@ -351,7 +344,8 @@ ticks_fail() {
 budget_fail() {
   local conn=$1 journal=$2 line login server
   local head="no live $SYM tick within the ${LIVE_BUDGET}s live budget"
-  local where="$(($(now) - T0))s since the container started; phase: $(phase)"
+  local where
+  where="$(($(now) - T0))s since the container started; phase: $(phase)"
   if [ -n "$journal" ] && { [ -z "$T_EA" ] || [ "$LC_WAITING" = account ]; }; then
     live_fail fallback_server 22 "$journal ($where)"
   fi
@@ -407,7 +401,7 @@ ensure_live() {
         if [ -z "$T_TITLE" ] && title_holds; then
           T_TITLE=$el
           # Read-only guard (section 4, U): the title shows Read Only under the read-only password (E1).
-          case $MAIN_TITLE in *'Read Only'*) ;; *) live_fail not_read_only 31 "the window title lacks 'Read Only': $MAIN_TITLE; ${el}s since the container started" ;; esac
+          read_only_guard "$el"
           say "identity holds: account_info and the window title say $EXPECT_SERVER (${el}s, read_only=yes)"
         fi
         if [ -n "$T_TITLE" ]; then

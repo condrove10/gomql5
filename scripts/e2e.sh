@@ -93,9 +93,14 @@
 #                    live tick (not the cached quote). nats-*: the NATS users
 #                    file has the login's node and 'default' (tools/natsusers),
 #                    both with the run's one EA password. The login is masked
-#                    as <login> in all output. A login the broker rejects (the
-#                    journal) stops the run at once (exit 23): no other
-#                    transport starts, nothing is retried. --check large and
+#                    as <login> in all output. The terminal's main window
+#                    title (L3, read as goldrec-e2e.sh does) must name the
+#                    expected server as an account within LIVE_BUDGET, else
+#                    FAIL, and say 'Read Only' (the investor password): a
+#                    title without it stops the run at once (exit 31). A
+#                    login the broker rejects (the journal) stops the run at
+#                    once (exit 23). Either way no other transport starts and
+#                    nothing is retried. --check large and
 #                    reconnect work with it; clients and restart need the
 #                    unchanging quote of a terminal without an account, node
 #                    sets fake logins: those three, and --compose, are refused
@@ -143,7 +148,9 @@
 # (expect_server_missing, no_route, route_unverified, image_stale,
 # broker_unreachable, terminal_running); 22 = fallback_server (the journal
 # shows the terminal fell back to another server and the transport failed);
-# 23 = auth_rejected (the broker rejected the login): both stop the run.
+# 23 = auth_rejected (the broker rejected the login); 31 = not_read_only (the
+# window title lacks 'Read Only': not the investor password): all three stop
+# the run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/lib/live.sh
@@ -449,7 +456,7 @@ running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "tr
 
 # State of the transport being run; cleanup_one undoes what it names.
 T="" TOUT="" CONTAINER="" NATS_C="" NET="" PROJECT="" ENVF="" APP_PID=""
-CFILES=() APP=() APP_ARGS=() ACCT=() JOURNAL_HINT=""
+CFILES=() APP=() APP_ARGS=() ACCT=() JOURNAL_HINT="" TITLE_AT="" TSTART=$SECONDS
 
 app_log() {
   if [ -n "$PROJECT" ]; then
@@ -587,8 +594,8 @@ restarting_nats() { # app log -> 0 between the probe's disrupt lines
   grep -q '^reconnect: disrupt: ' <<<"$1" && ! grep -q '^reconnect: disrupt done$' <<<"$1"
 }
 
-wait_tick() { # -> RESULT=pass|fail, REASON
-  local deadline=$((SECONDS + TIMEOUT)) alive log done_re='^tick '
+wait_tick() { # -> RESULT=pass|fail|rejected|not_read_only, REASON
+  local deadline=$((SECONDS + TIMEOUT)) alive fin log done_re='^tick '
   # The probe exits after its last check.
   [ $PROBE = 0 ] || done_re='^probe: ok$'
   RESULT="" REASON=""
@@ -597,7 +604,22 @@ wait_tick() { # -> RESULT=pass|fail, REASON
     alive=1
     if [ -n "$APP_PID" ] && ! kill -0 "$APP_PID" 2>/dev/null; then alive=0; fi
     log=$(app_log || true)
-    if grep -q "$done_re" <<<"$log"; then RESULT=pass; return; fi
+    # --account: L3 and the read-only guard (scripts/lib/live.sh), from the
+    # terminal itself, as soon as the title holds: a title without Read Only
+    # means the master password logged in, and the run stops at once.
+    if [ $ACCOUNT = 1 ] && [ -z "$TITLE_AT" ] && title_holds "$CONTAINER"; then
+      TITLE_AT=$((SECONDS - TSTART))
+      if ! title_read_only; then
+        RESULT=not_read_only REASON="$READ_ONLY_LACK: $MAIN_TITLE; ${TITLE_AT}s since the terminal started"; return
+      fi
+      say "$T: window title names $EXPECT_SERVER, Read Only (${TITLE_AT}s since the terminal started)"
+    fi
+    fin=0
+    if grep -q "$done_re" <<<"$log"; then
+      fin=1
+      # PASS needs the read-only title too; until the live budget ends (below) the probe may be done first.
+      if [ $ACCOUNT = 0 ] || [ -n "$TITLE_AT" ]; then RESULT=pass; return; fi
+    fi
     if grep -q 'handshake rejected' <<<"$log"; then
       RESULT=fail REASON="Go server rejected the EA: $(grep -o 'handshake rejected[^"]*' <<<"$log" | head -1)"; return
     fi
@@ -609,7 +631,7 @@ wait_tick() { # -> RESULT=pass|fail, REASON
         *) RESULT=rejected REASON=$why; return ;;
       esac
     fi
-    if [ $alive = 0 ]; then RESULT=fail REASON="Go app exited: $(tail -1 <<<"$log")"; return; fi
+    if [ $alive = 0 ] && [ $fin = 0 ]; then RESULT=fail REASON="Go app exited: $(tail -1 <<<"$log")"; return; fi
     if docker logs "$CONTAINER" 2>&1 | grep -qE 'compilation failed|cannot resolve'; then
       RESULT=fail REASON="container: $(docker logs "$CONTAINER" 2>&1 | grep -E 'compilation failed|cannot resolve' | head -1)"; return
     fi
@@ -617,6 +639,12 @@ wait_tick() { # -> RESULT=pass|fail, REASON
     # Down on purpose while the reconnect check restarts it.
     if [ -n "$NATS_C" ] && ! running "$NATS_C" && ! restarting_nats "$log"; then
       RESULT=fail REASON="nats server exited"; return
+    fi
+    # --account: a title that never holds within the live budget fails (the
+    # probe's own verdict, when it gave one first, is the reason above).
+    if [ $ACCOUNT = 1 ] && [ -z "$TITLE_AT" ] && [ $((SECONDS - TSTART)) -ge "$LIVE_BUDGET" ]; then
+      RESULT=fail REASON="no window title naming $EXPECT_SERVER as an account (L3, read-only guard) within the ${LIVE_BUDGET}s live budget; title: ${MAIN_TITLE:-nothing readable}"
+      return
     fi
     if [ $SECONDS -ge $deadline ]; then
       RESULT=fail REASON="no tick within ${TIMEOUT}s"
@@ -657,19 +685,20 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     nats-tcp) want=nats-tcp ws=$NATS_CLOSED_WS_PORT ;;
   esac
   [ -z "$want" ] || { eap=$(randhex); gop=$(randhex); }
-  JOURNAL_HINT=""
+  JOURNAL_HINT="" TITLE_AT="" MAIN_TITLE=""
   [ -z "$STATE_DIR" ] || seed_state "$TOUT/state"
   START_ERR=""
   if [ $COMPOSE = 0 ]; then start_host "$t" "$ws" "$eap" "$gop" || true; else start_compose "$t" "$ws" "$eap" "$gop" || true; fi
   if [ -n "$START_ERR" ]; then
     RESULT=fail REASON=$START_ERR
   else
+    TSTART=$SECONDS # the terminal's start (start_* runs it last): the title's live budget counts from here
     wait_tick
   fi
   log=$(app_log || true)
   printf '%s\n' "$log" >"$TOUT/app.log.final"
   # --account: a rejection the journal shows only now still ends the run (the login is not sent again).
-  if [ $ACCOUNT = 1 ] && [ "$RESULT" != pass ] && [ "$RESULT" != rejected ] && why=$(journal_failure); then
+  if [ $ACCOUNT = 1 ] && [ "$RESULT" != pass ] && [ "$RESULT" != rejected ] && [ "$RESULT" != not_read_only ] && why=$(journal_failure); then
     case $why in
       *'fell back to'*) [ -n "$JOURNAL_HINT" ] || JOURNAL_HINT=$why ;;
       *) RESULT=rejected REASON=$why ;;
@@ -691,6 +720,12 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
     say "stopped: the broker rejected the login; no other transport is started and nothing is retried with these credentials"
     exit 23
+  fi
+  if [ "$RESULT" = not_read_only ]; then
+    say "FAIL $t: reason=not_read_only: $REASON"
+    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
+    say "stopped: the terminal is logged in without Read Only (not the investor password); no other transport is started and nothing is retried with these credentials"
+    exit 31
   fi
   if [ "$RESULT" != pass ] && [ -n "$JOURNAL_HINT" ]; then
     say "FAIL $t: reason=fallback_server: $JOURNAL_HINT ($REASON)"

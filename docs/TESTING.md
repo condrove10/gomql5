@@ -349,7 +349,13 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
      above) says ok on what the probe recorded in goldrec's format in
      `<transport>/live/`: account_info names the login and the server, the
      trade server is connected, and 3 fresh ticks followed (`-live-fresh 3`,
-     goldrec's `--require-live` floor; the cached quote never counts). L3, the window title, is not checked here.
+     goldrec's `--require-live` floor; the cached quote never counts);
+  4. L3 and the read-only guard, read from the terminal itself as
+     `goldrec-e2e.sh` does (`title_holds`, `title_read_only` in
+     `scripts/lib/live.sh`): the main window title names the expected server
+     and ` Account - `, and says `Read Only`. A title that never holds within
+     `LIVE_BUDGET` fails the transport (exit 1); the PASS is preceded by
+     `<transport>: window title names <server>, Read Only (…)`.
 
   The line reads `PASS nats-ws (account <login> on <server>): live: ok
   login=<login> server="…" node=<login> transport=nats-ws …`, and the script
@@ -371,6 +377,18 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
   Any other FAIL also stops the run (exit 1): no further transport starts, and
   the journal is read once more before the evidence is taken, so a rejection
   that shows only then still gives exit 23.
+* **Read-only guard (rc 31):** live runs use the investor password only. Each
+  poll reads the window title until it holds; when it lacks `Read Only` (the
+  master password logged in), the run prints `FAIL <transport>:
+  reason=not_read_only: the window title lacks 'Read Only': <title>` (login
+  masked) and stops at once with exit 31: no other transport starts and
+  nothing is retried, as for exit 23.
+
+  | rc | reason | meaning |
+  |---|---|---|
+  | 22 | `fallback_server` | the journal shows a fallback to another server and the transport failed |
+  | 23 | `auth_rejected` | the broker rejected the login (journal) |
+  | 31 | `not_read_only` | the window title has no `Read Only`: not the investor password |
 
 ## 3a. EA NATS client against a scripted fake server (`make fakenats-ea`)
 

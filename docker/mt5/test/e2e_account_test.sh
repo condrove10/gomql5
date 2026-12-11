@@ -10,6 +10,9 @@
 #   nolive        "probe: FAIL live: no live EURUSD tick within the 60s live budget ..."
 #   hang          nothing after the hello (the journal decides)
 # FAKE_JOURNAL is what the terminal's journal says (mt5ctl logs terminal).
+# FAKE_TITLE is the terminal's main window title (mt5ctl exec ... getwindowname,
+# as title_holds reads it; default "<MT5_LOGIN> - Broker-Demo: Demo Account -
+# Read Only - Hedge - Broker Ltd"; empty: nothing readable).
 # tools/natsusers is built for real, so users.conf is its real output.
 # Checks: option parsing and usage errors; env loading (E2E_ENV) without
 # printing values; users.conf for the login's node and default; argv free of
@@ -17,7 +20,11 @@
 # containers get them by name; a rejected login stops every transport with no
 # retry (exit 23); any other failure stops the run too (no transport after it,
 # even when the journal cannot name a rejection); PASS needs the login, server,
-# node and a live tick, each mismatch FAILs; the login is masked in all output
+# node and a live tick, each mismatch FAILs; the read-only guard (L3, rc 31):
+# a title without Read Only stops every transport at once with exit 31, a
+# title that never names the expected server as an account within the live
+# budget FAILs, and PASS says it saw the read-only title; the login is masked
+# in all output
 # (leading zeros included); bash -x and a live budget not below the timeout
 # are refused.
 # Run: bash docker/mt5/test/e2e_account_test.sh
@@ -138,7 +145,12 @@ case $1 in
   port) echo "127.0.0.1:49222" ;;
   inspect) grep -qxF -- "${!#}" "$FAKE_DIR/live" 2>/dev/null && echo true || { echo "No such container" >&2; exit 1; } ;;
   exec) [ -z "${FAKE_EXEC_FAIL:-}" ] || { echo "Error: exec failed" >&2; exit 1; }
-    case "$*" in *mt5_log*) cat "$FAKE_DIR/journal" 2>/dev/null ;; esac ;;
+    case "$*" in
+      *mt5_log*) cat "$FAKE_DIR/journal" 2>/dev/null ;;
+      *ui_main_window*getwindowname*) # title_holds: the main window's title
+        t=${FAKE_TITLE-"${MT5_LOGIN:-?} - Broker-Demo: Demo Account - Read Only - Hedge - Broker Ltd"}
+        [ -z "$t" ] || printf '%s\n' "$t" ;;
+    esac ;;
   rm) grep -vxF -- "${!#}" "$FAKE_DIR/live" >"$FAKE_DIR/live.new"; mv "$FAKE_DIR/live.new" "$FAKE_DIR/live" ;;
   ps) ;;
   *) ;; # image inspect, stop, network: succeed
@@ -241,6 +253,8 @@ e2e "${ACC[@]}" -- --account --transport nats-ws,nats-tcp
 same "pass: exit 0" "$RC" 0
 has "pass: nats-ws PASS names the transport, login masked" "$OUTPUT" "[e2e] PASS nats-ws (account <login> on $SRV): live: ok login=<login> server=\"$SRV\" node=<login> transport=nats-ws"
 has "pass: nats-tcp PASS" "$OUTPUT" "[e2e] PASS nats-tcp (account <login> on $SRV): live: ok login=<login> server=\"$SRV\" node=<login> transport=nats-tcp"
+has "pass: nats-ws saw the read-only title" "$OUTPUT" "[e2e] nats-ws: window title names $SRV, Read Only ("
+has "pass: nats-tcp saw the read-only title" "$OUTPUT" "[e2e] nats-tcp: window title names $SRV, Read Only ("
 hasnt "masking: the login is in no output line" "$OUTPUT" "$LOGIN"
 has "masking: the terminal's own line is masked too" "$OUTPUT" "logging in as <login>"
 uc=$(cat "$tmp/out/users.conf" 2>/dev/null)
@@ -287,6 +301,31 @@ e2e "${ACC[@]}" -- --account --transport nats-ws --check large,reconnect
 same "--check large,reconnect with --account: accepted (exit 0)" "$RC" 0
 has "--check large,reconnect: probe asked for them" "$(grep '^probe ' "$F/argv" | head -1)" "-checks large,reconnect"
 has "--check large,reconnect: their lines under the PASS" "$OUTPUT" "[e2e]       reconnect: ok node=<login> "
+
+# --- the read-only guard (L3, rc 31): the investor password only ------------------------
+# A title without Read Only: the master password logged in. Stops at once, whatever the
+# probe says (it would pass here), and no other transport starts.
+for lv in ok hang; do
+  e2e "${ACC[@]}" FAKE_LIVE=$lv FAKE_TITLE="$LOGIN - $SRV: Demo Account - Hedge - Broker Ltd" -- --account --transport nats-ws,nats-tcp
+  same "not read-only ($lv): exit 31" "$RC" 31
+  has "not read-only ($lv): reason, title quoted, login masked" "$OUTPUT" "[e2e] FAIL nats-ws: reason=not_read_only: the window title lacks 'Read Only': <login> - $SRV: Demo Account - Hedge - Broker Ltd; "
+  has "not read-only ($lv): says it stopped" "$OUTPUT" "stopped: the terminal is logged in without Read Only (not the investor password); no other transport is started and nothing is retried"
+  same "not read-only ($lv): one terminal started, nats-tcp never" "$(cat "$F/runs")" "run-terminal acctstub-nats-ws-mt5"
+  hasnt "not read-only ($lv): no PASS" "$OUTPUT" "PASS"
+  hasnt "not read-only ($lv): nats-tcp never mentioned" "$OUTPUT" "nats-tcp"
+  hasnt "not read-only ($lv): masking holds in the title message" "$OUTPUT" "$LOGIN"
+done
+# The title must name the expected server as an account within the live budget, else FAIL
+# (never a silent PASS), and the run stops there.
+for c in "MetaTrader 5 - Netting|MetaTrader 5 - Netting" "|nothing readable" \
+  "$LOGIN - Other-Server: Demo Account - Read Only - Hedge|<login> - Other-Server: Demo Account - Read Only - Hedge"; do
+  e2e "${ACC[@]}" FAKE_TITLE="${c%%|*}" -- --account --transport nats-ws,nats-tcp --live-budget 1
+  same "no title within budget (${c#*|}): exit 1" "$RC" 1
+  has "no title within budget (${c#*|}): FAIL line" "$OUTPUT" "[e2e] FAIL nats-ws: no window title naming $SRV as an account (L3, read-only guard) within the 1s live budget; title: ${c#*|}"
+  hasnt "no title within budget (${c#*|}): no PASS" "$OUTPUT" "PASS"
+  same "no title within budget (${c#*|}): nats-tcp never started" "$(cat "$F/runs")" "run-terminal acctstub-nats-ws-mt5"
+  hasnt "no title within budget (${c#*|}): masked" "$OUTPUT" "$LOGIN"
+done
 
 # --- a rejected login stops everything ---------------------------------------------------
 JOURNAL=$(printf 'CS\t0\t10:00:03.000\tNetwork\t'"'"'%s'"'"': authorization on %s failed (Invalid account)' "$LOGIN" "$ADDR")

@@ -3,13 +3,14 @@
 # (--require-live) and scripts/e2e.sh (--account) share: the route to a named
 # server (servers.dat, --state and its verified marker), the expected server,
 # the image's freshness, broker reachability, the journal's signs of a
-# rejected login, and the login's masking. Sourced, never run.
+# rejected login, the window title (L3) and its read-only guard (rc 31), and
+# the login's masking. Sourced, never run.
 #
 # The caller defines:
 #   say MSG                 print one line of progress
 #   live_fail REASON RC MSG print the failure and exit RC (never returns)
 # and sets, where a function says so: MT5_LOGIN MT5_PASSWORD MT5_SERVER
-# (MT5_EXPECT_SERVER), SERVERS_DAT, STATE_DIR, OUT, IMAGE, EXPECT_SERVER.
+# (MT5_EXPECT_SERVER), SERVERS_DAT, STATE_DIR, OUT, IMAGE, EXPECT_SERVER, NAME.
 # Messages name variables, never values.
 
 # How to give the terminal a route to a named server (no_route, login_failure).
@@ -27,6 +28,31 @@ mask_login() {
 mask_login_stream() {
   local l
   while IFS= read -r l || [ -n "$l" ]; do mask_login "$l"; done
+}
+
+# title_holds [CONTAINER]: L3, from the terminal itself and not from the RPC: the
+# main window's title names the expected server and says it is an account (shapes:
+# docker/mt5/lib.sh). CONTAINER defaults to NAME (goldrec-e2e.sh's terminal).
+# Read only: no click, no UI lock. MAIN_TITLE keeps it, without the login, for
+# messages (empty when unreadable).
+MAIN_TITLE=""
+title_holds() {
+  MAIN_TITLE=$(scripts/mt5ctl.sh -c "${1:-$NAME}" exec 'w=$(ui_main_window) && xdotool getwindowname "$w"' 2>/dev/null) || MAIN_TITLE=""
+  MAIN_TITLE=${MAIN_TITLE//"$MT5_LOGIN"/<login>}
+  [[ "$MAIN_TITLE" == *"$EXPECT_SERVER"* && "$MAIN_TITLE" == *" Account - "* ]]
+}
+# title_read_only: the read-only guard (decision 2026-11-05: live runs log in with
+# the investor password only, never the master password). The title title_holds
+# read says Read Only, which the terminal shows under the investor password (E1).
+title_read_only() {
+  case $MAIN_TITLE in *'Read Only'*) return 0 ;; *) return 1 ;; esac
+}
+# READ_ONLY_LACK: the start of the not_read_only message (both callers).
+READ_ONLY_LACK="the window title lacks 'Read Only'"
+# read_only_guard EL: live_fail not_read_only 31 unless title_read_only; EL is
+# the seconds since the container started.
+read_only_guard() {
+  title_read_only || live_fail not_read_only 31 "$READ_ONLY_LACK: $MAIN_TITLE; ${1}s since the container started"
 }
 
 # image_id: the image's ID, short; fails when there is no such image.

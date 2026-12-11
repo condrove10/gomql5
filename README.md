@@ -144,7 +144,8 @@ Each transport passes only when the EA ends on the login's node, its hello and
 `account_info` name your login on the expected server, and a live tick (not
 the cached quote) arrives within `LIVE_BUDGET` seconds (default 60). The login
 is printed as `<login>`. A login the broker rejects stops the run at once
-(exit 23) without trying the next transport. `make e2e-live-nats` runs it
+(exit 23) without trying the next transport, and so does a window title
+without `Read Only` (exit 31): use the investor password. `make e2e-live-nats` runs it
 with a session log. Details: `docs/TESTING.md` §3, "With a broker account".
 
 ### Several nodes
