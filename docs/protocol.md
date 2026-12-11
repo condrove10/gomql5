@@ -113,10 +113,33 @@ framing and the routing change.
   `PING`/`PONG`, `SUB`, `PUB`, `MSG`, `+OK`, `-ERR`). The NATS host must be on
   the terminal's allow-list, like the Go host in direct mode.
 * **Auth.** NATS users replace the bridge token: the EA sends `user`/`pass`
-  in `CONNECT`. The server config limits each user to its subjects.
+  in `CONNECT`. The server has one user per node, limited to that node's
+  subjects, so a terminal cannot act for another node (nats-server 2.15.3
+  applies permission templates only to JWT users, so the users are listed
+  in the config, not templated):
+  * EA user `ea-<node>`: publish `gomql5.hello.<node>`, `gomql5.bye.<node>`,
+    `gomql5.<node>.evt.>`; subscribe `gomql5.<node>.rpc`, `gomql5.discover`;
+    one reply per request (`allow_responses`).
+  * Go user `go`: publish `gomql5.*.rpc`, `gomql5.discover`; subscribe
+    `gomql5.hello.*`, `gomql5.bye.*`, `gomql5.*.evt.>`, `_INBOX.>`.
+
+  With `InpNatsUser` empty and `InpNatsPass` set, the EA logs in as
+  `ea-<node>`, so a node id that follows the login changes the user with it.
+  `docker/nats/nats.conf` includes `users.conf`: the shipped one has node
+  `default`; `tools/natsusers` writes one for other nodes
+  (`NATS_EA_NODES`). It holds no password: user `ea-<node>` reads its
+  password from `NATS_EA_PASS_<node>` (`-` written as `_`), `go` from
+  `NATS_GO_PASS`. Because the server checks only the subject, Go drops (and
+  logs) a hello or bye whose `node` differs from the subject's last token.
 * **Node.** Each terminal has a node id, `InpNode`, or the account login
   when it is empty and the terminal is logged in, else `default`. It must be
-  one subject token: letters, digits, `-` and `_`.
+  one subject token: letters, digits, `-` and `_`. `hello` and `bye` are
+  reserved (`natsbridge.ReservedNodes`): node `hello`'s rpc subject
+  `gomql5.hello.rpc` is node `rpc`'s hello subject, so with both, EA `rpc`
+  could publish a request there with a reply subject it reads, and node
+  `hello`'s EA would run and answer it (`bye` likewise). The EA refuses a
+  reserved `InpNode` at init, `tools/natsusers` refuses to write a user for
+  one, and Go drops a hello that names one.
 * **Payload size.** One message holds one JSON object. nats-server's default
   `max_payload` is 1 MB; the bundled config raises it to 32 MiB to match
   `MAX_FRAME`. Over `max_payload`, the publishing client refuses the
@@ -129,12 +152,12 @@ framing and the routing change.
 
 | Subject | Direction | Payload |
 |---|---|---|
-| `gomql5.hello` | EA → Go | The `hello` object without `token`, plus `node`, `session` (a new random value per EA connection) and `transport` (`nats-ws` or `nats-tcp`). Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
+| `gomql5.hello.<node>` | EA → Go | The `hello` object without `token`, plus `node` (the subject's node), `session` (a new random value per EA connection), `transport` (`nats-ws` or `nats-tcp`) and `heartbeat_ms` (integer, the EA's `InpHeartbeatMs`), in that order. Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
 | `gomql5.discover` | Go → EA | `{}`. One subject for every node: every EA connected to the NATS server first clears its tick subscriptions, then answers by publishing its hello at once, so a restarted Go side finds running terminals with no subscriptions left from before. The EA serves `discover` and `rpc` messages in the order they arrive, so a request sent after a discover on the same connection is served after its clear |
 | `gomql5.<node>.rpc` | Go → EA | A request object, sent as a NATS request (with a reply subject) |
 | reply subject | EA → Go | The response object |
 | `gomql5.<node>.evt.<event>` | EA → Go | An event object, e.g. `gomql5.12345678.evt.tick` |
-| `gomql5.bye` | EA → Go | `{"node":…,"session":…}` on a clean EA shutdown |
+| `gomql5.bye.<node>` | EA → Go | `{"node":…,"session":…}` (the subject's node) on a clean EA shutdown |
 
 Lifecycle, as seen from Go:
 
@@ -142,8 +165,17 @@ Lifecycle, as seen from Go:
   (`natsbridge.Server.Accept`). A new session for a known node closes the old
   terminal with `ErrClosed` first, as a reconnect does in direct mode, and
   subscriptions must be renewed the same way.
-* A terminal whose heartbeats stop for 3 × `InpHeartbeatMs`, or that sends
-  `bye`, is closed with `ErrClosed`.
+* A terminal whose heartbeats stop for its heartbeat timeout, or that sends
+  `bye`, is closed with `ErrClosed`. The timeout is fixed by the session's
+  first hello: `natsbridge.Config.HeartbeatTimeout` when it is set (negative
+  disables it), else 3 × `heartbeat_ms` (2000 → 6 s), else
+  `DefaultHeartbeatTimeout` (6 s). A `heartbeat_ms` outside
+  [100, 600000] (`MinHeartbeatMs`, `MaxHeartbeatMs`; the EA refuses an
+  `InpHeartbeatMs` below 100) falls back to the 6 s default with a logged
+  warning, `0` included; a hello without the key (an EA older than
+  `heartbeat_ms`) or with `null` gets the default silently. A
+  `heartbeat_ms` that is not a JSON integer makes the hello undecodable,
+  and it is dropped like any malformed hello.
 * A Go-side ping that fails (`Config.PingInterval`, default 15 s; the ping's
   deadline passes or the NATS request fails) closes the terminal with an error
   that matches `ErrClosed` under `errors.Is`. The ping's own error is wrapped

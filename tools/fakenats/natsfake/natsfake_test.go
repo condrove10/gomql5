@@ -258,33 +258,42 @@ func TestServerWebSocket(t *testing.T) {
 }
 
 func goodHello() Hello {
+	ms := 2000
 	return Hello{Type: "hello", Proto: 1, EAVersion: "0.1.0", Node: "t3",
-		Session: "0123456789abcdef0123456789abcdef", Transport: TransportWS}
+		Session: "0123456789abcdef0123456789abcdef", Transport: TransportWS, HeartbeatMs: &ms}
 }
 
 // CheckHello is the oracle behind every accepted session: each contract
 // clause must be able to fail.
 func TestCheckHello(t *testing.T) {
-	if err := CheckHello(goodHello(), "t3", TransportWS); err != nil {
-		t.Fatalf("good hello: %v", err)
+	for _, beat := range []time.Duration{0, 2 * time.Second} {
+		if err := CheckHello(goodHello(), "t3", TransportWS, beat); err != nil {
+			t.Fatalf("good hello, beat %s: %v", beat, err)
+		}
 	}
 	tok := "secret"
+	setMs := func(v int) func(*Hello) { return func(h *Hello) { h.HeartbeatMs = &v } }
 	for name, c := range map[string]struct {
 		mut  func(*Hello)
 		want string
+		beat time.Duration
 	}{
-		"token":              {func(h *Hello) { h.Token = &tok }, "carries a token"},
-		"empty token":        {func(h *Hello) { e := ""; h.Token = &e }, "carries a token"},
-		"31 hex session":     {func(h *Hello) { h.Session = h.Session[:31] }, "not 32 hex"},
-		"upper-case session": {func(h *Hello) { h.Session = strings.ToUpper(h.Session) }, "not 32 hex"},
-		"wrong node":         {func(h *Hello) { h.Node = "t4" }, `node "t4"`},
-		"wrong transport":    {func(h *Hello) { h.Transport = TransportTCP }, `transport "nats-tcp"`},
-		"proto 2":            {func(h *Hello) { h.Proto = 2 }, "proto 2"},
-		"type res":           {func(h *Hello) { h.Type = "res" }, `type "res"`},
+		"no heartbeat_ms":                 {func(h *Hello) { h.HeartbeatMs = nil }, "no heartbeat_ms", 0},
+		"heartbeat_ms 99":                 {setMs(99), "heartbeat_ms 99 is below 100", 0},
+		"heartbeat_ms 0":                  {setMs(0), "heartbeat_ms 0 is below 100", 0},
+		"heartbeat_ms not InpHeartbeatMs": {setMs(2000), "heartbeat_ms 2000 (want 500, InpHeartbeatMs)", 500 * time.Millisecond},
+		"token":                           {func(h *Hello) { h.Token = &tok }, "carries a token", 0},
+		"empty token":                     {func(h *Hello) { e := ""; h.Token = &e }, "carries a token", 0},
+		"31 hex session":                  {func(h *Hello) { h.Session = h.Session[:31] }, "not 32 hex", 0},
+		"upper-case session":              {func(h *Hello) { h.Session = strings.ToUpper(h.Session) }, "not 32 hex", 0},
+		"wrong node":                      {func(h *Hello) { h.Node = "t4" }, `node "t4"`, 0},
+		"wrong transport":                 {func(h *Hello) { h.Transport = TransportTCP }, `transport "nats-tcp"`, 0},
+		"proto 2":                         {func(h *Hello) { h.Proto = 2 }, "proto 2", 0},
+		"type res":                        {func(h *Hello) { h.Type = "res" }, `type "res"`, 0},
 	} {
 		h := goodHello()
 		c.mut(&h)
-		err := CheckHello(h, "t3", TransportWS)
+		err := CheckHello(h, "t3", TransportWS, c.beat)
 		if err == nil || !strings.Contains(err.Error(), c.want) || !errors.Is(err, ErrContract) {
 			t.Errorf("%s: got %v, want a contract error containing %q", name, err, c.want)
 		}
@@ -351,7 +360,7 @@ func eaClient(t *testing.T, addr, connect, after string) net.Conn {
 
 func pubHello(h Hello) string {
 	b, _ := json.Marshal(h)
-	return fmt.Sprintf("PUB %s %d\r\n%s\r\n", SubjHello, len(b), b)
+	return fmt.Sprintf("PUB %s %d\r\n%s\r\n", HelloSubject(h.Node), len(b), b)
 }
 
 func TestHandshake(t *testing.T) {
@@ -503,7 +512,7 @@ func TestQuiet(t *testing.T) {
 	const sess = "0123456789abcdef0123456789abcdef"
 	pub := func(subject, data string) string { return fmt.Sprintf("PUB %s %d\r\n%s\r\n", subject, len(data), data) }
 	helloOf := func(node, session string) string {
-		return pub(SubjHello, fmt.Sprintf(`{"type":"hello","proto":1,"node":%q,"session":%q,"transport":"nats-tcp"}`, node, session))
+		return pub(HelloSubject(node), fmt.Sprintf(`{"type":"hello","proto":1,"node":%q,"session":%q,"transport":"nats-tcp","heartbeat_ms":1000}`, node, session))
 	}
 	hello := helloOf("t3", sess)
 	for _, c := range []struct {
@@ -513,11 +522,18 @@ func TestQuiet(t *testing.T) {
 	}{
 		{"hellos only", "PING\r\n" + hello + hello, "", 0, false},
 		{"reply between hellos", hello + pub("_INBOX.x.1", "{}") + hello, "unexpected publish: PUB _INBOX.x.1", 0, true},
-		{"oversized hello", pub(SubjHello, strings.Repeat("x", 513)) + hello + hello, "exceeds max_payload 512", 0, true},
-		{"hello not JSON", pub(SubjHello, "{}x") + hello, "heartbeat hello is not JSON", 0, true},
+		{"oversized hello", pub(HelloSubject("t3"), strings.Repeat("x", 513)) + hello + hello, "exceeds max_payload 512", 0, true},
+		{"hello not JSON", pub(HelloSubject("t3"), "{}x") + hello, "heartbeat hello is not JSON", 0, true},
 		{"hello of another session", hello + helloOf("t3", strings.Repeat("1", 32)), "names session 11111111111111111111111111111111, the connection's is " + sess, 0, true},
-		{"hello of another node", helloOf("t4", sess) + hello, `heartbeat hello: node "t4" (want "t3")`, 0, true},
+		{"hello of another node", helloOf("t4", sess) + hello, "unexpected publish: PUB gomql5.hello.t4", 0, true},
+		{"hello naming another node on the node's subject", pub(HelloSubject("t3"), `{"type":"hello","proto":1,"node":"t4","session":"`+sess+`","transport":"nats-tcp","heartbeat_ms":1000}`) + hello,
+			`heartbeat hello: node "t4" (want "t3")`, 0, true},
+		{"hello on the subject without node", pub(SubjHello, `{"type":"hello","proto":1,"node":"t3","session":"`+sess+`","transport":"nats-tcp","heartbeat_ms":1000}`) + hello,
+			`unexpected publish: PUB gomql5.hello ""`, 0, true},
 		{"hellos back to back", hello + hello, "heartbeat hello", time.Second, false},
+		{"hello without heartbeat_ms", pub(HelloSubject("t3"), `{"type":"hello","proto":1,"node":"t3","session":"`+sess+`","transport":"nats-tcp"}`) + hello,
+			"heartbeat hello: no heartbeat_ms", 0, true},
+		{"heartbeat_ms not the beat", hello + hello, "heartbeat hello: heartbeat_ms 1000 (want 2000, InpHeartbeatMs)", 2 * time.Second, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -718,13 +734,15 @@ func TestByeConn(t *testing.T) {
 	pub := func(subj, data string) string { return fmt.Sprintf("PUB %s %d\r\n%s\r\n", subj, len(data), data) }
 	good := `{"node":"t3","session":"` + sess + `"}`
 	for _, c := range []struct{ name, after, want string }{
-		{"good", pub(SubjBye, good), ""},
-		{"SUB first", "SUB gomql5.t3.rpc 1\r\n" + pub(SubjBye, good), "SUB gomql5.t3.rpc 1 before (or instead of) the bye"},
-		{"hello first", pub(SubjHello, `{}`) + pub(SubjBye, good), "PUB gomql5.hello"},
-		{"other session", pub(SubjBye, `{"node":"t3","session":"ffffffffffffffffffffffffffffffff"}`), "want {\"node\":\"t3\""},
-		{"other node", pub(SubjBye, `{"node":"t4","session":"`+sess+`"}`), "want {\"node\":\"t3\""},
-		{"extra field", pub(SubjBye, `{"node":"t3","session":"`+sess+`","token":"x"}`), "want {\"node\":\"t3\""},
-		{"not JSON", pub(SubjBye, `bye`), "bye is not JSON"},
+		{"good", pub(ByeSubject("t3"), good), ""},
+		{"SUB first", "SUB gomql5.t3.rpc 1\r\n" + pub(ByeSubject("t3"), good), "SUB gomql5.t3.rpc 1 before (or instead of) the bye"},
+		{"hello first", pub(HelloSubject("t3"), `{}`) + pub(ByeSubject("t3"), good), "PUB gomql5.hello.t3"},
+		{"old subject (no node)", pub(SubjBye, good), `PUB gomql5.bye ""`},
+		{"another node's subject", pub(ByeSubject("t4"), good), "PUB gomql5.bye.t4"},
+		{"other session", pub(ByeSubject("t3"), `{"node":"t3","session":"ffffffffffffffffffffffffffffffff"}`), "want {\"node\":\"t3\""},
+		{"other node", pub(ByeSubject("t3"), `{"node":"t4","session":"`+sess+`"}`), "want {\"node\":\"t3\""},
+		{"extra field", pub(ByeSubject("t3"), `{"node":"t3","session":"`+sess+`","token":"x"}`), "want {\"node\":\"t3\""},
+		{"not JSON", pub(ByeSubject("t3"), `bye`), "bye is not JSON"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -743,7 +761,7 @@ func TestByeConn(t *testing.T) {
 			if sess0.Name() != "gomql5-ea-t3-bye" {
 				t.Fatalf("Name() = %q", sess0.Name())
 			}
-			e, err := ByeConn(ctx, sess0)
+			e, err := ByeConn(ctx, sess0, "t3")
 			if err == nil {
 				_, err = ParseBye(e.Data, "t3", sess)
 			}

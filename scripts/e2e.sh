@@ -80,7 +80,11 @@
 # share the network <id>-<transport>-net; the EA reaches the server by its
 # container name (the entrypoint resolves it), the app through a port published
 # on 127.0.0.1 (with --check reconnect a fixed free port, which a restart keeps).
-# The NATS passwords are random for every run.
+# The NATS passwords are random for every run. nats.conf has one user per node
+# (docs/protocol.md, "Auth"): the shipped docker/nats/users.conf has node
+# "default", the node of a terminal without an account; --check node writes a
+# users file for every node it moves the EA through (tools/natsusers), which
+# share the run's EA password (the EA has one InpNatsPass).
 #
 # Build-time environment (all optional, for proxies/rate limits):
 #   E2E_CA_CERT=path  CA bundle passed as the ca_cert build secret
@@ -177,6 +181,11 @@ if [ $PROBE = 1 ] && [ $COMPOSE = 1 ]; then usage_err "--check other than tick: 
 # The file in the terminal's MQL5\Files that the node test build reads as its
 # login (GoBridge.mq5 NodeLogin).
 E2E_LOGIN_FILE=gobridge-e2e-login.txt
+# --check node: the logins the probe sets in turn (0 = logged out: node
+# "default"). The NATS nodes the server has users for, and their users file.
+NODE_LOGINS=424242,777001,0
+NATS_NODES=default
+USERS_CONF="$(pwd)/docker/nats/users.conf"
 MQL5_MOUNT=()
 if [ -n "${E2E_MQL5:-}" ]; then
   [ $COMPOSE = 0 ] || usage_err "E2E_MQL5 is host mode only"
@@ -249,6 +258,12 @@ fi
 # The app, built once for every transport.
 if [ $PROBE = 1 ]; then
   go build -o "$OUT/e2eprobe" ./tools/e2eprobe
+  if [ $NODE = 1 ]; then
+    for l in ${NODE_LOGINS//,/ }; do [ "$l" = 0 ] || NATS_NODES="$NATS_NODES $l"; done
+    USERS_CONF="$OUT/users.conf"
+    go build -o "$OUT/natsusers" ./tools/natsusers
+    "$OUT/natsusers" -nodes "$NATS_NODES" -o "$USERS_CONF"
+  fi
 elif [ $COMPOSE = 0 ]; then
   go build -o "$OUT/basic" ./examples/basic
 else
@@ -284,6 +299,7 @@ app_cmd() {
   fi
   APP=("$OUT/e2eprobe") APP_ARGS=(-tick-wait 60s -checks "$c")
   [ "${E2E_LARGE_REFUSED:-}" != 1 ] || APP_ARGS+=(-large-refused)
+  [ $NODE = 0 ] || [ "$1" = direct ] || APP_ARGS+=(-node-logins "$NODE_LOGINS")
 }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = "true" ]; }
 
@@ -358,8 +374,15 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
     pub="127.0.0.1:$hp:4222"
   fi
   docker network create "$NET" >/dev/null || { START_ERR="docker network create $NET failed"; return 1; }
-  NATS_EA_PASS=$eap NATS_GO_PASS=$gop docker run -d --name "$NATS_C" --network "$NET" -p "$pub" \
-    -e NATS_EA_PASS -e NATS_GO_PASS -v "$(pwd)/docker/nats/nats.conf:/etc/nats/nats.conf:ro" \
+  # One password variable per node (users.conf: NATS_EA_PASS_<node>, '-' as
+  # '_'), all the EA's; passed by name so no password is on a command line.
+  local n passenv=() passvars=()
+  for n in $NATS_NODES; do
+    passenv+=("NATS_EA_PASS_${n//-/_}=$eap") passvars+=(-e "NATS_EA_PASS_${n//-/_}")
+  done
+  env "${passenv[@]}" NATS_GO_PASS="$gop" docker run -d --name "$NATS_C" --network "$NET" -p "$pub" \
+    "${passvars[@]}" -e NATS_GO_PASS -v "$(pwd)/docker/nats/nats.conf:/etc/nats/nats.conf:ro" \
+    -v "$USERS_CONF:/etc/nats/users.conf:ro" \
     "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null || { START_ERR="docker run $NATS_C failed"; return 1; }
   deadline=$((SECONDS + 60))
   until docker logs "$NATS_C" 2>&1 | grep -q 'Server is ready'; do

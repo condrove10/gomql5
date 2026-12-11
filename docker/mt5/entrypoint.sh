@@ -8,8 +8,9 @@
 # nats:      NATS_HOST               NATS server host          (default nats)
 #            NATS_WS_PORT            its WebSocket port, tried first (default 8080; 0 = TCP only)
 #            NATS_PORT               its TCP port, the fallback (default 4222)
-#            NATS_EA_USER            NATS user                 (default ea)
-#            NATS_EA_PASS            NATS password             (required)
+#            NATS_EA_USER            NATS user                 (default empty: the EA logs in
+#                                    as ea-<node>, docker/nats/nats.conf has one user per node)
+#            NATS_EA_PASS            NATS password of that user (required; NATS_EA_PASS_<node> on the server)
 #            GOBRIDGE_NODE           node id, one subject token (default: account login, else "default")
 #            GOBRIDGE_HEARTBEAT_MS   hello heartbeat period    (default 2000)
 #            MT5_LOGIN/MT5_PASSWORD/MT5_SERVER  broker account (else: accounts saved in the volume).
@@ -48,7 +49,7 @@ case "$GOBRIDGE_TRANSPORT" in
     NATS_HOST="${NATS_HOST:-nats}"
     NATS_WS_PORT="${NATS_WS_PORT:-8080}"
     NATS_PORT="${NATS_PORT:-4222}"
-    NATS_EA_USER="${NATS_EA_USER:-ea}"
+    NATS_EA_USER="${NATS_EA_USER:-}"
     : "${NATS_EA_PASS:?NATS_EA_PASS is required with GOBRIDGE_TRANSPORT=nats}"
     PEER_HOST=$NATS_HOST
     PEER_PORTS="$NATS_WS_PORT $NATS_PORT"

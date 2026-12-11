@@ -2,10 +2,11 @@
 // connection (docs/protocol.md, "NATS transport").
 //
 // The GoBridge EA (InpTransport=nats) and the Go application both connect to
-// a NATS server. The EA announces itself on gomql5.hello; a Server turns each
-// new (node, session) pair into an *mt5.Terminal with the usual API. Requests
-// travel as NATS requests on gomql5.<node>.rpc and events arrive on
-// gomql5.<node>.evt.<event>:
+// a NATS server. The EA announces itself on gomql5.hello.<node>; a Server
+// turns each new (node, session) pair into an *mt5.Terminal with the usual
+// API. Requests travel as NATS requests on gomql5.<node>.rpc and events arrive
+// on gomql5.<node>.evt.<event>. Every subject an EA uses names its node, so
+// the NATS server can hold each node's user to its own subjects (UsersConf):
 //
 //	nc, _ := nats.Connect("nats://127.0.0.1:4222", nats.UserInfo(user, pass))
 //	srv, _ := natsbridge.NewServer(nc, natsbridge.Config{})
@@ -15,15 +16,18 @@
 // Lifecycle: a new session for a known node closes the node's previous
 // Terminal with mt5.ErrClosed before the new one is offered to Accept (renew
 // tick subscriptions on it, as after a reconnect in direct mode). A Terminal
-// also closes with mt5.ErrClosed when its hellos stop for HeartbeatTimeout,
-// when a ping fails (mt5.Config.PingInterval; the close error also wraps the
+// also closes with mt5.ErrClosed when its hellos stop for its heartbeat
+// timeout (Config.HeartbeatTimeout, else 3 x the hello's heartbeat_ms), when
+// a ping fails (mt5.Config.PingInterval; the close error also wraps the
 // ping's own error), when the EA says bye, and when a request finds no
 // subscriber on the node's rpc subject (NATS "no responders"). A node whose
 // event subject the NATS server refuses to the Go user is not offered: its
-// Terminal is closed with that error. When the *nats.Conn closes for good
-// (the caller closes it, or its reconnect attempts run out), the Server shuts
-// down: every Terminal closes with mt5.ErrClosed and Accept returns an error
-// matching both mt5.ErrServerClosed and nats.ErrConnectionClosed.
+// Terminal is closed with that error. A hello or bye whose body names another
+// node than its subject is dropped (and logged): the server checked the
+// subject, not the body. When the *nats.Conn closes for good (the caller
+// closes it, or its reconnect attempts run out), the Server shuts down: every
+// Terminal closes with mt5.ErrClosed and Accept returns an error matching
+// both mt5.ErrServerClosed and nats.ErrConnectionClosed.
 package natsbridge
 
 import (
@@ -33,6 +37,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -45,10 +50,20 @@ import (
 
 // Subjects (docs/protocol.md, "NATS transport").
 const (
-	SubjectHello    = "gomql5.hello"    // EA -> Go: hello (on connect, every InpHeartbeatMs, on discover)
 	SubjectDiscover = "gomql5.discover" // Go -> EA: {} asks every EA to publish its hello now
-	SubjectBye      = "gomql5.bye"      // EA -> Go: {"node","session"} on a clean shutdown
+	// HelloWildcard and ByeWildcard are what the Go side subscribes to; an
+	// EA publishes on HelloSubject and ByeSubject of its own node.
+	HelloWildcard = "gomql5.hello.*"
+	ByeWildcard   = "gomql5.bye.*"
 )
+
+// HelloSubject is the subject node publishes its hello to (on connect, every
+// InpHeartbeatMs, on discover).
+func HelloSubject(node string) string { return "gomql5.hello." + node }
+
+// ByeSubject is the subject node publishes {"node","session"} to on a clean
+// shutdown.
+func ByeSubject(node string) string { return "gomql5.bye." + node }
 
 // RPCSubject is the subject requests for node are sent to.
 func RPCSubject(node string) string { return "gomql5." + node + ".rpc" }
@@ -57,7 +72,19 @@ func RPCSubject(node string) string { return "gomql5." + node + ".rpc" }
 func EventSubject(node, event string) string { return "gomql5." + node + ".evt." + event }
 
 // DefaultHeartbeatTimeout is 3 x the EA's default InpHeartbeatMs (2000 ms).
+// It applies when Config.HeartbeatTimeout is 0 and the hello carries no
+// usable heartbeat_ms.
 const DefaultHeartbeatTimeout = 6 * time.Second
+
+// The range of a usable hello heartbeat_ms. GoBridge.mq5 refuses an
+// InpHeartbeatMs below MinHeartbeatMs. Above MaxHeartbeatMs (10 min) a dead
+// EA would hold its node for over half an hour; such a value, like a
+// negative one, is taken as a fault: the Server logs it and uses
+// DefaultHeartbeatTimeout.
+const (
+	MinHeartbeatMs = 100
+	MaxHeartbeatMs = 600_000
+)
 
 // Config configures a Server.
 type Config struct {
@@ -66,9 +93,13 @@ type Config struct {
 	// (see mt5.NewLinkTerminal). Token, AllowNoToken and HandshakeTimeout
 	// are not used: NATS users and subject permissions replace the token.
 	mt5.Config
-	// HeartbeatTimeout closes a Terminal whose hellos stop for this long.
-	// Default DefaultHeartbeatTimeout; set it to 3 x InpHeartbeatMs when the
-	// EA uses another period. Negative disables.
+	// HeartbeatTimeout closes a Terminal whose hellos stop for this long,
+	// whatever period the EA announces. 0 (the default) takes the timeout
+	// per Terminal from its first hello: 3 x heartbeat_ms when it lies in
+	// [MinHeartbeatMs, MaxHeartbeatMs], else DefaultHeartbeatTimeout (a
+	// warning is logged when heartbeat_ms is present but out of range, 0
+	// included; a missing or null heartbeat_ms is not warned).
+	// Negative disables.
 	HeartbeatTimeout time.Duration
 }
 
@@ -93,7 +124,7 @@ type Server struct {
 	done   chan struct{}
 }
 
-// NewServer subscribes to gomql5.hello and gomql5.bye on nc and publishes
+// NewServer subscribes to gomql5.hello.* and gomql5.bye.* on nc and publishes
 // gomql5.discover, so EAs that are already running announce themselves at
 // once (and drop the tick subscriptions they had; see Discover). It fails with an error wrapping nats.ErrPermissionViolation when the
 // NATS server refuses either subscription. The caller keeps ownership of nc:
@@ -103,9 +134,6 @@ type Server struct {
 func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	if nc == nil {
 		return nil, errors.New("natsbridge: nil *nats.Conn")
-	}
-	if cfg.HeartbeatTimeout == 0 {
-		cfg.HeartbeatTimeout = DefaultHeartbeatTimeout
 	}
 	log := cfg.Logger
 	if log == nil {
@@ -133,7 +161,7 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	prev := nc.LastError()
-	for subj, h := range map[string]nats.MsgHandler{SubjectHello: s.onHello, SubjectBye: s.onBye} {
+	for subj, h := range map[string]nats.MsgHandler{HelloWildcard: s.onHello, ByeWildcard: s.onBye} {
 		sub, err := nc.Subscribe(subj, h)
 		if err != nil {
 			return fail(fmt.Errorf("natsbridge: subscribe %s: %w", subj, err))
@@ -144,7 +172,7 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 	if err := nc.Flush(); err != nil {
 		return fail(fmt.Errorf("natsbridge: flush: %w", err))
 	}
-	for _, subj := range []string{SubjectHello, SubjectBye} {
+	for _, subj := range []string{HelloWildcard, ByeWildcard} {
 		if err := subDenied(nc, prev, subj); err != nil {
 			return fail(fmt.Errorf("natsbridge: subscribe %s: %w", subj, err))
 		}
@@ -260,10 +288,21 @@ func (s *Server) unsubscribe() error {
 	return errors.Join(errs...)
 }
 
+// subjectNode is the node token of a hello or bye subject (its last token).
+func subjectNode(subject string) string { return subject[strings.LastIndexByte(subject, '.')+1:] }
+
+// ReservedNodes are the node ids UsersConf, the Server and GoBridge.mq5
+// refuse: the second tokens of the hello and bye subjects. Node hello's rpc
+// subject gomql5.hello.rpc is node rpc's hello subject (bye likewise), so
+// with both nodes, EA rpc could publish a request on its own hello subject,
+// with a reply subject it reads, and node hello's EA would run and answer
+// it (docs/protocol.md, "Node").
+func ReservedNodes() []string { return []string{"hello", "bye"} }
+
 // validNode reports whether node is one subject token of letters, digits,
-// '-' and '_'.
+// '-' and '_', and not one of ReservedNodes.
 func validNode(node string) bool {
-	if node == "" {
+	if node == "" || slices.Contains(ReservedNodes(), node) {
 		return false
 	}
 	for _, c := range node {
@@ -277,10 +316,20 @@ func validNode(node string) bool {
 }
 
 func (s *Server) onHello(m *nats.Msg) {
-	var h protocol.Hello
-	if err := json.Unmarshal(m.Data, &h); err != nil {
+	var in struct {
+		protocol.Hello
+		// HeartbeatMs shadows Hello.HeartbeatMs (encoding/json takes the
+		// shallower field) to tell a present 0, which is out of range, from
+		// an absent key; null counts as absent.
+		HeartbeatMs *int `json:"heartbeat_ms"`
+	}
+	if err := json.Unmarshal(m.Data, &in); err != nil {
 		s.log.Warn("natsbridge: bad hello", "err", err)
 		return
+	}
+	h, beatSet := in.Hello, in.HeartbeatMs != nil
+	if beatSet {
+		h.HeartbeatMs = *in.HeartbeatMs
 	}
 	switch {
 	case h.Type != protocol.TypeHello:
@@ -294,6 +343,9 @@ func (s *Server) onHello(m *nats.Msg) {
 		return
 	case h.Session == "":
 		s.log.Warn("natsbridge: hello without session", "node", h.Node)
+		return
+	case h.Node != subjectNode(m.Subject):
+		s.log.Warn("natsbridge: hello for another node than its subject, dropped", "node", h.Node, "subject", m.Subject)
 		return
 	}
 	h.Token = ""
@@ -309,7 +361,7 @@ func (s *Server) onHello(m *nats.Msg) {
 		s.mu.Unlock()
 		return
 	}
-	p := s.newPeer(h)
+	p := s.newPeer(h, beatSet)
 	s.nodes[h.Node] = p
 	s.mu.Unlock()
 
@@ -342,6 +394,10 @@ func (s *Server) onBye(m *nats.Msg) {
 		s.log.Warn("natsbridge: bad bye", "data", string(m.Data))
 		return
 	}
+	if b.Node != subjectNode(m.Subject) {
+		s.log.Warn("natsbridge: bye for another node than its subject, dropped", "node", b.Node, "subject", m.Subject)
+		return
+	}
 	s.mu.Lock()
 	s.bye[b.Node] = b.Session
 	p := s.nodes[b.Node]
@@ -367,13 +423,19 @@ type peer struct {
 	closed bool
 	evSub  *nats.Subscription
 	timer  *time.Timer
+	// timeout is the heartbeat timeout, fixed at the session's first hello
+	// (heartbeatTimeout); later hellos of the session only reset the timer.
+	timeout time.Duration
 }
 
-// newPeer builds the Terminal. Called with s.mu held; makes no NATS calls.
-func (s *Server) newPeer(h protocol.Hello) *peer {
+// newPeer builds the Terminal. beatSet says whether the hello carries
+// heartbeat_ms (heartbeatTimeout). Called with s.mu held; makes no NATS calls.
+func (s *Server) newPeer(h protocol.Hello, beatSet bool) *peer {
 	p := &peer{s: s, node: h.Node, session: h.Session, addr: addr{node: h.Node, session: h.Session}}
 	p.term, p.feed = mt5.NewLinkTerminal(p, h, s.cfg.Config)
-	if d := s.cfg.HeartbeatTimeout; d > 0 {
+	p.timeout = s.heartbeatTimeout(h, beatSet)
+	s.log.Debug("natsbridge: new terminal", "node", h.Node, "session", h.Session, "heartbeat_ms", h.HeartbeatMs, "heartbeat_timeout", p.timeout)
+	if d := p.timeout; d > 0 {
 		p.timer = time.AfterFunc(d, func() {
 			s.log.Warn("natsbridge: heartbeat timeout", "node", p.node, "session", p.session, "after", d)
 			p.feed.Close(mt5.ErrClosed)
@@ -382,10 +444,31 @@ func (s *Server) newPeer(h protocol.Hello) *peer {
 	return p
 }
 
+// heartbeatTimeout is the timeout for a Terminal announced by h: an explicit
+// Config.HeartbeatTimeout (negative: none), else 3 x h.HeartbeatMs when it is
+// in range, else DefaultHeartbeatTimeout, silently when the hello has no
+// heartbeat_ms (beatSet false: absent or null).
+func (s *Server) heartbeatTimeout(h protocol.Hello, beatSet bool) time.Duration {
+	if d := s.cfg.HeartbeatTimeout; d != 0 {
+		return d
+	}
+	switch ms := h.HeartbeatMs; {
+	case !beatSet:
+		return DefaultHeartbeatTimeout
+	case ms < MinHeartbeatMs || ms > MaxHeartbeatMs:
+		s.log.Warn("natsbridge: hello heartbeat_ms out of range, using the default timeout",
+			"node", h.Node, "session", h.Session, "heartbeat_ms", ms,
+			"min", MinHeartbeatMs, "max", MaxHeartbeatMs, "timeout", DefaultHeartbeatTimeout)
+		return DefaultHeartbeatTimeout
+	default:
+		return 3 * time.Duration(ms) * time.Millisecond
+	}
+}
+
 // beat records a hello from the peer's session.
 func (p *peer) beat() {
 	if p.timer != nil {
-		p.timer.Reset(p.s.cfg.HeartbeatTimeout)
+		p.timer.Reset(p.timeout)
 	}
 }
 

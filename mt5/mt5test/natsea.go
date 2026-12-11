@@ -15,9 +15,10 @@ import (
 
 // NATSFakeEA behaves like GoBridge.mq5 with InpTransport=nats: it connects
 // to a NATS server, answers requests on gomql5.<node>.rpc with the same
-// Handlers as FakeEA, publishes its hello on gomql5.hello (on connect, every
-// HeartbeatInterval and in reply to gomql5.discover, after OnDiscover), publishes events on
-// gomql5.<node>.evt.<event> and says bye on gomql5.bye.
+// Handlers as FakeEA, publishes its hello on gomql5.hello.<node> (on connect,
+// every HeartbeatInterval and in reply to gomql5.discover, after OnDiscover),
+// publishes events on gomql5.<node>.evt.<event> and says bye on
+// gomql5.bye.<node>.
 //
 // Requests and discovers are served by one goroutine in the order the NATS
 // server delivered them, as NatsTimer's Next loop does on the EA: a request
@@ -27,8 +28,11 @@ import (
 // The subjects are spelled out here, not taken from mt5/natsbridge, so the
 // fake checks the wire contract of docs/protocol.md independently.
 type NATSFakeEA struct {
-	// Hello is published as is, except that Token is always cleared. NewNATS
-	// fills Node, Session (random) and Transport ("nats-tcp").
+	// Hello is published as is, except that Token is always cleared and
+	// that HeartbeatMs, when 0, is sent as HeartbeatInterval in ms, as
+	// GoBridge.mq5 sends InpHeartbeatMs (so with HeartbeatInterval 0 the
+	// key is left out). NewNATS fills Node, Session (random) and Transport
+	// ("nats-tcp").
 	Hello    protocol.Hello
 	Handlers map[string]Handler
 	// HeartbeatInterval is the hello period (InpHeartbeatMs). 0 sends no
@@ -184,11 +188,14 @@ func (f *NATSFakeEA) PublishHello() error {
 	h := f.Hello
 	f.mu.Unlock()
 	h.Token = ""
+	if h.HeartbeatMs == 0 {
+		h.HeartbeatMs = int(f.HeartbeatInterval / time.Millisecond)
+	}
 	b, err := json.Marshal(h)
 	if err != nil {
 		return err
 	}
-	return f.nc.Publish("gomql5.hello", b)
+	return f.nc.Publish("gomql5.hello."+h.Node, b)
 }
 
 // tooLarge is the EA's E_FAIL response for a response it could not publish.
@@ -249,11 +256,11 @@ func (f *NATSFakeEA) SendRaw(event string, b []byte) error {
 // Flush waits until the NATS server has processed everything published so far.
 func (f *NATSFakeEA) Flush() error { return f.nc.Flush() }
 
-// Bye publishes {"node","session"} on gomql5.bye, as the EA does on a clean
+// Bye publishes {"node","session"} on gomql5.bye.<node>, as the EA does on a clean
 // shutdown. It does not disconnect.
 func (f *NATSFakeEA) Bye() error {
 	b, _ := json.Marshal(map[string]string{"node": f.Hello.Node, "session": f.Hello.Session})
-	if err := f.nc.Publish("gomql5.bye", b); err != nil {
+	if err := f.nc.Publish("gomql5.bye."+f.Hello.Node, b); err != nil {
 		return err
 	}
 	return f.nc.Flush()

@@ -195,6 +195,7 @@ func TestCheckLogLifecycle(t *testing.T) {
 	yOK := []string{"+5 " + bye("", sessA), "+20 " + bye(" on a new connection", sessB), "+45 " + initLine}
 	z := withFacts(span("z", 0, 30), "z_session", sessC, "z_path", "new")
 	v := withFacts(span("v", 0, 180), "node", "a.b")
+	vReserved := withFacts(span("v", 0, 180), "node", "hello")
 	n := span("n", 0, 20)
 	nodeLine := func(node string) string {
 		return "GoBridge: connected to NATS 172.30.0.2 via nats-tcp as node '" + node + "' (session " + sessA + ", max_payload 1048576)"
@@ -235,6 +236,8 @@ func TestCheckLogLifecycle(t *testing.T) {
 		{"v ok", []result{v}, []string{"+3 GoBridge: InpNode 'a.b' is not a single subject token (letters, digits, '-', '_')"}, 0, "ok   log-v"},
 		{"v accepted", []result{v}, []string{"+3 " + initLine}, 1, "FAIL log-v: InpNode \"a.b\" was accepted"},
 		{"v no refusal", []result{v}, []string{"+3 GoBridge: something else"}, 1, "FAIL log-v: no \"InpNode 'a.b'"},
+		{"v reserved", []result{vReserved}, []string{"+3 GoBridge: InpNode 'hello' is reserved (hello and bye are subject names)"}, 0, "ok   log-v"},
+		{"v reserved accepted", []result{vReserved}, []string{"+3 " + initLine}, 1, "FAIL log-v: InpNode \"hello\" was accepted"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

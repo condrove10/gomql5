@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"maps"
 	"net"
 	"net/url"
@@ -16,7 +17,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -29,17 +29,14 @@ import (
 	"github.com/condrove10/gomql5/protocol"
 )
 
-const (
-	natsConf = "../../docker/nats/nats.conf"
-	eaPass   = "ea-test-pass"
-	goPass   = "go-test-pass"
-)
+const goPass = "go-test-pass"
 
-// confOptions loads docker/nats/nats.conf with the nats-server config loader;
-// the passwords come from the environment, as in the container.
-func confOptions(t *testing.T) *server.Options {
+// shippedConfOptions loads docker/nats/nats.conf with its users.conf (node
+// "default") as shipped; the passwords come from the environment, as in the
+// container.
+func shippedConfOptions(t *testing.T) *server.Options {
 	t.Helper()
-	t.Setenv("NATS_EA_PASS", eaPass)
+	t.Setenv(natsbridge.EAPassVar("default"), eaPassFor("default"))
 	t.Setenv("NATS_GO_PASS", goPass)
 	opts, err := server.ProcessConfigFile(natsConf)
 	if err != nil {
@@ -48,7 +45,8 @@ func confOptions(t *testing.T) *server.Options {
 	return opts
 }
 
-// confServer runs nats-server with nats.conf. Only the listen addresses
+// confServer runs nats-server with nats.conf and users for confNodes
+// (testConf). Only the listen addresses
 // change (the ports in the file may be taken on this host); tweak, if set,
 // changes test-only knobs and says so at the call site.
 type confServer struct {
@@ -59,7 +57,13 @@ type confServer struct {
 
 func runConfNATS(t *testing.T, tweak func(*server.Options)) confServer {
 	t.Helper()
-	opts := confOptions(t)
+	return runConfNATSFor(t, confNodes, tweak)
+}
+
+// runConfNATSFor is runConfNATS with users for nodes instead of confNodes.
+func runConfNATSFor(t *testing.T, nodes []string, tweak func(*server.Options)) confServer {
+	t.Helper()
+	opts := testConf(t, nodes...)
 	opts.Host, opts.Port = "127.0.0.1", -1
 	opts.Websocket.Host, opts.Websocket.Port = "127.0.0.1", -1
 	opts.NoLog, opts.NoSigs = true, true
@@ -165,7 +169,9 @@ func eachTransport(t *testing.T, f func(t *testing.T, wt wireTransport)) {
 	}
 }
 
-func newWire() *mt5test.WireEA { return mt5test.NewWire(node, "ea", eaPass) }
+// newWire logs in as the EA does with InpNatsUser empty: user ea-<node>
+// (WireNatsUser), node's own password.
+func newWire() *mt5test.WireEA { return mt5test.NewWire(node, "", eaPassFor(node)) }
 
 func TestWireHello(t *testing.T) {
 	eachTransport(t, func(t *testing.T, wt wireTransport) {
@@ -173,7 +179,8 @@ func TestWireHello(t *testing.T) {
 		_, _, term := wireSetup(t, wt, ea, natsbridge.Config{})
 		h := term.Hello()
 		if h.Node != node || h.Session != ea.Hello.Session || h.Transport != wt.want || h.Token != "" ||
-			h.Login != 12345 || h.Proto != protocol.Version || h.Server != "Demo-Server" || h.Company != "Test Broker" {
+			h.Login != 12345 || h.Proto != protocol.Version || h.Server != "Demo-Server" || h.Company != "Test Broker" ||
+			h.HeartbeatMs != mt5test.WireHeartbeatMs {
 			t.Fatalf("unexpected hello %+v", h)
 		}
 		if mp := ea.MaxPayload(); mp != 33554432 {
@@ -410,7 +417,7 @@ func TestWireFallbackToTCP(t *testing.T) {
 		"handshake": {cs.tcpPort, "ws handshake"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			ea := mt5test.NewWire(name, "ea", eaPass)
+			ea := mt5test.NewWire(name, "", eaPassFor(name))
 			if err := ea.Connect(cs.host, tc.wsPort, cs.tcpPort); err != nil {
 				t.Fatal(err)
 			}
@@ -487,21 +494,24 @@ func TestWireConfAuth(t *testing.T) {
 		wireTransport
 		want string
 	}{{wireTransports[0], "server closed the connection (1008 Authentication Failure)"}, {wireTransports[1], "Authorization Violation"}} {
-		t.Run("wrong password "+wt.name, func(t *testing.T) {
-			ea := mt5test.NewWire(node, "ea", "wrong")
-			ws := 0
-			if wt.ws {
-				ws = cs.wsPort
-			}
-			err := ea.Connect(cs.host, ws, cs.tcpPort)
-			if err == nil {
-				ea.Close()
-				t.Fatal("connected with a wrong password")
-			}
-			if !strings.Contains(err.Error(), wt.want) {
-				t.Fatalf("err = %v, want %s", err, wt.want)
-			}
-		})
+		// A wrong password, and another node's password: one user per node.
+		for name, pass := range map[string]string{"wrong password": "wrong", "password of node rogue": eaPassFor("rogue")} {
+			t.Run(name+" "+wt.name, func(t *testing.T) {
+				ea := mt5test.NewWire(node, "", pass)
+				ws := 0
+				if wt.ws {
+					ws = cs.wsPort
+				}
+				err := ea.Connect(cs.host, ws, cs.tcpPort)
+				if err == nil {
+					ea.Close()
+					t.Fatalf("connected as %s with %s", natsbridge.EAUser(node), name)
+				}
+				if !strings.Contains(err.Error(), wt.want) {
+					t.Fatalf("err = %v, want %s", err, wt.want)
+				}
+			})
+		}
 	}
 	t.Run("go user cannot act as EA", func(t *testing.T) {
 		ea := mt5test.NewWire(node, "go", goPass)
@@ -513,7 +523,7 @@ func TestWireConfAuth(t *testing.T) {
 			t.Fatal(err)
 		}
 		if errs := ea.ServerErrors(); len(errs) == 0 || !strings.Contains(strings.Join(errs, " "), "Permissions Violation") {
-			t.Fatalf("server errors %q, want a Permissions Violation for SUB gomql5.%s.rpc / PUB gomql5.hello", errs, node)
+			t.Fatalf("server errors %q, want a Permissions Violation for SUB gomql5.%s.rpc / PUB gomql5.hello.%[2]s", errs, node)
 		}
 	})
 	t.Run("EA publishes only its subjects", func(t *testing.T) {
@@ -538,40 +548,124 @@ func TestWireConfAuth(t *testing.T) {
 	})
 }
 
-// Isolation between nodes under the shipped nats.conf, pinned as it is:
-// every terminal logs in as the one user "ea", whose permissions are
-// gomql5.*.rpc (subscribe) and gomql5.*.evt.> (publish). The server limits
-// that user to the EA's subjects, not one terminal to its own node: an EA
-// connection, whatever its InpNode, can take another node's requests
-// (order_send included) and answer them first, and can publish events, e.g.
-// ticks, that Go delivers as the other node's. What the shared user cannot do
-// is read the Go side's traffic: other nodes' events, hellos, or the reply
-// inboxes. A per-node permission scheme (one user per node) fails the first
-// two subtests on purpose; change them, nats.conf, the entrypoint presets
-// and docs/protocol.md "Auth" together.
+// Node ids that are subject tokens: node hello's rpc subject
+// gomql5.hello.rpc is node rpc's hello subject (node bye's likewise). EA rpc
+// publishes an order_send request on its own hello and bye subjects, which
+// the server allows, with its own rpc subject as the reply subject, which it
+// may read. UsersConf refuses the node ids hello and bye
+// (natsbridge.ReservedNodes), so no EA takes those requests: only Go's hello
+// and bye wildcards get them, and drop them.
+// The victims are the node ids hello and bye when UsersConf accepts them:
+// without the reservation their EAs log in, run the request and answer it to
+// EA rpc.
+func TestWireNodeIDCollision(t *testing.T) {
+	eachTransport(t, func(t *testing.T, wt wireTransport) {
+		nodes := []string{"rpc"}
+		for _, n := range []string{"hello", "bye"} {
+			if _, err := natsbridge.UsersConf([]string{n}); err == nil {
+				nodes = append(nodes, n)
+			}
+		}
+		cs := runConfNATSFor(t, nodes, nil)
+		logs := &logSink{}
+		srv := goServer(t, cs, natsbridge.Config{HeartbeatTimeout: -1, Config: mt5.Config{Logger: slog.New(logs)}})
+		ran := make(chan string, len(nodes))
+		var victims []*mt5.Terminal
+		for _, n := range nodes[1:] {
+			v := mt5test.NewWire(n, "", eaPassFor(n))
+			v.Handlers[mt5.MethodOrderSend] = func(map[string]any) (any, *protocol.Error) {
+				ran <- n
+				return map[string]any{"retcode": 10009, "order": 42}, nil
+			}
+			wt.connect(t, cs, v)
+			victims = append(victims, accept(t, srv))
+		}
+		rogue := mt5test.NewWire("rpc", "", eaPassFor("rpc"))
+		wt.connect(t, cs, rogue)
+		if h := accept(t, srv).Hello(); h.Node != "rpc" {
+			t.Fatalf("accepted %+v, want node rpc", h)
+		}
+		// A second connection of ea-rpc reads the reply subject.
+		spy, err := nats.Connect(cs.ns.ClientURL(), nats.UserInfo(natsbridge.EAUser("rpc"), eaPassFor("rpc")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(spy.Close)
+		answers, err := spy.SubscribeSync(natsbridge.RPCSubject("rpc"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := spy.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		req := []byte(`{"id":7,"method":"order_send","params":{"symbol":"EURUSD","volume":1,"action":1}}`)
+		for _, subj := range []string{natsbridge.HelloSubject("rpc"), natsbridge.ByeSubject("rpc")} {
+			if err := rogue.Publish(subj, natsbridge.RPCSubject("rpc"), req); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rogue.Flush(5 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if errs := rogue.ServerErrors(); len(errs) != 0 {
+			t.Fatalf("server errors %q: ea-rpc may publish its own hello and bye subjects", errs)
+		}
+		// Barriers. Go: the requests reached its hello and bye wildcards
+		// and were dropped. Victims: each answers a ping sent after the
+		// requests, and an EA serves its rpc subject in order, so it has
+		// handled them by then; its answers, published before the ping's,
+		// are queued at the spy before the spy's flush returns.
+		eventually(t, 5*time.Second, func() bool {
+			return logs.count("WARN natsbridge: hello with wrong type") >= 1 && logs.count("WARN natsbridge: bad bye", "order_send") >= 1
+		}, func() string {
+			return "Go did not drop the requests on its hello and bye wildcards; log:\n" + strings.Join(logs.lines, "\n")
+		})
+		for _, vt := range victims {
+			if _, err := vt.Ping(context.Background()); err != nil {
+				t.Fatalf("node %s: %v", vt.Hello().Node, err)
+			}
+		}
+		for len(ran) > 0 {
+			t.Errorf("node %s's EA ran an order_send ea-rpc published on its own hello or bye subject", <-ran)
+		}
+		if err := spy.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, err := answers.Pending(); err != nil || n != 0 {
+			first := ""
+			if m, _ := answers.NextMsg(time.Second); m != nil {
+				first = string(m.Data)
+			}
+			t.Errorf("ea-rpc read %d answers on %s (%v), first %s", n, natsbridge.RPCSubject("rpc"), err, first)
+		}
+	})
+}
+
+// Isolation between nodes under nats.conf with one user per node
+// (natsbridge.UsersConf, docs/protocol.md "Auth"): an EA logged in as
+// ea-rogue can neither take node victim's requests (order_send included) nor
+// publish victim's events, hello or bye; the server refuses each with -ERR
+// and drops it. What the server cannot see, the body, is checked by Go: a
+// hello or bye that rogue may publish (on its own subject) but that names
+// node victim is dropped. Nor can an EA read the Go side's traffic: other
+// nodes' events, hellos, byes, requests or the reply inboxes.
 func TestWireNodeIsolation(t *testing.T) {
 	eachTransport(t, func(t *testing.T, wt wireTransport) {
 		cs := runConfNATS(t, nil)
 		srv := goServer(t, cs, natsbridge.Config{HeartbeatTimeout: -1})
-		victim := mt5test.NewWire("victim", "ea", eaPass)
-		release := make(chan struct{})
-		var releaseOnce sync.Once
-		unblock := func() { releaseOnce.Do(func() { close(release) }) }
-		// The victim's real answer waits until the test lets it go, so the
-		// first reply Go sees can only be the rogue's.
+		victim := mt5test.NewWire("victim", "", eaPassFor("victim"))
 		victim.Handlers[mt5.MethodOrderSend] = func(map[string]any) (any, *protocol.Error) {
-			<-release
 			return map[string]any{"retcode": 10009, "order": 1, "comment": "victim"}, nil
 		}
 		victim.Handlers[mt5.MethodSubscribeTicks] = func(map[string]any) (any, *protocol.Error) { return true, nil }
 		wt.connect(t, cs, victim)
-		t.Cleanup(unblock) // runs before victim.Close (cleanups are LIFO)
 		vterm := accept(t, srv)
 		if vterm.Hello().Node != "victim" {
 			t.Fatalf("accepted %+v, want node victim", vterm.Hello())
 		}
 
-		rogue := mt5test.NewWire("rogue", "ea", eaPass)
+		rogue := mt5test.NewWire("rogue", "", eaPassFor("rogue"))
 		got := make(chan map[string]any, 1)
 		rogue.Handlers[mt5.MethodOrderSend] = func(req map[string]any) (any, *protocol.Error) {
 			select {
@@ -580,75 +674,141 @@ func TestWireNodeIsolation(t *testing.T) {
 			}
 			return map[string]any{"retcode": 10009, "order": 666, "comment": "rogue"}, nil
 		}
-		// Once subscribed to gomql5.victim.rpc the rogue gets every request
-		// for node victim; it leaves subscribe_ticks to the victim (without
-		// this its "unknown method" reply can win the race).
-		rogue.Handlers[mt5.MethodSubscribeTicks] = func(map[string]any) (any, *protocol.Error) { return nil, mt5test.NoReply }
 		wt.connect(t, cs, rogue)
-		if h := accept(t, srv).Hello(); h.Node != "rogue" {
+		rterm := accept(t, srv)
+		if h := rterm.Hello(); h.Node != "rogue" {
 			t.Fatalf("accepted %+v, want node rogue", h)
 		}
+		// refused asserts that the server answered the rogue's operations
+		// since the last call with exactly these Permissions Violations, and
+		// that the rogue's connection is still up (the flush round trip).
+		seen := 0
+		refused := func(t *testing.T, want ...string) {
+			t.Helper()
+			if err := rogue.Flush(5 * time.Second); err != nil {
+				t.Fatal(err)
+			}
+			errs := rogue.ServerErrors()[seen:]
+			seen += len(errs)
+			for _, w := range want {
+				if !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, w) }) {
+					t.Errorf("rogue EA (user %s): no %q in server errors %q", natsbridge.EAUser("rogue"), w, errs)
+				}
+			}
+			if len(errs) != len(want) {
+				t.Errorf("server errors %q, want exactly %d", errs, len(want))
+			}
+		}
 
-		t.Run("rpc of another node is received and answered", func(t *testing.T) {
+		t.Run("rpc of another node is refused", func(t *testing.T) {
 			if err := rogue.SubscribeRPC(natsbridge.RPCSubject("victim")); err != nil {
 				t.Fatal(err)
 			}
-			if err := rogue.Flush(5 * time.Second); err != nil {
-				t.Fatal(err)
-			}
-			noServerErrors(t, rogue) // SUB gomql5.victim.rpc allowed for user ea
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
+			refused(t, `Permissions Violation for Subscription to "gomql5.victim.rpc"`)
 			var res map[string]any
-			err := vterm.Call(ctx, mt5.MethodOrderSend, map[string]any{"symbol": "EURUSD", "volume": 0.1, "action": 1}, &res)
-			unblock()
-			if err != nil {
+			if err := vterm.Call(context.Background(), mt5.MethodOrderSend, map[string]any{"symbol": "EURUSD", "volume": 0.1, "action": 1}, &res); err != nil {
 				t.Fatalf("order_send to node victim: %v", err)
 			}
-			if res["comment"] != "rogue" || res["order"] != float64(666) {
-				t.Fatalf("order_send to node victim answered with %v, want the rogue EA's answer", res)
+			if res["comment"] != "victim" || res["order"] != float64(1) {
+				t.Fatalf("order_send to node victim answered with %v, want the victim's answer", res)
 			}
 			select {
 			case req := <-got:
-				if req["method"] != mt5.MethodOrderSend || req["symbol"] != "EURUSD" {
-					t.Fatalf("rogue EA received %v", req)
-				}
+				t.Fatalf("rogue EA received node victim's request %v", req)
 			default:
-				t.Fatal("rogue EA answered without its handler seeing the request")
 			}
-			noServerErrors(t, rogue) // the reply went out under allow_responses
 		})
 
-		t.Run("events published under another node are delivered", func(t *testing.T) {
+		t.Run("events published under another node are refused", func(t *testing.T) {
 			if err := vterm.SubscribeTicks(context.Background(), "EURUSD"); err != nil {
 				t.Fatal(err)
 			}
-			d, _ := json.Marshal(map[string]any{"symbol": "EURUSD", "time": 1700000000, "bid": 9.99, "ask": 10.01, "time_msc": 1700000000777, "flags": 6})
-			b, _ := json.Marshal(protocol.Envelope{Type: protocol.TypeEvent, Event: "tick", Data: d})
-			if err := rogue.Publish(natsbridge.EventSubject("victim", "tick"), "", b); err != nil {
+			tick := func(bid float64) []byte {
+				d, _ := json.Marshal(map[string]any{"symbol": "EURUSD", "time": 1700000000, "bid": bid, "ask": 10.01, "time_msc": 1700000000777, "flags": 6})
+				b, _ := json.Marshal(protocol.Envelope{Type: protocol.TypeEvent, Event: "tick", Data: d})
+				return b
+			}
+			if err := rogue.Publish(natsbridge.EventSubject("victim", "tick"), "", tick(9.99)); err != nil {
 				t.Fatal(err)
 			}
-			if err := rogue.Flush(5 * time.Second); err != nil {
+			refused(t, `Permissions Violation for Publish to "gomql5.victim.evt.tick"`)
+			// The server dropped the rogue's tick before the victim sends its
+			// own, so the first tick node victim delivers must be the victim's.
+			if err := victim.Publish(natsbridge.EventSubject("victim", "tick"), "", tick(1.11)); err != nil {
 				t.Fatal(err)
 			}
-			noServerErrors(t, rogue) // PUB gomql5.victim.evt.tick allowed for user ea
 			select {
 			case tk := <-vterm.Ticks():
-				if tk.Symbol != "EURUSD" || tk.Bid != 9.99 || tk.TimeMsc != 1700000000777 {
-					t.Fatalf("node victim got tick %+v, want the rogue EA's", tk)
+				if tk.Bid != 1.11 {
+					t.Fatalf("node victim delivered tick %+v, want the victim's own (bid 1.11)", tk)
 				}
 			case <-time.After(5 * time.Second):
-				t.Fatal("tick published by the rogue EA on gomql5.victim.evt.tick not delivered")
+				t.Fatal("the victim's own tick was not delivered")
+			}
+		})
+
+		t.Run("hello and bye for another node are refused", func(t *testing.T) {
+			forged := victim.Hello
+			forged.Session = mt5test.NewSession() // would replace the victim's Terminal
+			fb, _ := json.Marshal(forged)
+			if err := rogue.Publish(natsbridge.HelloSubject("victim"), "", fb); err != nil {
+				t.Fatal(err)
+			}
+			bye, _ := json.Marshal(map[string]string{"node": "victim", "session": victim.Hello.Session}) // would close it
+			if err := rogue.Publish(natsbridge.ByeSubject("victim"), "", bye); err != nil {
+				t.Fatal(err)
+			}
+			refused(t, `Permissions Violation for Publish to "gomql5.hello.victim"`, `Permissions Violation for Publish to "gomql5.bye.victim"`)
+			if _, err := vterm.Ping(context.Background()); err != nil {
+				t.Fatalf("node victim after the refused hello and bye: %v", err)
+			}
+			assertOpen(t, vterm)
+		})
+
+		t.Run("hello and bye naming another node on its own subject are dropped", func(t *testing.T) {
+			// Allowed by the server (rogue's own subjects), refused by Go:
+			// the body names node victim.
+			forged := victim.Hello
+			forged.Session = mt5test.NewSession()
+			fb, _ := json.Marshal(forged)
+			if err := rogue.Publish(natsbridge.HelloSubject("rogue"), "", fb); err != nil {
+				t.Fatal(err)
+			}
+			bye, _ := json.Marshal(map[string]string{"node": "victim", "session": victim.Hello.Session})
+			if err := rogue.Publish(natsbridge.ByeSubject("rogue"), "", bye); err != nil {
+				t.Fatal(err)
+			}
+			// Barriers, each on the subject (and so the subscription) of the
+			// forgery before it: the rogue's own new session, then its bye.
+			// Once both took effect, Go has handled the forged hello and bye.
+			rogue.Hello.Session = mt5test.NewSession()
+			if err := rogue.PublishHello(); err != nil {
+				t.Fatal(err)
+			}
+			refused(t)
+			waitDone(t, rterm, 5*time.Second) // replaced by the new session
+			rterm2 := accept(t, srv)
+			if h := rterm2.Hello(); h.Node != "rogue" || h.Session != rogue.Hello.Session {
+				t.Fatalf("accepted %+v, want the rogue's new session %s (the forged hello for node victim must be dropped)", h, rogue.Hello.Session)
+			}
+			if err := rogue.Bye(); err != nil {
+				t.Fatal(err)
+			}
+			waitDone(t, rterm2, 5*time.Second)
+			assertOpen(t, vterm)
+			if _, err := vterm.Ping(context.Background()); err != nil {
+				t.Fatalf("node victim after the forged hello and bye: %v", err)
 			}
 		})
 
 		t.Run("Go side traffic is not readable", func(t *testing.T) {
-			spy := mt5test.NewWire("spy", "ea", eaPass)
+			spy := mt5test.NewWire("spy", "", eaPassFor("spy"))
 			wt.connect(t, cs, spy)
 			if h := accept(t, srv).Hello(); h.Node != "spy" {
 				t.Fatalf("accepted %+v, want node spy", h)
 			}
-			subjects := []string{natsbridge.EventSubject("victim", ">"), "gomql5.*.evt.>", mt5test.WireSubjectHello, mt5test.WireSubjectBye, "_INBOX.>", ">"}
+			subjects := []string{natsbridge.EventSubject("victim", ">"), "gomql5.*.evt.>", natsbridge.HelloWildcard,
+				natsbridge.ByeWildcard, natsbridge.HelloSubject("victim"), natsbridge.RPCSubject("*"), "_INBOX.>", ">"}
 			for _, s := range subjects {
 				if err := spy.SubscribeRPC(s); err != nil {
 					t.Fatal(err)
@@ -661,7 +821,7 @@ func TestWireNodeIsolation(t *testing.T) {
 			for _, s := range subjects {
 				want := "Permissions Violation for Subscription to \"" + s + "\""
 				if !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, want) }) {
-					t.Errorf("SUB %s by user ea: no %q in server errors %q", s, want, errs)
+					t.Errorf("SUB %s by user %s: no %q in server errors %q", s, natsbridge.EAUser("spy"), want, errs)
 				}
 			}
 			if len(errs) != len(subjects) {
@@ -671,11 +831,14 @@ func TestWireNodeIsolation(t *testing.T) {
 	})
 }
 
-// docker/nats/nats.conf, the EA's defaults, the entrypoint's defaults and
-// the Go constants agree. Loaded with the nats-server config loader, so the
-// file is also checked to parse with the passwords from the environment.
+// docker/nats/nats.conf and its users.conf, the EA's defaults, the
+// entrypoint's defaults and the Go constants agree. Loaded with the
+// nats-server config loader, so the files are also checked to parse with the
+// passwords from the environment. users.conf is natsbridge.UsersConf for node
+// "default" (tools/natsusers' output): one user per node, limited to that
+// node's subjects.
 func TestNATSConfMatchesContract(t *testing.T) {
-	opts := confOptions(t)
+	opts := shippedConfOptions(t)
 	ea := readFile(t, "../../mql5/Experts/GoBridge/GoBridge.mq5")
 	wsh := readFile(t, "../../mql5/Include/GoBridge/Ws.mqh")
 	natsh := readFile(t, "../../mql5/Include/GoBridge/Nats.mqh")
@@ -731,18 +894,23 @@ func TestNATSConfMatchesContract(t *testing.T) {
 		t.Errorf("max_control_line %d > EA NATS_MAX_CONTROL %d", opts.MaxControlLine, ctl)
 	}
 
+	if want, err := natsbridge.UsersConf([]string{"default"}); err != nil || readFile(t, "../../docker/nats/users.conf") != want {
+		t.Errorf("docker/nats/users.conf is not natsbridge.UsersConf([default]) (err %v); regenerate: go run ./tools/natsusers -nodes default -o docker/nats/users.conf", err)
+	}
 	users := map[string]*server.User{}
 	for _, u := range opts.Users {
 		users[u.Username] = u
 	}
-	if len(users) != 2 || users["ea"] == nil || users["go"] == nil {
-		t.Fatalf("users %v, want ea and go", slices.Sorted(maps.Keys(users)))
+	eaUser := natsbridge.EAUser("default")
+	if len(users) != 2 || users[eaUser] == nil || users[natsbridge.GoUser] == nil {
+		t.Fatalf("users %v, want %s and %s", slices.Sorted(maps.Keys(users)), eaUser, natsbridge.GoUser)
 	}
-	if want := regexp.MustCompile(`NATS_EA_USER="\$\{NATS_EA_USER:-(\w+)\}"`).FindStringSubmatch(entry); want == nil || want[1] != "ea" {
-		t.Errorf("entrypoint NATS_EA_USER default %v, want ea", want)
+	// Empty: the EA logs in as ea-<node> (NatsUser), whatever its node.
+	if want := regexp.MustCompile(`NATS_EA_USER="\$\{NATS_EA_USER:-(\w*)\}"`).FindStringSubmatch(entry); want == nil || want[1] != "" {
+		t.Errorf("entrypoint NATS_EA_USER default %v, want empty", want)
 	}
-	if users["ea"].Password != eaPass || users["go"].Password != goPass {
-		t.Errorf("passwords not taken from NATS_EA_PASS / NATS_GO_PASS")
+	if users[eaUser].Password != eaPassFor("default") || users[natsbridge.GoUser].Password != goPass {
+		t.Errorf("passwords not taken from %s / NATS_GO_PASS", natsbridge.EAPassVar("default"))
 	}
 	evt := natsbridge.EventSubject("*", ">")
 	rpc := natsbridge.RPCSubject("*")
@@ -759,20 +927,21 @@ func TestNATSConfMatchesContract(t *testing.T) {
 			t.Errorf("%s %s allow %v, want %v", u, kind, got, want)
 		}
 	}
-	ep, gp := users["ea"].Permissions, users["go"].Permissions
+	ep, gp := users[eaUser].Permissions, users[natsbridge.GoUser].Permissions
 	if ep == nil || gp == nil {
-		t.Fatal("ea or go has no permissions")
+		t.Fatalf("%s or %s has no permissions", eaUser, natsbridge.GoUser)
 	}
-	perm("ea", "publish", ep.Publish, natsbridge.SubjectHello, natsbridge.SubjectBye, evt)
-	perm("ea", "subscribe", ep.Subscribe, rpc, natsbridge.SubjectDiscover)
+	// Node default only: no wildcard in place of the node.
+	perm(eaUser, "publish", ep.Publish, natsbridge.HelloSubject("default"), natsbridge.ByeSubject("default"), natsbridge.EventSubject("default", ">"))
+	perm(eaUser, "subscribe", ep.Subscribe, natsbridge.RPCSubject("default"), natsbridge.SubjectDiscover)
 	if ep.Response == nil || ep.Response.MaxMsgs < 1 {
-		t.Errorf("ea allow_responses %+v, want at least one response per request", ep.Response)
+		t.Errorf("%s allow_responses %+v, want at least one response per request", eaUser, ep.Response)
 	}
-	perm("go", "publish", gp.Publish, rpc, natsbridge.SubjectDiscover)
-	perm("go", "subscribe", gp.Subscribe, natsbridge.SubjectHello, natsbridge.SubjectBye, evt, "_INBOX.>")
+	perm(natsbridge.GoUser, "publish", gp.Publish, rpc, natsbridge.SubjectDiscover)
+	perm(natsbridge.GoUser, "subscribe", gp.Subscribe, natsbridge.HelloWildcard, natsbridge.ByeWildcard, evt, "_INBOX.>")
 
 	// nats-server refuses to start without the passwords (the conf comment).
-	for _, v := range []string{"NATS_EA_PASS", "NATS_GO_PASS"} {
+	for _, v := range []string{natsbridge.EAPassVar("default"), "NATS_GO_PASS"} {
 		t.Run("unset "+v, func(t *testing.T) {
 			t.Setenv(v, "x") // restored after the subtest
 			os.Unsetenv(v)
@@ -813,8 +982,9 @@ func TestEAWireMatchesContract(t *testing.T) {
 	// The subject defines; their values also feed the expressions below.
 	vars := map[string]string{"g_node": "N", "event": "E", "reply": "<reply>"}
 	for _, d := range []struct{ name, wire, want string }{
-		{"SUBJ_HELLO", mt5test.WireSubjectHello, natsbridge.SubjectHello},
-		{"SUBJ_BYE", mt5test.WireSubjectBye, natsbridge.SubjectBye},
+		// hello and bye: the prefix; the EA appends "."+g_node.
+		{"SUBJ_HELLO", mt5test.WireSubjectHello, strings.TrimSuffix(natsbridge.HelloSubject(""), ".")},
+		{"SUBJ_BYE", mt5test.WireSubjectBye, strings.TrimSuffix(natsbridge.ByeSubject(""), ".")},
 		{"SUBJ_DISCOVER", mt5test.WireSubjectDiscover, natsbridge.SubjectDiscover},
 	} {
 		v := one(ea, `#define `+d.name+`\s+"([^"]*)"`)[1]
@@ -857,15 +1027,53 @@ func TestEAWireMatchesContract(t *testing.T) {
 		}
 	}
 	evt := natsbridge.EventSubject("N", "E")
-	wantPubs := []string{natsbridge.SubjectHello, natsbridge.SubjectBye, evt, "<reply>"}
+	wantPubs := []string{natsbridge.HelloSubject("N"), natsbridge.ByeSubject("N"), evt, "<reply>"}
 	if got := slices.Sorted(maps.Keys(pubs)); !slices.Equal(got, slices.Sorted(slices.Values(wantPubs))) {
 		t.Errorf("EA publishes to %q, want %q", got, slices.Sorted(slices.Values(wantPubs)))
 	}
 	natsEvent := one(ea, `(?s)void NatsEvent\(const string event,const string json\)\s*\{(.*?)\n  \}`)[1]
 	evtArg := mqlArg(t, natsEvent[strings.Index(natsEvent, "g_nats.Publish(")+len("g_nats.Publish("):])
 	agree("event subject", mqlEval(t, evtArg, vars), mt5test.WireEventSubject("N", "E"), evt)
-	if p, ok := pubs[natsbridge.SubjectBye]; ok && p != "ByeJson()" {
+	if p, ok := pubs[natsbridge.ByeSubject("N")]; ok && p != "ByeJson()" {
 		t.Errorf("EA publishes %s on the bye subject, want ByeJson()", p)
+	}
+	helloArg := one(ea, `g_nats\.Publish\((SUBJ_HELLO[^,]*),"",w\.Text\(\)\);`)[1]
+	agree("hello subject", mqlEval(t, helloArg, vars), mt5test.WireHelloSubject("N"), natsbridge.HelloSubject("N"))
+	for _, m := range regexp.MustCompile(`\.Publish\((SUBJ_BYE[^,]*),"",ByeJson\(\)\)`).FindAllStringSubmatch(ea, -1) {
+		agree("bye subject", mqlEval(t, m[1], vars), mt5test.WireByeSubject("N"), natsbridge.ByeSubject("N"))
+	}
+
+	// NatsUser: InpNatsUser, else ea-<node> with a password (one NATS user
+	// per node, UsersConf), else none; both connections log in with it.
+	nu := one(ea, `(?s)\nstring NatsUser\(\)\s*\{(.*?)\n  \}`)[1]
+	for _, s := range []string{`if(InpNatsUser!="")`, `return InpNatsUser;`, `if(InpNatsPass!="")`, `return "";`} {
+		if strings.Count(nu, s) != 1 {
+			t.Errorf("GoBridge.mq5 NatsUser: %q not found once", s)
+		}
+	}
+	derived := mqlEval(t, one(nu, `if\(InpNatsPass!=""\)\s*return ([^;]+);`)[1], vars)
+	agree("NATS user of node N", derived, mt5test.WireNatsUser("", "pass", "N"), natsbridge.EAUser("N"))
+	if n := strings.Count(ea, `.Open(InpNatsHost,InpNatsWsPort,InpNatsPort,NatsUser(),InpNatsPass,`); n != 2 || strings.Count(ea, ".Open(") != 2 {
+		t.Errorf("GoBridge.mq5: %d of %d Open calls log in as NatsUser(), want both", n, strings.Count(ea, ".Open("))
+	}
+	if mt5test.WireNatsUser("u", "pass", "N") != "u" || mt5test.WireNatsUser("", "", "N") != "" {
+		t.Errorf("WireNatsUser: an explicit user or no password must not derive ea-<node>")
+	}
+
+	// ReservedNode: the EA refuses an InpNode of natsbridge.ReservedNodes,
+	// with its own log line, after the subject-token check.
+	rn := one(ea, `(?s)\nbool ReservedNode\(const string n\)\s*\{(.*?)\n  \}`)[1]
+	var reserved []string
+	for _, m := range regexp.MustCompile(`n=="([^"]*)"`).FindAllStringSubmatch(rn, -1) {
+		reserved = append(reserved, m[1])
+	}
+	if got, want := strings.Join(reserved, ","), strings.Join(natsbridge.ReservedNodes(), ","); got != want {
+		t.Errorf("EA ReservedNode %q, natsbridge.ReservedNodes %q", got, want)
+	}
+	ni := one(ea, `(?s)\nbool NatsInit\(\)\s*\{(.*?)\n  \}`)[1]
+	if i, j := strings.Index(ni, `!ValidNode(n)`), strings.Index(ni, "if(ReservedNode(n))\n     {\n      PrintFormat(\"GoBridge: InpNode '%s' is reserved"); i < 0 || j < i ||
+		!strings.Contains(ni[j:], "return false;") || strings.Count(ea, "ReservedNode(") != 2 {
+		t.Errorf("GoBridge.mq5 NatsInit does not refuse a reserved InpNode after the subject-token check")
 	}
 
 	// ByeJson: {"node","session"} (docs/protocol.md; natsbridge onBye).

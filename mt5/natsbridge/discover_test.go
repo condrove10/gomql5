@@ -60,7 +60,7 @@ func TestEADiscoverClearsSubscriptions(t *testing.T) {
 func discoverOrder(t *testing.T, obs *nats.Conn, entered, release chan struct{}, startGo func(), marker func() error) {
 	t.Helper()
 	msgs := make(chan *nats.Msg, 16)
-	for _, subj := range []string{natsbridge.SubjectHello, natsbridge.EventSubject(node, "marker")} {
+	for _, subj := range []string{natsbridge.HelloSubject(node), natsbridge.EventSubject(node, "marker")} {
 		sub, err := obs.ChanSubscribe(subj, msgs)
 		if err != nil {
 			t.Fatal(err)
@@ -86,7 +86,7 @@ func discoverOrder(t *testing.T, obs *nats.Conn, entered, release chan struct{},
 			t.Fatalf("got %q within 5s, want the marker event, then the discover hello", got)
 		}
 	}
-	if got[0] != natsbridge.EventSubject(node, "marker") || got[1] != natsbridge.SubjectHello {
+	if got[0] != natsbridge.EventSubject(node, "marker") || got[1] != natsbridge.HelloSubject(node) {
 		t.Fatalf("got %q, want the marker event (sent while OnDiscover ran), then the discover hello: the fake answered discover before clearing", got)
 	}
 }
@@ -180,7 +180,7 @@ func subsEA(node string) (*mt5test.NATSFakeEA, *subSet) {
 func helloWaiter(t *testing.T, obs *nats.Conn, node string) func(what string) {
 	t.Helper()
 	msgs := make(chan *nats.Msg, 64)
-	sub, err := obs.ChanSubscribe(natsbridge.SubjectHello, msgs)
+	sub, err := obs.ChanSubscribe(natsbridge.HelloSubject(node), msgs)
 	if err != nil {
 		t.Fatal(err)
 	}

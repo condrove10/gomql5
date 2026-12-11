@@ -75,7 +75,7 @@ var (
 	reTooLarge  = regexp.MustCompile(`GoBridge: response to request (\d+) not sent: payload of (\d+) bytes exceeds the server's max_payload (\d+)`)
 	reEvtDrop   = regexp.MustCompile(`GoBridge: tick event not sent: payload of (\d+) bytes exceeds the server's max_payload (\d+)`)
 	reBye       = regexp.MustCompile(`GoBridge: bye (sent|not confirmed)( on a new connection)? \(node '([^']*)', session ([0-9a-f]{32})\)`)
-	reBadNode   = regexp.MustCompile(`GoBridge: InpNode '(.*)' is not a single subject token`)
+	reBadNode   = regexp.MustCompile(`GoBridge: InpNode '(.*)' is (?:not a single subject token|reserved)`)
 )
 
 // Substrings of EA lines; TestEAStrings pins each to mql5/.
@@ -428,7 +428,7 @@ func init() {
 			}
 		}
 		if refused.At.IsZero() {
-			return "", fmt.Errorf("no \"InpNode '%s' is not a single subject token\" line (did the EA start?)", node)
+			return "", fmt.Errorf("no \"InpNode '%s' is not a single subject token\" or \"... is reserved\" line (did the EA start?)", node)
 		}
 		return "refusal logged: " + refused.Msg, nil
 	}

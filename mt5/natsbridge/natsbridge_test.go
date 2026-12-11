@@ -125,10 +125,12 @@ func TestHelloRejected(t *testing.T) {
 	url := runNATS(t, 0)
 	srv := newServer(t, url, natsbridge.Config{})
 	for name, mut := range map[string]func(*protocol.Hello){
-		"proto":      func(h *protocol.Hello) { h.Proto = 99 },
-		"type":       func(h *protocol.Hello) { h.Type = "event" },
-		"node":       func(h *protocol.Hello) { h.Node = "a.b" },
-		"no-session": func(h *protocol.Hello) { h.Session = "" },
+		"proto": func(h *protocol.Hello) { h.Proto = 99 },
+		"type":  func(h *protocol.Hello) { h.Type = "event" },
+		"node":  func(h *protocol.Hello) { h.Node = "a.b" },
+		// Published on gomql5.hello.hello, which the wildcard does match.
+		"reserved node": func(h *protocol.Hello) { h.Node = "hello" },
+		"no-session":    func(h *protocol.Hello) { h.Session = "" },
 	} {
 		ea := mt5test.NewNATS(node)
 		mut(&ea.Hello)

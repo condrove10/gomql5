@@ -194,6 +194,9 @@ run fails. In host mode the terminal and the server share the network
 `<id>-<transport>-net`, and the app reaches the server through a port
 published on `127.0.0.1`. With `--compose` the run adds
 `docker-compose.nats.yml`. The NATS passwords are random for every run.
+The server has one user per node (`docker/nats/users.conf`: node
+`default`); `--check node` writes a users file for the nodes it moves the
+EA through (`tools/natsusers`), all with the run's EA password.
 `--id` sets the prefix of every container, network and compose project
 (default `gomql5-e2e-<timestamp>`).
 
@@ -327,7 +330,7 @@ The fake server checks what reaches the wire:
 | i | `{}` on `gomql5.discover`, sent right after a heartbeat hello, 3 times; then a tick subscription to `-symbol` (its first tick, and no tick for a repeated `subscribe_ticks`: the cached quote), a 4th discover, and `subscribe_ticks` again; last, in flight, a 5th discover and a `subscribe_ticks` in one write (a Go process subscribing right after `Accept`) | publish its hello (same session) within a quarter of `InpHeartbeatMs`, not at the next heartbeat; clear the tick subscriptions before that hello (decision 2c): no tick between the 4th discover and the next heartbeat, and a tick at once for the renewed `subscribe_ticks`; serve the in-flight pair in wire order: the request's OK reply and a tick (an EA that serves the request before the discover loses it to the clear) |
 | j | a tick subscription after an INFO that lowers `max_payload` below the tick event (but above the replies) | drop the event and log it, never publish it, keep the connection (ping answered, heartbeat resumes) |
 | k | the server goes silent: it keeps reading but answers nothing, not even PONG, and never closes | send a PING every `NATS_PING_MS` (20 s), drop the connection when the 4th is due with 3 unanswered (`NATS_MAX_PINGS_OUT`), reconnect with a new session |
-| y | the script re-initialises the EA (its chart's timeframe, `ui_ea_chart_timeframe`), 3 times | `y1`: `gomql5.bye {node, session}` on the session's connection, flushed, no second bye; `y2` (the server resets the connection on the bye and never answers the flush): the same bye again on a new connection named `gomql5-ea-<node>-bye`, with no SUB or hello; `y3` (session lost, the reconnect held before PONG): no bye at all |
+| y | the script re-initialises the EA (its chart's timeframe, `ui_ea_chart_timeframe`), 3 times | `y1`: `gomql5.bye.<node> {node, session}` on the session's connection, flushed, no second bye; `y2` (the server resets the connection on the bye and never answers the flush): the same bye again on a new connection named `gomql5-ea-<node>-bye`, with no SUB or hello; `y3` (session lost, the reconnect held before PONG): no bye at all |
 | z | `docker stop` (the terminal closes) | the bye reaches the server; the terminal invalidates the EA's socket first (5270), so it comes on a new connection |
 | w | (`--ws-port 0`) | connect over `nats-tcp` only: the WebSocket port is never dialled |
 | n | (`--node ''`, no account) | resolve the node to `default` (SUB `gomql5.default.rpc`) and keep it over heartbeats |
@@ -343,8 +346,9 @@ the trickled INFO in 60% of its 5 s `NATS_TIMEOUT_MS`, so at most 50ms; the
 101 head uses a shorter gap where needed to fit 60% of `WS_HANDSHAKE_MS`.
 Wherever a scenario waits for quiet heartbeats (setup, g, h, i, j, n), each
 hello is decoded and checked: a valid hello of the connection's node and
-transport, the handshake's session, and about `InpHeartbeatMs` after the
-previous hello (0.75x to 1.25x, plus 20 ms). Setup retries a first
+transport, the handshake's session, `heartbeat_ms` equal to `--heartbeat`
+(the EA's `InpHeartbeatMs`; every hello, from the handshake on), and about
+`InpHeartbeatMs` after the previous hello (0.75x to 1.25x, plus 20 ms). Setup retries a first
 handshake that fails because the connection ended, timed out or a heartbeat
 came off schedule (the terminal invalidates sockets while the allow-list is
 confirmed), never one where the EA broke the contract.
@@ -353,11 +357,11 @@ The scenario code is tested without a terminal as well: `go test
 ./tools/fakenats/` runs d, i, k and n against `simEA` (`simea_test.go`), an
 in-process stand-in for the EA on short clocks, once as the EA behaves and
 once per injected fault (socket held after `-ERR`, tight or long backoff, one
-PING too many, slow PINGs, a new session per heartbeat, a slow or fast
-heartbeat, discover ignored, discover keeping or re-sending the old tick
-subscriptions, every `subscribe_ticks` sending a tick, a request received
-right behind a discover served before it). Each fault must fail
-with its own message.
+PING too many, slow PINGs, a new session per heartbeat, a hello without
+`heartbeat_ms` or with another value, a slow or fast heartbeat, discover
+ignored, discover keeping or re-sending the old tick subscriptions, every
+`subscribe_ticks` sending a tick, a request received right behind a
+discover served before it). Each fault must fail with its own message.
 
 Then `fakenats checklog` reads the EA's Experts log (`MQL5/Logs`). Every
 session the server accepted must appear there with its transport. No runtime

@@ -31,7 +31,7 @@ input string InpTransport   = "direct";    // Transport: direct (EA dials Go) or
 input string InpNatsHost    = "127.0.0.1"; // NATS server host (nats transport)
 input uint   InpNatsWsPort  = 8080;        // NATS WebSocket port, tried first (0 = TCP only)
 input uint   InpNatsPort    = 4222;        // NATS TCP port, fallback
-input string InpNatsUser    = "";          // NATS user
+input string InpNatsUser    = "";          // NATS user (empty: ea-<node> when InpNatsPass is set)
 input string InpNatsPass    = "";          // NATS password
 input string InpNode        = "";          // Node id (empty = account login, else "default")
 input int    InpHeartbeatMs = 2000;        // Hello heartbeat period, ms (nats transport)
@@ -53,8 +53,8 @@ string g_subs[];
 long   g_sub_last[];
 
 // NATS transport (InpTransport=nats)
-#define SUBJ_HELLO    "gomql5.hello"
-#define SUBJ_BYE      "gomql5.bye"
+#define SUBJ_HELLO    "gomql5.hello" // + "." + node
+#define SUBJ_BYE      "gomql5.bye"   // + "." + node
 #define SUBJ_DISCOVER "gomql5.discover"
 CNatsClient g_nats;
 bool   g_nats_online  = false; // subscribed and hello sent on this connection
@@ -1155,6 +1155,15 @@ bool ValidNode(const string n)
    return true;
   }
 
+// Node ids the hello and bye subjects use as their second token: node
+// hello's rpc subject gomql5.hello.rpc would be node rpc's hello subject
+// (bye likewise), so node rpc could send requests to node hello
+// (docs/protocol.md, "Node"; natsbridge.ReservedNodes).
+bool ReservedNode(const string n)
+  {
+   return n=="hello" || n=="bye";
+  }
+
 string TrimmedNode()
   {
    string n=InpNode;
@@ -1223,6 +1232,11 @@ bool NatsInit()
       PrintFormat("GoBridge: InpNode '%s' is not a single subject token (letters, digits, '-', '_')",n);
       return false;
      }
+   if(ReservedNode(n))
+     {
+      PrintFormat("GoBridge: InpNode '%s' is reserved (hello and bye are subject names)",n);
+      return false;
+     }
    if(InpNatsHost=="")
      {
       Print("GoBridge: InpNatsHost is empty");
@@ -1237,6 +1251,18 @@ bool NatsInit()
    return true;
   }
 
+// The NATS user: InpNatsUser, else "ea-"+node when a password is set (the
+// server has one user per node, limited to that node's subjects: a node id
+// that follows the login changes the user with it), else none.
+string NatsUser()
+  {
+   if(InpNatsUser!="")
+      return InpNatsUser;
+   if(InpNatsPass!="")
+      return "ea-"+g_node;
+   return "";
+  }
+
 void NatsConnect()
   {
    g_node=ResolveNode();
@@ -1247,7 +1273,7 @@ void NatsConnect()
    g_sid_discover=0;
    ArrayResize(g_subs,0);
    ArrayResize(g_sub_last,0);
-   if(!g_nats.Open(InpNatsHost,InpNatsWsPort,InpNatsPort,InpNatsUser,InpNatsPass,"gomql5-ea-"+g_node,EA_VERSION))
+   if(!g_nats.Open(InpNatsHost,InpNatsWsPort,InpNatsPort,NatsUser(),InpNatsPass,"gomql5-ea-"+g_node,EA_VERSION))
       NatsLost();
   }
 
@@ -1308,8 +1334,9 @@ void PublishHello()
    w.KStr("node",g_node);
    w.KStr("session",g_session);
    w.KStr("transport",g_nats.Transport());
+   w.KLong("heartbeat_ms",InpHeartbeatMs);   // Go: timeout 3 x this
    w.EndObject();
-   g_nats.Publish(SUBJ_HELLO,"",w.Text());
+   g_nats.Publish(SUBJ_HELLO+"."+g_node,"",w.Text());
    g_next_hello=GetTickCount64()+(ulong)InpHeartbeatMs;
   }
 
@@ -1406,7 +1433,7 @@ bool ByeOnFreshConnection(const uint budget_ms)
   {
    ulong until=GetTickCount64()+budget_ms;
    CNatsClient c;
-   if(!c.Open(InpNatsHost,InpNatsWsPort,InpNatsPort,InpNatsUser,InpNatsPass,"gomql5-ea-"+g_node+"-bye",EA_VERSION,500))
+   if(!c.Open(InpNatsHost,InpNatsWsPort,InpNatsPort,NatsUser(),InpNatsPass,"gomql5-ea-"+g_node+"-bye",EA_VERSION,500))
      {
       PrintFormat("GoBridge: bye connection failed: %s",c.Error());
       return false;
@@ -1420,7 +1447,7 @@ bool ByeOnFreshConnection(const uint budget_ms)
         }
       Sleep(5);
      }
-   bool ok=c.Ready() && c.Publish(SUBJ_BYE,"",ByeJson());
+   bool ok=c.Ready() && c.Publish(SUBJ_BYE+"."+g_node,"",ByeJson());
    if(ok)
      {
       ulong now=GetTickCount64();
@@ -1435,7 +1462,7 @@ void NatsShutdown()
   {
    bool sent=false;
    if(g_nats.Ready())
-      sent=g_nats.Publish(SUBJ_BYE,"",ByeJson()) && g_nats.Flush(1000);
+      sent=g_nats.Publish(SUBJ_BYE+"."+g_node,"",ByeJson()) && g_nats.Flush(1000);
    g_nats.Close(true);
    string how="";
    if(!sent && g_bye_due)

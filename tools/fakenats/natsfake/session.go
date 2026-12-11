@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// Hello is the EA's announcement on gomql5.hello (docs/protocol.md, "NATS
-// transport").
+// Hello is the EA's announcement on gomql5.hello.<node> (docs/protocol.md,
+// "NATS transport").
 type Hello struct {
 	Type      string  `json:"type"`
 	Proto     int     `json:"proto"`
@@ -21,6 +21,8 @@ type Hello struct {
 	Session   string  `json:"session"`
 	Transport string  `json:"transport"`
 	Token     *string `json:"token"`
+	// HeartbeatMs is InpHeartbeatMs; Go's liveness timeout is 3 x this.
+	HeartbeatMs *int `json:"heartbeat_ms"`
 }
 
 // Response is an rpc reply.
@@ -35,12 +37,20 @@ type Response struct {
 	} `json:"error"`
 }
 
-// Subjects (docs/protocol.md).
+// Subjects (docs/protocol.md). The EA publishes its hello and bye on
+// SubjHello and SubjBye followed by "." and its node (HelloSubject,
+// ByeSubject).
 const (
 	SubjHello    = "gomql5.hello"
 	SubjDiscover = "gomql5.discover"
 	SubjBye      = "gomql5.bye"
 )
+
+// HelloSubject is the subject node publishes its hello on.
+func HelloSubject(node string) string { return SubjHello + "." + node }
+
+// ByeSubject is the subject node publishes its bye on.
+func ByeSubject(node string) string { return SubjBye + "." + node }
 
 // RPCSubject is the request subject of a node.
 func RPCSubject(node string) string { return "gomql5." + node + ".rpc" }
@@ -80,8 +90,10 @@ type Session struct {
 	DiscSid    string
 	Hello      Hello
 	HelloSize  int
-	// Beat is the EA's InpHeartbeatMs; when set, Quiet checks the spacing
-	// of heartbeat hellos (0: no timing check).
+	// Beat is the EA's InpHeartbeatMs (Opts.Beat). When set, every hello
+	// must carry it as heartbeat_ms, and Quiet checks the spacing of
+	// heartbeat hellos (0: any heartbeat_ms of at least 100, no timing
+	// check).
 	Beat time.Duration
 }
 
@@ -94,6 +106,7 @@ type Opts struct {
 	User, Pass string        // expected in CONNECT
 	Node       string        // expected node id
 	NoPong     bool          // stop after the EA's PING: no PONG, no SUB or hello expected
+	Beat       time.Duration // the EA's InpHeartbeatMs: Session.Beat
 }
 
 // Next reads one event. Protocol errors and a closed connection are errors.
@@ -163,7 +176,7 @@ func Greet(ctx context.Context, c *Conn, o Opts) (*Session, error) {
 	if o.MaxPayload == 0 {
 		o.MaxPayload = 1 << 20
 	}
-	s := &Session{C: c, MaxPayload: o.MaxPayload}
+	s := &Session{C: c, MaxPayload: o.MaxPayload, Beat: o.Beat}
 	c.SetMaxPayload(o.MaxPayload)
 	info := Info(o.MaxPayload, o.User != "")
 	if o.ShortInfo {
@@ -218,7 +231,7 @@ func (s *Session) Announce(ctx context.Context, node string) error {
 			s.RPCSid = e.Sid
 		case e.Kind == KindSub && e.Subject == SubjDiscover:
 			s.DiscSid = e.Sid
-		case e.Kind == KindPub && e.Subject == SubjHello:
+		case e.Kind == KindPub && e.Subject == HelloSubject(node):
 			if s.RPCSid == "" || s.DiscSid == "" {
 				return Contractf("hello published before both SUBs")
 			}
@@ -226,7 +239,7 @@ func (s *Session) Announce(ctx context.Context, node string) error {
 				return Contractf("hello is not JSON: %v (%q)", err, e.Data)
 			}
 			s.HelloSize = e.Size
-			if err := CheckHello(s.Hello, node, c.Transport); err != nil {
+			if err := CheckHello(s.Hello, node, c.Transport, s.Beat); err != nil {
 				return err
 			}
 		default:
@@ -237,13 +250,13 @@ func (s *Session) Announce(ctx context.Context, node string) error {
 	return nil
 }
 
-// Bye is the payload of gomql5.bye.
+// Bye is the payload of gomql5.bye.<node>.
 type Bye struct {
 	Node    string `json:"node"`
 	Session string `json:"session"`
 }
 
-// ParseBye decodes a gomql5.bye payload and checks that it names node and
+// ParseBye decodes a gomql5.bye.<node> payload and checks that it names node and
 // session and nothing else.
 func ParseBye(data []byte, node, session string) (Bye, error) {
 	var m map[string]any
@@ -259,15 +272,16 @@ func ParseBye(data []byte, node, session string) (Bye, error) {
 }
 
 // ByeConn plays a connection the EA opened only to say bye
-// (ByeOnFreshConnection): after the greeting it must publish gomql5.bye at
-// once, with no SUB and no hello first. The bye is returned undecoded.
-func ByeConn(ctx context.Context, s *Session) (Event, error) {
+// (ByeOnFreshConnection): after the greeting it must publish
+// gomql5.bye.<node> at once, with no SUB and no hello first. The bye is
+// returned undecoded.
+func ByeConn(ctx context.Context, s *Session, node string) (Event, error) {
 	s.C.SetAutoPong(true) // the EA flushes with a PING after the bye
 	e, err := s.Until(ctx, "the bye", func(e Event) bool { return e.Kind == KindSub || e.Kind == KindPub })
 	if err != nil {
 		return e, err
 	}
-	if e.Kind != KindPub || e.Subject != SubjBye || e.Reply != "" {
+	if e.Kind != KindPub || e.Subject != ByeSubject(node) || e.Reply != "" {
 		return e, Contractf("bye connection: %s before (or instead of) the bye", e)
 	}
 	return e, nil
@@ -294,8 +308,10 @@ func CheckConnect(m map[string]any, user, pass string) error {
 	return nil
 }
 
-// CheckHello checks a hello against the contract.
-func CheckHello(h Hello, node, transport string) error {
+// CheckHello checks a hello against the contract. beat is the EA's
+// InpHeartbeatMs, which the hello must carry as heartbeat_ms; with beat 0
+// any heartbeat_ms the EA accepts (at least 100) passes.
+func CheckHello(h Hello, node, transport string, beat time.Duration) error {
 	var bad []string
 	if h.Type != "hello" || h.Proto != 1 {
 		bad = append(bad, fmt.Sprintf("type %q proto %d", h.Type, h.Proto))
@@ -311,6 +327,14 @@ func CheckHello(h Hello, node, transport string) error {
 	}
 	if h.Token != nil {
 		bad = append(bad, "hello carries a token")
+	}
+	switch ms := h.HeartbeatMs; {
+	case ms == nil:
+		bad = append(bad, "no heartbeat_ms")
+	case beat > 0 && int64(*ms) != beat.Milliseconds():
+		bad = append(bad, fmt.Sprintf("heartbeat_ms %d (want %d, InpHeartbeatMs)", *ms, beat.Milliseconds()))
+	case *ms < 100:
+		bad = append(bad, fmt.Sprintf("heartbeat_ms %d is below 100", *ms))
 	}
 	if len(bad) > 0 {
 		return Contractf("hello: %s", strings.Join(bad, ", "))
@@ -374,14 +398,14 @@ func (s *Session) Quiet(ctx context.Context, n int) error {
 		if err != nil {
 			return err
 		}
-		if e.Subject != SubjHello {
+		if e.Subject != HelloSubject(s.Hello.Node) {
 			return Contractf("unexpected publish: %s", e)
 		}
 		var h Hello
 		if err := json.Unmarshal(e.Data, &h); err != nil {
 			return Contractf("heartbeat hello is not JSON: %v (%.200q)", err, e.Data)
 		}
-		if err := CheckHello(h, s.Hello.Node, s.C.Transport); err != nil {
+		if err := CheckHello(h, s.Hello.Node, s.C.Transport, s.Beat); err != nil {
 			return fmt.Errorf("heartbeat %w", err)
 		}
 		if h.Session != s.Hello.Session {
@@ -400,7 +424,7 @@ func (s *Session) Quiet(ctx context.Context, n int) error {
 // prevHello is the time of the hello before the last event in s.Seen.
 func (s *Session) prevHello() (time.Time, bool) {
 	for i := len(s.Seen) - 2; i >= 0; i-- {
-		if e := s.Seen[i]; e.Kind == KindPub && e.Subject == SubjHello {
+		if e := s.Seen[i]; e.Kind == KindPub && e.Subject == HelloSubject(s.Hello.Node) {
 			return e.At, true
 		}
 	}

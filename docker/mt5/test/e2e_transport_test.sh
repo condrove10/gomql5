@@ -32,9 +32,20 @@ mkdir -p "$tmp/bin"
 
 cat >"$tmp/bin/go" <<'FAKE'
 #!/bin/bash
-# go build -o OUT ./examples/basic -> a fake app at OUT; ./tools/e2eprobe -> a fake probe
+# go build -o OUT ./examples/basic -> a fake app at OUT; ./tools/e2eprobe -> a fake probe;
+# ./tools/natsusers -> a fake that records its arguments and writes "# fake users: NODES" to -o
 [ "$1" = build ] && [ "$2" = -o ] || exit 1
 echo "go $*" >>"$FAKE_DIR/calls"
+if [ "$4" = ./tools/natsusers ]; then
+cat >"$3" <<'USERS'
+#!/bin/bash
+echo "natsusers $*" >>"$FAKE_DIR/calls"
+[ "$1" = -nodes ] && [ "$3" = -o ] || exit 2
+echo "# fake users: $2" >"$4"
+USERS
+chmod +x "$3"
+exit 0
+fi
 if [ "$4" = ./tools/e2eprobe ]; then
 cat >"$3" <<'PROBE'
 #!/bin/bash
@@ -295,8 +306,9 @@ if expect_rc "$name" 0; then
   tcp_run=$(grep '^run name=t4stub-nats-tcp-mt5 ' <<<"$c")
   nats_ws=$(grep '^run name=t4stub-nats-ws-nats ' <<<"$c")
   app_ws=$(grep '^app -transport nats' <<<"$c" | head -1)
-  eap=$(grep -o 'NATS_EA_PASS=[^ ]*' <<<"$nats_ws")
+  eap=$(grep -o 'NATS_EA_PASS[A-Za-z0-9_]*=[^ ]*' <<<"$nats_ws" | tr '\n' ' ')
   gop=$(grep -o 'NATS_GO_PASS=[^ ]*' <<<"$nats_ws")
+  eapw=$(grep -o ' NATS_EA_PASS=[^ ]*' <<<"$ws_run" | sed 's/^ NATS_EA_PASS=//')
   created=$(grep -o '^network create [^ ]*' <<<"$c" | awk '{print $3}' | sort)
   removed=$(grep -o '^network rm [^ ]*' <<<"$c" | awk '{print $3}' | sort)
   started=$(grep -o '^run name=[^ ]*' <<<"$c" | sed 's/^run name=//' | sort)
@@ -308,8 +320,10 @@ if expect_rc "$name" 0; then
   elif ! has "$ws_run" "net=t4stub-nats-ws-net image=fake/mt5:t env: GOBRIDGE_TRANSPORT=nats NATS_HOST=t4stub-nats-ws-nats NATS_WS_PORT=8080 NATS_EA_PASS="; then bad "$name" "nats-ws terminal: $ws_run"
   elif ! has "$tcp_run" "net=t4stub-nats-tcp-net image=fake/mt5:t env: GOBRIDGE_TRANSPORT=nats NATS_HOST=t4stub-nats-tcp-nats NATS_WS_PORT=8081 NATS_EA_PASS="; then bad "$name" "nats-tcp terminal: $tcp_run"
   elif ! has "$nats_ws" "net=t4stub-nats-ws-net image=nats:2.15.3 " || ! has "$nats_ws" "args:-c /etc/nats/nats.conf"; then bad "$name" "nats server: $nats_ws"
-  elif [ "$eap" = NATS_EA_PASS= ] || [ "$gop" = NATS_GO_PASS= ] || [ "${eap#*=}" = "${gop#*=}" ]; then bad "$name" "passwords empty or equal: $eap $gop"
-  elif ! has "$ws_run" " $eap"; then bad "$name" "EA password differs from the server's"
+  elif ! grep -qx "vol name=t4stub-nats-ws-nats $root/docker/nats/nats.conf:/etc/nats/nats.conf:ro" <<<"$c" ||
+    ! grep -qx "vol name=t4stub-nats-ws-nats $root/docker/nats/users.conf:/etc/nats/users.conf:ro" <<<"$c"; then bad "$name" "nats server mounts: $(grep '^vol name=t4stub-nats-ws-nats' <<<"$c")"
+  elif [ -z "$eapw" ] || [ "$gop" = NATS_GO_PASS= ] || [ "$eapw" = "${gop#*=}" ]; then bad "$name" "passwords empty or equal: EA [$eapw] $gop"
+  elif [ "$eap" != "NATS_EA_PASS_default=$eapw " ]; then bad "$name" "server's EA passwords [$eap], want only NATS_EA_PASS_default, the EA's [$eapw]"
   elif ! has "$app_ws" "-transport nats -nats-url nats://127.0.0.1:49222 -ticks 1 NATS_GO_USER=go $gop "; then bad "$name" "app: $app_ws"
   elif [ "$created" != "$removed" ] || [ "$(wc -l <<<"$created")" != 2 ]; then bad "$name" "networks created [$created] removed [$removed]"
   elif [ "$started" != "$rmd" ]; then bad "$name" "containers started [$started] removed [$rmd]"
@@ -497,7 +511,12 @@ lf="file name=t4stub-nats-tcp-mt5 MQL5/Files/gobridge-e2e-login.txt"
 if expect_rc "$name" 0; then
   if ! has "$pdirect" "-tick-wait 60s -checks large NATS_GO_USER="; then bad "$name" "direct probe: $pdirect"
   elif ! has "$OUTPUT" "[e2e] direct: --check clients, restart and node are for nats-*"; then bad "$name" "no note that direct skips them"
-  elif ! has "$pnats" "-tick-wait 60s -checks large,clients,restart,node -set-login docker exec -i t4stub-nats-tcp-mt5 sh -c 'f=\"\$MT5_DIR/MQL5/Files/gobridge-e2e-login.txt\"; "; then bad "$name" "nats probe: $pnats"
+  elif ! has "$pnats" "-tick-wait 60s -checks large,clients,restart,node -node-logins 424242,777001,0 -set-login docker exec -i t4stub-nats-tcp-mt5 sh -c 'f=\"\$MT5_DIR/MQL5/Files/gobridge-e2e-login.txt\"; "; then bad "$name" "nats probe: $pnats"
+  elif ! grep -qx "natsusers -nodes default 424242 777001 -o $tmp/out/users.conf" <<<"$c" || [ "$(cat "$tmp/out/users.conf")" != "# fake users: default 424242 777001" ]; then bad "$name" "users file: $(grep '^natsusers' <<<"$c")"
+  elif ! grep -qx "vol name=t4stub-nats-tcp-nats $tmp/out/users.conf:/etc/nats/users.conf:ro" <<<"$c"; then bad "$name" "nats server users mount: $(grep '^vol name=t4stub-nats-tcp-nats' <<<"$c")"
+  elif eapw=$(grep '^run name=t4stub-nats-tcp-mt5 ' <<<"$c" | grep -o ' NATS_EA_PASS=[^ ]*' | sed 's/^ NATS_EA_PASS=//') && [ -z "$eapw" ] ||
+    [ "$(grep '^run name=t4stub-nats-tcp-nats ' <<<"$c" | grep -o 'NATS_EA_PASS[A-Za-z0-9_]*=[^ ]*' | tr '\n' ' ')" != "NATS_EA_PASS_default=$eapw NATS_EA_PASS_424242=$eapw NATS_EA_PASS_777001=$eapw " ]; then
+    bad "$name" "server's EA passwords: $(grep '^run name=t4stub-nats-tcp-nats ' <<<"$c")"
   elif [ "$(grep -c '^exec -i t4stub-nats-tcp-mt5$' <<<"$c")" != 2 ]; then bad "$name" "want 2 set-login execs: $(grep '^exec' <<<"$c")"
   elif [ "$(grep '^file ' <<<"$c" | tr '\n' '|')" != "$lf=424242|$lf=0|" ]; then bad "$name" "login file: $(grep '^file ' <<<"$c")"
   elif ! grep -qx "vol name=t4stub-nats-tcp-mt5 $tmp/out/node-mql5:/opt/gobridge/mql5:ro" <<<"$c"; then bad "$name" "nats terminal mount: $(grep '^vol' <<<"$c")"
@@ -517,7 +536,7 @@ e2e -- --transport nats-ws --check clients,restart --id t4stub
 c=$(calls)
 if expect_rc "$name" 0; then
   if ! has "$(grep '^probe' <<<"$c")" "-checks clients,restart NATS_GO_USER=go"; then bad "$name" "probe: $(grep '^probe' <<<"$c")"
-  elif grep -q -- '-set-login\|^exec -i' <<<"$c"; then bad "$name" "set-login without node"
+  elif grep -q -- '-set-login\|-node-logins\|^exec -i\|^natsusers\|^go build -o [^ ]* ./tools/natsusers' <<<"$c"; then bad "$name" "set-login or node users without node"
   elif grep -q '^vol name=t4stub-nats-ws-mt5 ' <<<"$c" || [ -e "$tmp/out/node-mql5" ]; then bad "$name" "node tree without node"
   else ok "$name"; fi
 fi

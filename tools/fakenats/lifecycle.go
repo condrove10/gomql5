@@ -27,7 +27,7 @@ const byeLate = 5 * time.Second
 func (r *runner) greet(ctx context.Context, c *natsfake.Conn, noPong bool) (*natsfake.Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.step)
 	defer cancel()
-	s, err := natsfake.Greet(ctx, c, natsfake.Opts{User: r.cfg.user, Pass: r.cfg.pass, Node: r.cfg.node, NoPong: noPong})
+	s, err := natsfake.Greet(ctx, c, natsfake.Opts{User: r.cfg.user, Pass: r.cfg.pass, Node: r.cfg.node, NoPong: noPong, Beat: r.cfg.heartbeat})
 	r.record(s)
 	if err != nil {
 		return s, fmt.Errorf("connection %d (%s): %w", c.ID, c.Transport, err)
@@ -79,7 +79,7 @@ func waitAck(ctx context.Context, acks <-chan ack) error {
 }
 
 // byeConn serves a connection the EA opened only to say bye: greeting,
-// then gomql5.bye for session and nothing else, then the close.
+// then gomql5.bye.<node> for session and nothing else, then the close.
 func (r *runner) byeConn(ctx context.Context, c *natsfake.Conn, session string) error {
 	s, err := r.greet(ctx, c, false)
 	if err != nil {
@@ -90,7 +90,7 @@ func (r *runner) byeConn(ctx context.Context, c *natsfake.Conn, session string) 
 	}
 	sctx, cancel := context.WithTimeout(ctx, r.cfg.step)
 	defer cancel()
-	e, err := natsfake.ByeConn(sctx, s)
+	e, err := natsfake.ByeConn(sctx, s, r.cfg.node)
 	if err != nil {
 		return fmt.Errorf("bye connection %d: %w", c.ID, err)
 	}
@@ -138,14 +138,14 @@ func scenarioI(ctx context.Context, r *runner) error {
 		if err != nil {
 			return fmt.Errorf("discover %d: no hello within %s of gomql5.discover (the next heartbeat is %s away): %w", k, within, r.cfg.heartbeat, err)
 		}
-		if e.Subject != natsfake.SubjHello {
+		if e.Subject != natsfake.HelloSubject(r.cfg.node) {
 			return natsfake.Contractf("discover %d: unexpected publish %s", k, e)
 		}
 		var h natsfake.Hello
 		if err := json.Unmarshal(e.Data, &h); err != nil {
 			return natsfake.Contractf("discover %d: hello is not JSON: %v", k, err)
 		}
-		if err := natsfake.CheckHello(h, r.cfg.node, c.Transport); err != nil {
+		if err := natsfake.CheckHello(h, r.cfg.node, c.Transport, s.Beat); err != nil {
 			return fmt.Errorf("discover %d: %w", k, err)
 		}
 		if h.Session != s.Hello.Session {
@@ -213,7 +213,7 @@ func (r *runner) discoverClears(ctx context.Context, s *natsfake.Session) error 
 	if isTick(e) {
 		return natsfake.Contractf("a %s tick right after gomql5.discover, before its hello: the EA streams a subscription made before the discover (it must clear them first, docs/protocol.md)", r.cfg.symbol)
 	}
-	if e.Subject != natsfake.SubjHello {
+	if e.Subject != natsfake.HelloSubject(r.cfg.node) {
 		return natsfake.Contractf("subscriptions: unexpected publish after gomql5.discover: %s", e)
 	}
 	if err := r.quiet(ctx, s, 1); err != nil {
@@ -426,7 +426,7 @@ func scenarioK(ctx context.Context, r *runner) error {
 		case e.Kind == natsfake.KindPing:
 			pings = append(pings, e.At)
 			r.notef("client PING %d at +%s", len(pings), e.At.Sub(from).Round(100*time.Millisecond))
-		case e.Kind == natsfake.KindPub && e.Subject != natsfake.SubjHello:
+		case e.Kind == natsfake.KindPub && e.Subject != natsfake.HelloSubject(r.cfg.node):
 			c.Close()
 			return natsfake.Contractf("unexpected publish %s", e)
 		}
@@ -478,7 +478,9 @@ func scenarioY(ctx context.Context, r *runner) error {
 	node := r.cfg.node
 	wctx, cancel := context.WithTimeout(ctx, r.cfg.triggerWait)
 	defer cancel()
-	isPub := func(e natsfake.Event) bool { return e.Kind == natsfake.KindPub && e.Subject != natsfake.SubjHello }
+	isPub := func(e natsfake.Event) bool {
+		return e.Kind == natsfake.KindPub && e.Subject != natsfake.HelloSubject(node)
+	}
 
 	// y1
 	c, err := r.accept(ctx, natsfake.TransportWS)
@@ -497,7 +499,7 @@ func scenarioY(ctx context.Context, r *runner) error {
 	if err != nil {
 		return fmt.Errorf("y1: %w%s", err, r.byeElsewhere(ctx, s1))
 	}
-	if e.Subject != natsfake.SubjBye {
+	if e.Subject != natsfake.ByeSubject(node) {
 		return natsfake.Contractf("y1: unexpected publish %s", e)
 	}
 	if _, err := natsfake.ParseBye(e.Data, node, s1); err != nil {
@@ -551,7 +553,7 @@ func scenarioY(ctx context.Context, r *runner) error {
 		return fmt.Errorf("y2: %w", err)
 	}
 	c.Reset() // the socket dies right after the bye; the flush gets no PONG
-	if e.Subject != natsfake.SubjBye {
+	if e.Subject != natsfake.ByeSubject(node) {
 		return natsfake.Contractf("y2: unexpected publish %s", e)
 	}
 	if _, err := natsfake.ParseBye(e.Data, node, s2); err != nil {
@@ -618,7 +620,7 @@ func scenarioY(ctx context.Context, r *runner) error {
 			}
 			if hs.Name() == r.byeName() {
 				detail := ""
-				if e, err := natsfake.ByeConn(wctx, hs); err == nil {
+				if e, err := natsfake.ByeConn(wctx, hs, r.cfg.node); err == nil {
 					detail = fmt.Sprintf(": %s", e.Data)
 				}
 				return fmt.Errorf("y3: bye connection %d although no session was announced since %s was lost%s", nc.ID, s3, detail)
@@ -679,12 +681,12 @@ func scenarioZ(ctx context.Context, r *runner) error {
 	wctx, cancel := context.WithTimeout(ctx, r.cfg.triggerWait)
 	defer cancel()
 	e, err := s.Until(wctx, "the bye", func(e natsfake.Event) bool {
-		return e.Kind == natsfake.KindPub && e.Subject != natsfake.SubjHello
+		return e.Kind == natsfake.KindPub && e.Subject != natsfake.HelloSubject(r.cfg.node)
 	})
 	path := "own"
 	switch {
 	case err == nil:
-		if e.Subject != natsfake.SubjBye {
+		if e.Subject != natsfake.ByeSubject(r.cfg.node) {
 			return natsfake.Contractf("unexpected publish %s", e)
 		}
 		if _, err := natsfake.ParseBye(e.Data, r.cfg.node, sz); err != nil {
@@ -773,7 +775,8 @@ func scenarioN(ctx context.Context, r *runner) error {
 	return nil
 }
 
-// v: InpNode is not a single subject token ('a.b', '*', '>', 'a b'): OnInit
+// v: InpNode is not a single subject token ('a.b', '*', '>', 'a b') or is
+// reserved ('hello', 'bye'; docs/protocol.md "Node"): OnInit
 // refuses it, so the EA never connects. The log check (log-v) requires the
 // refusal line, which also shows that the EA did start.
 func scenarioV(ctx context.Context, r *runner) error {
@@ -795,7 +798,7 @@ func scenarioV(ctx context.Context, r *runner) error {
 			}
 			cancel()
 		}
-		return fmt.Errorf("the EA connected (%s, SUBs %s) although InpNode %q is not a single subject token",
+		return fmt.Errorf("the EA connected (%s, SUBs %s) although InpNode %q is invalid or reserved",
 			c.Transport, strings.Join(subs, " "), r.cfg.node)
 	case <-vctx.Done():
 	}

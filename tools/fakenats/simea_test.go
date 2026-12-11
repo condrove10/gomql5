@@ -41,6 +41,7 @@ type simEA struct {
 	onDiscover  discoverSubs  // what gomql5.discover does to the tick subscriptions
 	resendTick  bool          // fault: every subscribe_ticks sends the tick, new or not
 	rpcFirst    bool          // fault: an rpc already received right behind a discover is served before the discover
+	helloMs     int           // heartbeat_ms in the hello (InpHeartbeatMs); -1: key left out (fault)
 }
 
 type discoverSubs int
@@ -55,7 +56,7 @@ const (
 func goodEA(r *runner) *simEA {
 	return &simEA{node: r.cfg.node, user: r.cfg.user, pass: r.cfg.pass, heartbeat: r.cfg.heartbeat,
 		reconnect: func(int) time.Duration { return r.cfg.reconnect }, ping: r.cfg.ping,
-		maxPingsOut: eaMaxPingsOut, discover: true}
+		maxPingsOut: eaMaxPingsOut, discover: true, helloMs: int(r.cfg.heartbeat.Milliseconds())}
 }
 
 // simRunner is a testRunner with short EA clocks.
@@ -213,8 +214,12 @@ func (ea *simEA) conn(ctx context.Context, addr string) error {
 
 	session := newSession()
 	hello := func(s string) string {
-		h := fmt.Sprintf(`{"type":"hello","proto":1,"ea_version":"0.1.0","login":0,"node":%q,"session":%q,"transport":"nats-ws"}`, ea.node, s)
-		return fmt.Sprintf("PUB %s %d\r\n%s\r\n", natsfake.SubjHello, len(h), h)
+		ms := ""
+		if ea.helloMs >= 0 {
+			ms = `,"heartbeat_ms":` + strconv.Itoa(ea.helloMs)
+		}
+		h := fmt.Sprintf(`{"type":"hello","proto":1,"ea_version":"0.1.0","login":0,"node":%q,"session":%q,"transport":"nats-ws"%s}`, ea.node, s, ms)
+		return fmt.Sprintf("PUB %s %d\r\n%s\r\n", natsfake.HelloSubject(ea.node), len(h), h)
 	}
 	never := make(<-chan time.Time)
 	beat, pingTick := never, never
@@ -466,6 +471,15 @@ func TestHeartbeatSim(t *testing.T) {
 		t.Parallel()
 		simCase(t, "n", scenarioN, func(_ *runner, ea *simEA) { ea.beatSession = true },
 			"node 'default' did not stay put", "heartbeat hello names session")
+	})
+	t.Run("n hello without heartbeat_ms", func(t *testing.T) {
+		t.Parallel()
+		simCase(t, "n", scenarioN, func(_ *runner, ea *simEA) { ea.helloMs = -1 }, "hello: no heartbeat_ms")
+	})
+	t.Run("n heartbeat_ms not InpHeartbeatMs", func(t *testing.T) {
+		t.Parallel()
+		simCase(t, "n", scenarioN, func(r *runner, ea *simEA) { ea.helloMs = int(r.cfg.heartbeat.Milliseconds()) * 3 },
+			"hello: heartbeat_ms 600 (want 200, InpHeartbeatMs)")
 	})
 	t.Run("n heartbeat past Go's timeout", func(t *testing.T) {
 		t.Parallel()

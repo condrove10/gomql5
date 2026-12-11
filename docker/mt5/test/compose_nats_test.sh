@@ -4,9 +4,11 @@
 # daemon is needed):
 #   * the base file (direct transport) needs no NATS_* variable
 #   * the overlay refuses to start without NATS_EA_PASS or NATS_GO_PASS
-#   * the merged config runs nats:2.15.3 with docker/nats/nats.conf, points the
-#     EA at it (GOBRIDGE_TRANSPORT=nats, NATS_HOST=nats, passwords, WS port) and
-#     runs the app with -transport nats
+#   * the merged config runs nats:2.15.3 with docker/nats/nats.conf and its
+#     users.conf (one user per node: node "default"), points the EA at it
+#     (GOBRIDGE_TRANSPORT=nats, NATS_HOST=nats, node default, password, WS
+#     port; no NATS_EA_USER, so the EA logs in as ea-default) and runs the app
+#     with -transport nats
 #   * nats, mt5 and app share one network (the EA and the app reach "nats")
 #   * the EA's default WebSocket port is the one docker/nats/nats.conf opens
 #   * MT5_IMAGE / APP_IMAGE pick the images (scripts/e2e.sh --compose uses them)
@@ -66,11 +68,17 @@ n='c["services"]["nats"]'
 m='c["services"]["mt5"]["environment"]'
 a='c["services"]["app"]'
 check "nats service" "$(query "${n}[\"image\"]+' '+' '.join(${n}[\"command\"])" <<<"$out" 2>&1)" "nats:2.15.3 -c /etc/nats/nats.conf"
-check "nats.conf mounted read-only" "$(query "[(v['source'].endswith('/docker/nats/nats.conf'), v['target'], v.get('read_only')) for v in ${n}['volumes']]" <<<"$out" 2>&1)" \
-  "[(True, '/etc/nats/nats.conf', True)]"
-check "nats passwords" "$(query "${n}['environment']['NATS_EA_PASS']+' '+${n}['environment']['NATS_GO_PASS']" <<<"$out" 2>&1)" "e g"
-check "EA on nats" "$(query "' '.join(k+'='+${m}[k] for k in ['GOBRIDGE_TRANSPORT','NATS_HOST','NATS_WS_PORT','NATS_PORT','NATS_EA_USER','NATS_EA_PASS'])" <<<"$out" 2>&1)" \
-  "GOBRIDGE_TRANSPORT=nats NATS_HOST=nats NATS_WS_PORT=8080 NATS_PORT=4222 NATS_EA_USER=ea NATS_EA_PASS=e"
+check "nats.conf and users.conf mounted read-only" "$(query "[(v['source'][len('$root'):], v['target'], v.get('read_only')) for v in ${n}['volumes']]" <<<"$out" 2>&1)" \
+  "[('/docker/nats/nats.conf', '/etc/nats/nats.conf', True), ('/docker/nats/users.conf', '/etc/nats/users.conf', True)]"
+check "nats passwords (users.conf variables)" "$(query "' '.join(k+'='+v for k, v in sorted(${n}['environment'].items()))" <<<"$out" 2>&1)" \
+  "NATS_EA_PASS_default=e NATS_GO_PASS=g"
+# The node the shipped users.conf has a user for, and the password variable it reads.
+# shellcheck disable=SC2016 # the $ is the literal of users.conf
+usersnode=$(sed -n 's/^  {user: ea-\([^,]*\), password: \$NATS_EA_PASS_\([^,]*\),.*/\1 \2/p' "$root/docker/nats/users.conf")
+check "users.conf has one EA user, node default" "$usersnode" "default default"
+check "EA on nats" "$(query "' '.join(k+'='+${m}[k] for k in ['GOBRIDGE_TRANSPORT','NATS_HOST','NATS_WS_PORT','NATS_PORT','GOBRIDGE_NODE','NATS_EA_PASS'])" <<<"$out" 2>&1)" \
+  "GOBRIDGE_TRANSPORT=nats NATS_HOST=nats NATS_WS_PORT=8080 NATS_PORT=4222 GOBRIDGE_NODE=default NATS_EA_PASS=e"
+check "EA user not set (the EA logs in as ea-<node>)" "$(query "'NATS_EA_USER' in ${m}" <<<"$out" 2>&1)" "False"
 check "app on nats" "$(query "' '.join(${a}['command'])+' '+${a}['environment']['NATS_GO_USER']+' '+${a}['environment']['NATS_GO_PASS']" <<<"$out" 2>&1)" \
   "-transport nats -nats-url nats://nats:4222 -symbol EURUSD -ticks 0 go g"
 check "one network for nats, mt5 and app" "$(query "[sorted(c['services'][s]['networks']) for s in ['nats','mt5','app']]" <<<"$out" 2>&1)" \
