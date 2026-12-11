@@ -40,4 +40,7 @@ check "unknown scenario" --only zz
 check "v mixed with a connecting scenario" --only v,a
 check "timeout not a number" --timeout 10m
 check "ws port not a number" --ws-port x
+check "heartbeat-ms not a number" --heartbeat-ms x
+check "heartbeat-ms in range for v" --only v --heartbeat-ms 2000
+check "heartbeat-ms out of range with a connecting scenario" --only a --heartbeat-ms 600001
 exit $fail

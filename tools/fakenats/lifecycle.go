@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -776,13 +777,22 @@ func scenarioN(ctx context.Context, r *runner) error {
 }
 
 // v: InpNode is not a single subject token ('a.b', '*', '>', 'a b') or is
-// reserved ('hello', 'bye'; docs/protocol.md "Node"): OnInit
-// refuses it, so the EA never connects. The log check (log-v) requires the
-// refusal line, which also shows that the EA did start.
+// reserved ('hello', 'bye'; docs/protocol.md "Node"), or (-v-heartbeat-ms)
+// InpHeartbeatMs is outside [100, 600000]: OnInit refuses it, so the EA never
+// connects. The log check (log-v) requires the refusal line, which also shows
+// that the EA did start.
 func scenarioV(ctx context.Context, r *runner) error {
-	r.fact("node", r.cfg.node)
+	if r.cfg.vHeartbeat != 0 {
+		r.fact("heartbeat_ms", strconv.Itoa(r.cfg.vHeartbeat))
+	} else {
+		r.fact("node", r.cfg.node)
+	}
 	vctx, cancel := context.WithTimeout(ctx, r.cfg.noneFor)
 	defer cancel()
+	bad := fmt.Sprintf("InpNode %q is invalid or reserved", r.cfg.node)
+	if r.cfg.vHeartbeat != 0 {
+		bad = fmt.Sprintf("InpHeartbeatMs %d is outside [%d, %d]", r.cfg.vHeartbeat, eaHeartbeatMin, eaHeartbeatMax)
+	}
 	select {
 	case c := <-r.srv.Conns():
 		r.track(c)
@@ -798,12 +808,12 @@ func scenarioV(ctx context.Context, r *runner) error {
 			}
 			cancel()
 		}
-		return fmt.Errorf("the EA connected (%s, SUBs %s) although InpNode %q is invalid or reserved",
-			c.Transport, strings.Join(subs, " "), r.cfg.node)
+		return fmt.Errorf("the EA connected (%s, SUBs %s) although %s",
+			c.Transport, strings.Join(subs, " "), bad)
 	case <-vctx.Done():
 	}
 	if n := r.srv.WSDials(); n > 0 {
-		return fmt.Errorf("the WebSocket port was dialled %d times although InpNode %q is invalid", n, r.cfg.node)
+		return fmt.Errorf("the WebSocket port was dialled %d times although %s", n, bad)
 	}
 	r.notef("no connection in %s", r.cfg.noneFor)
 	return nil

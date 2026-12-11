@@ -1247,6 +1247,11 @@ bool NatsInit()
       PrintFormat("GoBridge: InpHeartbeatMs %d is below 100",InpHeartbeatMs);
       return false;
      }
+   if(InpHeartbeatMs>600000)
+     {
+      PrintFormat("GoBridge: InpHeartbeatMs %d is above 600000",InpHeartbeatMs);
+      return false;
+     }
    MathSrand((int)(GetMicrosecondCount()^(ulong)TimeLocal()));
    return true;
   }

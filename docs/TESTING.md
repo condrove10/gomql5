@@ -305,6 +305,7 @@ without rebuilding the image. The compile log is in the evidence
 scripts/fakenats-ea.sh [--only a,c] [--mql5 DIR] [--gap 30ms] [--keep]
 scripts/fakenats-ea.sh --ws-port 0 --node '' --only w,n
 scripts/fakenats-ea.sh --node 'a.b' --only v      # also '*', '>', 'a b'
+scripts/fakenats-ea.sh --only v --heartbeat-ms 600001   # or below 100: InpHeartbeatMs refused
 ```
 
 `tools/fakenats` is a fake NATS server written for this test. It serves NATS

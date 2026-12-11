@@ -76,6 +76,7 @@ var (
 	reEvtDrop   = regexp.MustCompile(`GoBridge: tick event not sent: payload of (\d+) bytes exceeds the server's max_payload (\d+)`)
 	reBye       = regexp.MustCompile(`GoBridge: bye (sent|not confirmed)( on a new connection)? \(node '([^']*)', session ([0-9a-f]{32})\)`)
 	reBadNode   = regexp.MustCompile(`GoBridge: InpNode '(.*)' is (?:not a single subject token|reserved)`)
+	reBadBeat   = regexp.MustCompile(`GoBridge: InpHeartbeatMs (-?\d+) is (?:below 100|above 600000)`)
 )
 
 // Substrings of EA lines; TestEAStrings pins each to mql5/.
@@ -415,20 +416,31 @@ func init() {
 		}
 		return fmt.Sprintf("%d connections as node 'default', no node change", n), nil
 	}
-	// v: the refusal names the value; the EA never started connecting.
+	// v: the refusal names the value; the EA never started connecting. The
+	// refused input is InpNode, or InpHeartbeatMs when the run gave
+	// -v-heartbeat-ms.
 	logChecks["v"] = func(res result, in []logLine, _ checkCfg) (string, error) {
-		node := res.Facts["node"]
+		var what, value, want string
+		var re *regexp.Regexp
+		if beat, ok := res.Facts["heartbeat_ms"]; ok {
+			what, value, re = "InpHeartbeatMs "+beat, beat, reBadBeat
+			want = fmt.Sprintf(`no "InpHeartbeatMs %s is below 100" or "... is above 600000" line`, beat)
+		} else {
+			value = res.Facts["node"]
+			what, re = fmt.Sprintf("InpNode %q", value), reBadNode
+			want = fmt.Sprintf(`no "InpNode '%s' is not a single subject token" or "... is reserved" line`, value)
+		}
 		var refused logLine
 		for _, l := range in {
-			if sm := reBadNode.FindStringSubmatch(l.Msg); sm != nil && sm[1] == node {
+			if sm := re.FindStringSubmatch(l.Msg); sm != nil && sm[1] == value {
 				refused = l
 			}
 			if strings.Contains(l.Msg, msgInit) || reConnected.MatchString(l.Msg) {
-				return "", fmt.Errorf("InpNode %q was accepted: %s", node, l)
+				return "", fmt.Errorf("%s was accepted: %s", what, l)
 			}
 		}
 		if refused.At.IsZero() {
-			return "", fmt.Errorf("no \"InpNode '%s' is not a single subject token\" or \"... is reserved\" line (did the EA start?)", node)
+			return "", fmt.Errorf("%s (did the EA start?)", want)
 		}
 		return "refusal logged: " + refused.Msg, nil
 	}

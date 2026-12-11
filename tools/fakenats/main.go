@@ -29,7 +29,8 @@
 //	w  InpNatsWsPort=0: TCP only, the WebSocket port is never dialled
 //	n  empty InpNode and no login: node "default", and it stays put
 //	v  invalid or reserved InpNode: refused at init, the EA never connects
-//	   (no setup)
+//	   (no setup); with -v-heartbeat-ms, an out-of-range InpHeartbeatMs
+//	   instead (the node stays valid)
 //
 // y and z need the runner script to act on the terminal: the server prints
 // "fakenats: TRIGGER <action> <n>" and the script answers by writing
@@ -77,6 +78,10 @@ const (
 	// them; the -reconnect and -heartbeat defaults are these values).
 	eaReconnect = 2 * time.Second
 	eaHeartbeat = 2 * time.Second
+	// GoBridge.mq5 NatsInit refuses InpHeartbeatMs outside this range
+	// (TestEAHeartbeatRange pins them to mql5/).
+	eaHeartbeatMin = 100
+	eaHeartbeatMax = 600000
 	// A trickled step may use this share of the EA deadline that bounds it.
 	trickleBudget = 0.6
 )
@@ -122,6 +127,7 @@ type config struct {
 	ping          time.Duration // the EA's NATS_PING_MS (eaPing; tests shorten it)
 	triggerWait   time.Duration // deadline for the runner script to act on a trigger
 	noneFor       time.Duration // v: how long no connection must arrive
+	vHeartbeat    int           // v: the out-of-range InpHeartbeatMs given to the terminal (0: none)
 	symbol        string        // i, j: a symbol with a quote
 }
 
@@ -288,6 +294,7 @@ func run(args []string, stdout io.Writer) int {
 	fs.DurationVar(&cfg.heartbeat, "heartbeat", eaHeartbeat, "the EA's InpHeartbeatMs")
 	fs.DurationVar(&cfg.triggerWait, "trigger-wait", 4*time.Minute, "deadline for the runner script to act on a trigger (y, z)")
 	fs.DurationVar(&cfg.noneFor, "none-for", 3*time.Minute, "v: how long no connection from the EA must arrive")
+	fs.IntVar(&cfg.vHeartbeat, "v-heartbeat-ms", 0, "v alone: GOBRIDGE_HEARTBEAT_MS for the terminal, outside [100, 600000] (the EA refuses it at init; 0: v tests the node)")
 	fs.StringVar(&cfg.symbol, "symbol", "EURUSD", "i, j: a symbol whose quote the terminal has (i: one that stands still, no account)")
 	check := fs.Bool("check", false, "only validate the flags: exit 0, or 2 on bad usage, without listening")
 	if err := fs.Parse(args); err != nil {
@@ -306,6 +313,16 @@ func run(args []string, stdout io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fakenats:", err)
 		return 2
+	}
+	if cfg.vHeartbeat != 0 {
+		switch {
+		case cfg.vHeartbeat >= eaHeartbeatMin && cfg.vHeartbeat <= eaHeartbeatMax:
+			fmt.Fprintf(os.Stderr, "fakenats: -v-heartbeat-ms %d is in [%d, %d]: the EA would connect\n", cfg.vHeartbeat, eaHeartbeatMin, eaHeartbeatMax)
+			return 2
+		case ids(todo) != "v":
+			fmt.Fprintln(os.Stderr, "fakenats: -v-heartbeat-ms is for scenario v alone (-only v)")
+			return 2
+		}
 	}
 	if *check {
 		return 0

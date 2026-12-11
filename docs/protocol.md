@@ -170,8 +170,9 @@ Lifecycle, as seen from Go:
   first hello: `natsbridge.Config.HeartbeatTimeout` when it is set (negative
   disables it), else 3 × `heartbeat_ms` (2000 → 6 s), else
   `DefaultHeartbeatTimeout` (6 s). A `heartbeat_ms` outside
-  [100, 600000] (`MinHeartbeatMs`, `MaxHeartbeatMs`; the EA refuses an
-  `InpHeartbeatMs` below 100) falls back to the 6 s default with a logged
+  [100, 600000] (`MinHeartbeatMs`, `MaxHeartbeatMs`; the EA refuses both ends
+  at init: an `InpHeartbeatMs` below 100 or above 600000, so a GoBridge.mq5
+  hello is always in range) falls back to the 6 s default with a logged
   warning, `0` included; a hello without the key (an EA older than
   `heartbeat_ms`) or with `null` gets the default silently. A
   `heartbeat_ms` that is not a JSON integer makes the hello undecodable,

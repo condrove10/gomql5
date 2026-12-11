@@ -160,6 +160,19 @@ func TestEAStrings(t *testing.T) {
 	lit(fNodeChange)
 	contains("node change", render(fNodeChange, "default", "1"), msgNodeChange)
 
+	// log-v with -v-heartbeat-ms: the refusal names the value. The EA's
+	// bounds themselves are pinned by TestEAHeartbeatRange.
+	const fBeatLow = "GoBridge: InpHeartbeatMs %d is below 100"
+	const fBeatHigh = "GoBridge: InpHeartbeatMs %d is above 600000"
+	lit(fBeatLow)
+	lit(fBeatHigh)
+	if sm := reBadBeat.FindStringSubmatch(render(fBeatHigh, "600001")); sm == nil || sm[1] != "600001" {
+		t.Errorf("heartbeat above: submatches %q", sm)
+	}
+	if sm := reBadBeat.FindStringSubmatch(render(fBeatLow, "-5")); sm == nil || sm[1] != "-5" {
+		t.Errorf("heartbeat below: submatches %q", sm)
+	}
+
 	// log-all: every protocol complaint checklog treats as an EA bug is a
 	// message the EA can print.
 	alts := strings.Split(reParseBug.String(), "|")
@@ -173,6 +186,28 @@ func TestEAStrings(t *testing.T) {
 		}
 		if !strings.Contains(src, a) {
 			t.Errorf("reParseBug alternative %q is not in the EA source", a)
+		}
+	}
+}
+
+// The InpHeartbeatMs range scenario v probes with -v-heartbeat-ms is the
+// EA's: NatsInit refuses a value below eaHeartbeatMin or above eaHeartbeatMax.
+func TestEAHeartbeatRange(t *testing.T) {
+	src := eaSource(t)
+	for _, c := range []struct {
+		re   string
+		want int
+	}{
+		{`if\(InpHeartbeatMs<(\d+)\)`, eaHeartbeatMin},
+		{`if\(InpHeartbeatMs>(\d+)\)`, eaHeartbeatMax},
+	} {
+		sm := regexp.MustCompile(c.re).FindStringSubmatch(src)
+		if sm == nil {
+			t.Errorf("%s: not in the EA source", c.re)
+			continue
+		}
+		if got, _ := strconv.Atoi(sm[1]); got != c.want {
+			t.Errorf("%s: the EA refuses at %s, fakenats assumes %d", c.re, sm[0], c.want)
 		}
 	}
 }

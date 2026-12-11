@@ -77,9 +77,10 @@ func EventSubject(node, event string) string { return "gomql5." + node + ".evt."
 const DefaultHeartbeatTimeout = 6 * time.Second
 
 // The range of a usable hello heartbeat_ms. GoBridge.mq5 refuses an
-// InpHeartbeatMs below MinHeartbeatMs. Above MaxHeartbeatMs (10 min) a dead
-// EA would hold its node for over half an hour; such a value, like a
-// negative one, is taken as a fault: the Server logs it and uses
+// InpHeartbeatMs outside [MinHeartbeatMs, MaxHeartbeatMs] at init (the
+// range is pinned by TestEAHeartbeatBoundsMatchGo). Above MaxHeartbeatMs
+// (10 min) a dead EA would hold its node for over half an hour; such a value,
+// like a negative one, is taken as a fault: the Server logs it and uses
 // DefaultHeartbeatTimeout.
 const (
 	MinHeartbeatMs = 100

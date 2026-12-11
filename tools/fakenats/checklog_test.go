@@ -196,6 +196,7 @@ func TestCheckLogLifecycle(t *testing.T) {
 	z := withFacts(span("z", 0, 30), "z_session", sessC, "z_path", "new")
 	v := withFacts(span("v", 0, 180), "node", "a.b")
 	vReserved := withFacts(span("v", 0, 180), "node", "hello")
+	vBeat := withFacts(span("v", 0, 180), "heartbeat_ms", "600001")
 	n := span("n", 0, 20)
 	nodeLine := func(node string) string {
 		return "GoBridge: connected to NATS 172.30.0.2 via nats-tcp as node '" + node + "' (session " + sessA + ", max_payload 1048576)"
@@ -234,6 +235,9 @@ func TestCheckLogLifecycle(t *testing.T) {
 		{"n other node", []result{n}, []string{"+1 " + nodeLine("0")}, 1, "FAIL log-n"},
 		{"n changes", []result{n}, []string{"+1 " + nodeLine("default"), "+5 GoBridge: node id changes from 'default' to '1'; reconnecting"}, 1, "FAIL log-n: node changed"},
 		{"v ok", []result{v}, []string{"+3 GoBridge: InpNode 'a.b' is not a single subject token (letters, digits, '-', '_')"}, 0, "ok   log-v"},
+		{"v beat ok", []result{vBeat}, []string{"+3 GoBridge: InpHeartbeatMs 600001 is above 600000"}, 0, "ok   log-v"},
+		{"v beat accepted", []result{vBeat}, []string{"+3 " + initLine}, 1, "FAIL log-v: InpHeartbeatMs 600001 was accepted"},
+		{"v beat other value", []result{vBeat}, []string{"+3 GoBridge: InpHeartbeatMs 99 is below 100"}, 1, "FAIL log-v: no \"InpHeartbeatMs 600001 is below 100\""},
 		{"v accepted", []result{v}, []string{"+3 " + initLine}, 1, "FAIL log-v: InpNode \"a.b\" was accepted"},
 		{"v no refusal", []result{v}, []string{"+3 GoBridge: something else"}, 1, "FAIL log-v: no \"InpNode 'a.b'"},
 		{"v reserved", []result{vReserved}, []string{"+3 GoBridge: InpNode 'hello' is reserved (hello and bye are subject names)"}, 0, "ok   log-v"},

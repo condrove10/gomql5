@@ -277,6 +277,11 @@ func TestRunCheck(t *testing.T) {
 		{[]string{"-only", "zz"}, 2},
 		{[]string{"-only", "v,a"}, 2},
 		{[]string{"-first", "xs"}, 2},
+		{[]string{"-only", "v", "-v-heartbeat-ms", "600001"}, 0},
+		{[]string{"-only", "v", "-v-heartbeat-ms", "99"}, 0},
+		{[]string{"-only", "v", "-v-heartbeat-ms", "2000"}, 2},
+		{[]string{"-only", "a", "-v-heartbeat-ms", "600001"}, 2},
+		{[]string{"-v-heartbeat-ms", "600001"}, 2},
 		{[]string{"-only", "a,c", "-gap", "30ms", "-first", "600s"}, 0},
 	} {
 		var out bytes.Buffer

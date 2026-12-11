@@ -14,6 +14,10 @@
 #   --node VALUE     GOBRIDGE_NODE for the terminal (default t3). An empty value
 #                    leaves it unset, so the EA picks its own node ('default'
 #                    without a login; scenario n). An invalid one is for v.
+#   --heartbeat-ms N InpHeartbeatMs for the terminal (GOBRIDGE_HEARTBEAT_MS;
+#                    default 2000). Outside [100, 600000] it is for v alone: the
+#                    EA refuses it at init, and v then checks that refusal, not
+#                    the node (--only v --heartbeat-ms 600001).
 #   --mql5 DIR       EA sources, bind-mounted on /opt/gobridge/mql5 and compiled
 #                    by the container's MetaEditor at start (default: this
 #                    checkout's mql5/, so the image's own copy never matters).
@@ -46,7 +50,7 @@ cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 
 GAP="" ONLY="" MQL5="$ROOT/mql5" IMAGE=${E2E_IMAGE:-gomql5/mt5:local} BUILD=0 KEEP=0 TIMEOUT=600 OUT="" ID=""
-WS_PORT=8080 NODE=t3
+WS_PORT=8080 NODE=t3 HEARTBEAT_MS=""
 while [ $# -gt 0 ]; do
   case $1 in
     --only) ONLY=$2; shift ;;
@@ -59,6 +63,7 @@ while [ $# -gt 0 ]; do
     --gap) GAP=$2; shift ;;
     --ws-port) WS_PORT=$2; shift ;;
     --node) NODE=$2; shift ;;
+    --heartbeat-ms) HEARTBEAT_MS=$2; shift ;;
     --keep) KEEP=1 ;;
     -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "fakenats-ea: unknown option $1" >&2; exit 2 ;;
@@ -76,11 +81,14 @@ OUT=$(cd "$OUT" && pwd)
 NET=$ID-net FAKE=$ID-fake MT5=$ID-mt5
 [[ "$WS_PORT" =~ ^[0-9]+$ ]] || { echo "fakenats-ea: bad --ws-port '$WS_PORT'" >&2; exit 2; }
 [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || { echo "fakenats-ea: bad --timeout '$TIMEOUT'" >&2; exit 2; }
+[[ "$HEARTBEAT_MS" =~ ^(-?[0-9]+)?$ ]] || { echo "fakenats-ea: bad --heartbeat-ms '$HEARTBEAT_MS'" >&2; exit 2; }
 # The node the fake server expects: the EA's own choice when GOBRIDGE_NODE is
 # unset (no login in this container).
 FAKE_NODE=${NODE:-default}
 node_env=()
 [ -n "$NODE" ] && node_env=(-e "GOBRIDGE_NODE=$NODE")
+hb_env=()
+[ -n "$HEARTBEAT_MS" ] && hb_env=(-e "GOBRIDGE_HEARTBEAT_MS=$HEARTBEAT_MS")
 # A throwaway password: CONNECT must carry it, nothing else uses it.
 PASS=t3-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 
@@ -92,6 +100,7 @@ say() { echo "[fakenats-ea] $*"; }
 say "building tools/fakenats"
 CGO_ENABLED=0 go build -o "$OUT/fakenats" ./tools/fakenats || { say "FAIL: go build ./tools/fakenats"; exit 1; }
 FAKE_ARGS=(run -out /out -node "$FAKE_NODE" -user ea -first "${TIMEOUT}s" ${ONLY:+-only "$ONLY"} ${GAP:+-gap "$GAP"})
+[ -n "$HEARTBEAT_MS" ] && FAKE_ARGS+=(-v-heartbeat-ms "$HEARTBEAT_MS")
 rc=0
 "$OUT/fakenats" "${FAKE_ARGS[@]}" -check || rc=$?
 if [ $rc != 0 ]; then
@@ -132,7 +141,7 @@ FOLLOW=$!
 docker run -d --name "$MT5" --network "$NET" --shm-size 512m \
   -v "$MQL5:/opt/gobridge/mql5:ro" -v "$ROOT/docker/mt5/lib.sh:/usr/local/lib/gomql5/lib.sh:ro" \
   -e GOBRIDGE_TRANSPORT=nats -e NATS_HOST="$FAKE" -e NATS_WS_PORT="$WS_PORT" -e NATS_EA_USER=ea -e NATS_EA_PASS="$PASS" \
-  "${node_env[@]}" "$IMAGE" >/dev/null
+  "${node_env[@]}" "${hb_env[@]}" "$IMAGE" >/dev/null
 say "terminal $MT5 (EA sources $MQL5), fake server $FAKE, network $NET"
 
 # --- triggers ------------------------------------------------------------------
