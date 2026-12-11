@@ -180,7 +180,7 @@ func (e *modelEA) publishHello() error {
 	nc := e.nc
 	e.mu.Unlock()
 	b, _ := json.Marshal(h)
-	return nc.Publish(natsbridge.SubjectHello, b)
+	return nc.Publish(natsbridge.HelloSubject(h.Node), b)
 }
 
 // publishTick sends the unchanging quote. Called with e.mu held.
@@ -303,7 +303,7 @@ func (e *modelEA) setLogin(_ context.Context, login string) error {
 	}
 	if e.fault != mNoBye && e.fault != mOldHelloNoBye {
 		b, _ := json.Marshal(map[string]string{"node": node, "session": session})
-		if err := nc.Publish(natsbridge.SubjectBye, b); err != nil {
+		if err := nc.Publish(natsbridge.ByeSubject(node), b); err != nil {
 			return err
 		}
 		if err := nc.Flush(); err != nil {

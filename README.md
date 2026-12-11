@@ -88,7 +88,12 @@ docker compose -f docker-compose.yml -f docker-compose.nats.yml up --build
 The overlay adds a `nats` service (`nats:2.15.3`, `docker/nats/nats.conf`)
 and switches the EA (`GOBRIDGE_TRANSPORT=nats`) and the app
 (`-transport nats`) to it. The NATS passwords are needed only with the
-overlay, so a plain `docker compose up` does not ask for them.
+overlay, so a plain `docker compose up` does not ask for them. The server
+has one NATS user per node, limited to that node's subjects; the shipped
+`docker/nats/users.conf` has node `default`, so the overlay pins the EA's
+node to it. For other nodes, write a users file with
+`NATS_EA_NODES="a b" go run ./tools/natsusers -o <file>` (docs/protocol.md,
+"Auth").
 
 > **No account, no live data.** Without `MT5_*` the terminal shows only its
 > bundled history and cached quotes (`TerminalInfo.Connected == false`). The

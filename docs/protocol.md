@@ -108,7 +108,24 @@ framing and the routing change.
   `PING`/`PONG`, `SUB`, `PUB`, `MSG`, `+OK`, `-ERR`). The NATS host must be on
   the terminal's allow-list, like the Go host in direct mode.
 * **Auth.** NATS users replace the bridge token: the EA sends `user`/`pass`
-  in `CONNECT`. The server config limits each user to its subjects.
+  in `CONNECT`. The server has one user per node, limited to that node's
+  subjects, so a terminal cannot act for another node (nats-server 2.15.3
+  applies permission templates only to JWT users, so the users are listed
+  in the config, not templated):
+  * EA user `ea-<node>`: publish `gomql5.hello.<node>`, `gomql5.bye.<node>`,
+    `gomql5.<node>.evt.>`; subscribe `gomql5.<node>.rpc`, `gomql5.discover`;
+    one reply per request (`allow_responses`).
+  * Go user `go`: publish `gomql5.*.rpc`, `gomql5.discover`; subscribe
+    `gomql5.hello.*`, `gomql5.bye.*`, `gomql5.*.evt.>`, `_INBOX.>`.
+
+  With `InpNatsUser` empty and `InpNatsPass` set, the EA logs in as
+  `ea-<node>`, so a node id that follows the login changes the user with it.
+  `docker/nats/nats.conf` includes `users.conf`: the shipped one has node
+  `default`; `tools/natsusers` writes one for other nodes
+  (`NATS_EA_NODES`). It holds no password: user `ea-<node>` reads its
+  password from `NATS_EA_PASS_<node>` (`-` written as `_`), `go` from
+  `NATS_GO_PASS`. Because the server checks only the subject, Go drops (and
+  logs) a hello or bye whose `node` differs from the subject's last token.
 * **Node.** Each terminal has a node id, `InpNode`, or the account login
   when it is empty and the terminal is logged in, else `default`. It must be
   one subject token: letters, digits, `-` and `_`.
@@ -124,12 +141,12 @@ framing and the routing change.
 
 | Subject | Direction | Payload |
 |---|---|---|
-| `gomql5.hello` | EA → Go | The `hello` object without `token`, plus `node`, `session` (a new random value per EA connection) and `transport` (`nats-ws` or `nats-tcp`). Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
+| `gomql5.hello.<node>` | EA → Go | The `hello` object without `token`, plus `node` (the subject's node), `session` (a new random value per EA connection) and `transport` (`nats-ws` or `nats-tcp`). Sent on connect, every `InpHeartbeatMs` (default 2000) and in reply to `gomql5.discover` |
 | `gomql5.discover` | Go → EA | `{}`. Every EA answers by publishing its hello at once, so a restarted Go side finds running terminals |
 | `gomql5.<node>.rpc` | Go → EA | A request object, sent as a NATS request (with a reply subject) |
 | reply subject | EA → Go | The response object |
 | `gomql5.<node>.evt.<event>` | EA → Go | An event object, e.g. `gomql5.12345678.evt.tick` |
-| `gomql5.bye` | EA → Go | `{"node":…,"session":…}` on a clean EA shutdown |
+| `gomql5.bye.<node>` | EA → Go | `{"node":…,"session":…}` (the subject's node) on a clean EA shutdown |
 
 Lifecycle, as seen from Go:
 

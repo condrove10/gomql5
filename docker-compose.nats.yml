@@ -4,8 +4,13 @@
 #   docker compose -f docker-compose.yml -f docker-compose.nats.yml up --build
 #
 # Needs, besides GOBRIDGE_TOKEN (still required by docker-compose.yml, unused here):
-#   NATS_EA_PASS  password of NATS user "ea" (the EA)
+#   NATS_EA_PASS  password of NATS user "ea-default" (the EA, node "default")
 #   NATS_GO_PASS  password of NATS user "go" (the app)
+# nats.conf has one user per node, limited to that node's subjects
+# (docs/protocol.md, "Auth"); the shipped docker/nats/users.conf has node
+# "default", so the EA's node is pinned to it here. For another node, write a
+# users file with tools/natsusers and mount it as /etc/nats/users.conf in an
+# override file, with GOBRIDGE_NODE and NATS_EA_PASS_<node> to match.
 # Optional:
 #   NATS_WS_PORT  the EA's WebSocket port (default 8080, nats.conf's). Any other
 #                 port is closed on the nats service, so the EA falls back to
@@ -17,11 +22,12 @@ services:
     image: nats:2.15.3
     command: ["-c", "/etc/nats/nats.conf"]
     environment:
-      # nats.conf reads both as $NATS_EA_PASS / $NATS_GO_PASS.
-      NATS_EA_PASS: ${NATS_EA_PASS:?set NATS_EA_PASS in .env}
+      # users.conf reads them as $NATS_EA_PASS_default / $NATS_GO_PASS.
+      NATS_EA_PASS_default: ${NATS_EA_PASS:?set NATS_EA_PASS in .env}
       NATS_GO_PASS: ${NATS_GO_PASS:?set NATS_GO_PASS in .env}
     volumes:
       - ./docker/nats/nats.conf:/etc/nats/nats.conf:ro
+      - ./docker/nats/users.conf:/etc/nats/users.conf:ro
     networks: [bridge]
     restart: unless-stopped
 
@@ -31,7 +37,7 @@ services:
       NATS_HOST: nats # resolved to an IP by the entrypoint (the allow-list rejects single-label names)
       NATS_WS_PORT: ${NATS_WS_PORT:-8080}
       NATS_PORT: "4222"
-      NATS_EA_USER: ea
+      GOBRIDGE_NODE: default # the node docker/nats/users.conf has a user for; the EA logs in as ea-default
       NATS_EA_PASS: ${NATS_EA_PASS:?set NATS_EA_PASS in .env}
     depends_on: [nats]
 

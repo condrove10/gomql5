@@ -118,8 +118,8 @@ const (
 // natsbridge's TestEAWireMatchesContract parses them out of GoBridge.mq5 and
 // Nats.mqh and compares the three: EA source, these, natsbridge.
 const (
-	WireSubjectHello    = "gomql5.hello"    // GoBridge.mq5 SUBJ_HELLO
-	WireSubjectBye      = "gomql5.bye"      // GoBridge.mq5 SUBJ_BYE
+	WireSubjectHello    = "gomql5.hello"    // GoBridge.mq5 SUBJ_HELLO: prefix of WireHelloSubject
+	WireSubjectBye      = "gomql5.bye"      // GoBridge.mq5 SUBJ_BYE: prefix of WireByeSubject
 	WireSubjectDiscover = "gomql5.discover" // GoBridge.mq5 SUBJ_DISCOVER
 	WireTransportTCP    = "nats-tcp"        // Nats.mqh CTcpStream::Transport
 	WireTransportWS     = "nats-ws"         // Nats.mqh CWsStream::Transport
@@ -130,6 +130,26 @@ const (
 // WireByeKeys are the keys of GoBridge.mq5 ByeJson, in order.
 var WireByeKeys = []string{"node", "session"}
 
+// WireHelloSubject is the subject PublishHello publishes on: SUBJ_HELLO+"."+g_node.
+func WireHelloSubject(node string) string { return WireSubjectHello + "." + node }
+
+// WireByeSubject is the subject NatsShutdown and ByeOnFreshConnection
+// publish the bye on: SUBJ_BYE+"."+g_node.
+func WireByeSubject(node string) string { return WireSubjectBye + "." + node }
+
+// WireNatsUser is GoBridge.mq5 NatsUser: the user the EA logs in as. An
+// empty InpNatsUser with a password set means "ea-"+node (one NATS user per
+// node, docs/protocol.md "Auth"); with no password either, no user is sent.
+func WireNatsUser(user, pass, node string) string {
+	if user != "" {
+		return user
+	}
+	if pass != "" {
+		return "ea-" + node
+	}
+	return ""
+}
+
 // WireRPCSubject is the subject NatsOnReady subscribes first (sid 1).
 func WireRPCSubject(node string) string { return "gomql5." + node + ".rpc" }
 
@@ -137,7 +157,8 @@ func WireRPCSubject(node string) string { return "gomql5." + node + ".rpc" }
 func WireEventSubject(node, event string) string { return "gomql5." + node + ".evt." + event }
 
 // NewWire returns a wire-level fake EA for node that authenticates as
-// user/pass, with the same default hello and handlers as New.
+// user/pass, with the same default hello and handlers as New. An empty user
+// with a password logs in as "ea-"+node, as the EA does (WireNatsUser).
 func NewWire(node, user, pass string) *WireEA {
 	base := New("")
 	h := base.Hello
@@ -393,7 +414,8 @@ func (w *WireEA) notify() {
 	w.changed = make(chan struct{})
 }
 
-// PublishHello publishes the hello on gomql5.hello (PublishHello in the EA).
+// PublishHello publishes the hello on gomql5.hello.<node> (PublishHello in
+// the EA).
 func (w *WireEA) PublishHello() error {
 	h := w.Hello
 	// The keys and order of the EA's CJsonWriter calls.
@@ -407,7 +429,7 @@ func (w *WireEA) PublishHello() error {
 		`,"node":` + mqlQuote(h.Node) +
 		`,"session":` + mqlQuote(h.Session) +
 		`,"transport":` + mqlQuote(h.Transport) + "}"
-	return w.Publish(WireSubjectHello, "", []byte(b))
+	return w.Publish(WireHelloSubject(h.Node), "", []byte(b))
 }
 
 // SendEvent publishes an event object on gomql5.<node>.evt.<event> (NatsEvent).
@@ -454,7 +476,7 @@ func mqlValue(v any) ([]byte, error) {
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
-// Bye publishes {"node","session"} on gomql5.bye and waits for the server to
+// Bye publishes {"node","session"} on gomql5.bye.<node> and waits for the server to
 // have it (NatsShutdown: Publish, then Flush(1000)). It does not disconnect.
 func (w *WireEA) Bye() error {
 	vals := map[string]string{"node": w.Hello.Node, "session": w.Hello.Session}
@@ -466,7 +488,7 @@ func (w *WireEA) Bye() error {
 		b += mqlQuote(k) + ":" + mqlQuote(vals[k])
 	}
 	b += "}"
-	if err := w.Publish(WireSubjectBye, "", []byte(b)); err != nil {
+	if err := w.Publish(WireByeSubject(w.Hello.Node), "", []byte(b)); err != nil {
 		return err
 	}
 	return w.Flush(time.Second)
@@ -865,8 +887,8 @@ func (w *WireEA) parse(in []byte) ([]byte, error) {
 // connectLine is SendConnect's CONNECT object followed by PING, byte for byte.
 func (w *WireEA) connectLine() string {
 	c := `CONNECT {"verbose":false,"pedantic":false`
-	if w.User != "" {
-		c += `,"user":"` + natsJSONEsc(w.User) + `","pass":"` + natsJSONEsc(w.Pass) + `"`
+	if u := WireNatsUser(w.User, w.Pass, w.Hello.Node); u != "" {
+		c += `,"user":"` + natsJSONEsc(u) + `","pass":"` + natsJSONEsc(w.Pass) + `"`
 	}
 	c += `,"name":"` + natsJSONEsc(w.Name) + `","lang":"mql5","version":"` + natsJSONEsc(w.Version) + `"`
 	c += `,"protocol":1,"echo":false,"headers":false,"no_responders":false}` + "\r\nPING\r\n"

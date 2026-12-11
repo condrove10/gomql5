@@ -189,7 +189,7 @@ func TestWireEAMatchesMQL5Source(t *testing.T) {
 	}
 	hello := string(c.readData(t))
 	h, body, _ := strings.Cut(hello, "\r\n")
-	if h != "PUB gomql5.hello "+strconv.Itoa(len(body)-2) || !strings.HasSuffix(body, "}\r\n") ||
+	if h != "PUB gomql5.hello.n1 "+strconv.Itoa(len(body)-2) || !strings.HasSuffix(body, "}\r\n") ||
 		!strings.HasPrefix(body, `{"type":"hello","proto":1,"ea_version":"test","build":5000,"login":12345,"server":"Demo-Server","company":"Test Broker","node":"n1","session":"`) ||
 		!strings.Contains(body, `"transport":"nats-ws"}`) {
 		t.Fatalf("hello %q", hello)

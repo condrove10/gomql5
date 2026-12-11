@@ -23,7 +23,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,21 +200,17 @@ func (p *pausingProxy) Close() {
 	p.wg.Wait()
 }
 
-// shippedOpts loads docker/nats/nats.conf with fresh passwords for its "ea"
-// and "go" users, on random local ports, with logging off.
-func shippedOpts(t *testing.T) (opts *server.Options, eaPass, goPass string) {
+// shippedOpts loads docker/nats/nats.conf with users "go" and
+// natsbridge.EAUser(node) (testConf), on random local ports, with logging
+// off.
+func shippedOpts(t *testing.T) (opts *server.Options, eaPass, goPassword string) {
 	t.Helper()
-	eaPass, goPass = "ea-"+mt5test.NewSession(), "go-"+mt5test.NewSession()
-	t.Setenv("NATS_EA_PASS", eaPass)
-	t.Setenv("NATS_GO_PASS", goPass)
-	opts, err := server.ProcessConfigFile(filepath.Join("..", "..", "docker", "nats", "nats.conf"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	opts = testConf(t, node)
+	eaPass, goPassword = eaPassFor(node), goPass
 	opts.Host, opts.Port = "127.0.0.1", -1
 	opts.Websocket.Host, opts.Websocket.Port = "127.0.0.1", -1
 	opts.NoLog, opts.NoSigs = true, true
-	return opts, eaPass, goPass
+	return opts, eaPass, goPassword
 }
 
 // acceptWithin is acceptNoCleanup with a message that says what was expected.
@@ -596,7 +591,7 @@ func TestSlowConsumerShippedMaxPending(t *testing.T) {
 		big := json.RawMessage(`"` + strings.Repeat("x", 30<<20) + `"`)
 		ea := mt5test.NewNATS(node)
 		ea.Handlers["big"] = func(map[string]any) (any, *protocol.Error) { return big, nil }
-		if err := ea.Connect(ns.ClientURL(), nats.UserInfo("ea", eaPass)); err != nil {
+		if err := ea.Connect(ns.ClientURL(), nats.UserInfo(natsbridge.EAUser(node), eaPass)); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { ea.Close() })
@@ -683,7 +678,7 @@ func TestSlowConsumerShippedMaxPending(t *testing.T) {
 		eaClosed := make(chan struct{})
 		// Like GoBridge.mq5, the EA does not keep its session across
 		// connections: no reconnect on this connection.
-		if err := ea.Connect(px.URL(), nats.UserInfo("ea", eaPass), nats.NoReconnect(),
+		if err := ea.Connect(px.URL(), nats.UserInfo(natsbridge.EAUser(node), eaPass), nats.NoReconnect(),
 			nats.ClosedHandler(func(*nats.Conn) { close(eaClosed) })); err != nil {
 			t.Fatal(err)
 		}
@@ -713,7 +708,7 @@ func TestSlowConsumerShippedMaxPending(t *testing.T) {
 		var executed2 atomic.Int64 // pad requests of the old Terminal the new EA ran
 		ea2 := mt5test.NewNATS(node)
 		ea2.Handlers["pad"] = func(map[string]any) (any, *protocol.Error) { executed2.Add(1); return true, nil }
-		if err := ea2.Connect(ns.ClientURL(), nats.UserInfo("ea", eaPass)); err != nil {
+		if err := ea2.Connect(ns.ClientURL(), nats.UserInfo(natsbridge.EAUser(node), eaPass)); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { ea2.Close() })

@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -251,7 +250,7 @@ func waitHellos(t *testing.T, url, session string, n int, within time.Duration) 
 	}
 	defer nc.Close()
 	var seen atomic.Int64
-	if _, err := nc.Subscribe(natsbridge.SubjectHello, func(m *nats.Msg) {
+	if _, err := nc.Subscribe(natsbridge.HelloWildcard, func(m *nats.Msg) {
 		var h protocol.Hello
 		if json.Unmarshal(m.Data, &h) == nil && h.Session == session {
 			seen.Add(1)
@@ -827,11 +826,11 @@ func TestMalformedHelloIgnored(t *testing.T) {
 		{"wrong proto", hello(set("proto", protocol.Version+1))},
 	}
 	for _, c := range bad {
-		if err := raw.Publish(natsbridge.SubjectHello, c.b); err != nil {
+		if err := raw.Publish(natsbridge.HelloSubject(base.Node), c.b); err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 	}
-	if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, base)); err != nil {
+	if err := raw.Publish(natsbridge.HelloSubject(base.Node), helloBytes(t, base)); err != nil {
 		t.Fatal(err)
 	}
 	if err := raw.Flush(); err != nil {
@@ -846,7 +845,7 @@ func TestMalformedHelloIgnored(t *testing.T) {
 	// Still accepting: the next valid hello is the next Terminal.
 	next := base
 	next.Node, next.Session = "good2", mt5test.NewSession()
-	if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, next)); err != nil {
+	if err := raw.Publish(natsbridge.HelloSubject(next.Node), helloBytes(t, next)); err != nil {
 		t.Fatal(err)
 	}
 	term2 := accept(t, srv)
@@ -867,12 +866,12 @@ func TestMalformedHelloIgnored(t *testing.T) {
 		`{"session":"` + base.Session + `"}`,
 		`{"node":"","session":"` + base.Session + `"}`,
 	} {
-		if err := raw.Publish(natsbridge.SubjectBye, []byte(b)); err != nil {
+		if err := raw.Publish(natsbridge.ByeSubject(base.Node), []byte(b)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	bye, _ := json.Marshal(map[string]string{"node": next.Node, "session": next.Session})
-	if err := raw.Publish(natsbridge.SubjectBye, bye); err != nil {
+	if err := raw.Publish(natsbridge.ByeSubject(next.Node), bye); err != nil {
 		t.Fatal(err)
 	}
 	if err := raw.Flush(); err != nil {
@@ -880,6 +879,68 @@ func TestMalformedHelloIgnored(t *testing.T) {
 	}
 	waitDone(t, term2, 5*time.Second)
 	assertOpen(t, term)
+}
+
+// A hello or bye whose body names another node than its subject token is
+// dropped and logged: the NATS server checks only the subject against the
+// sender's user (one user per node), so the body cannot be trusted to name
+// the sender. On a server without permissions: a hello for node b on node
+// a's subject must not create (or replace) b's Terminal, and a bye for b's
+// live session on a's subject must not close it. The valid hello and bye
+// published after each forgery, on the same connection and subscription,
+// are the barriers: once they took effect the forgery was handled.
+func TestHelloByeSubjectNodeMismatchDropped(t *testing.T) {
+	logs := &logSink{}
+	url := runNATS(t, 0)
+	srv := newServer(t, url, natsbridge.Config{HeartbeatTimeout: -1, Config: mt5.Config{Logger: slog.New(logs)}})
+	b := mt5test.NewNATS("b")
+	connectEA(t, url, b)
+	bterm := accept(t, srv)
+
+	raw := dial(t, url)
+	forged := b.Hello
+	forged.Session = mt5test.NewSession() // would replace b's Terminal
+	if err := raw.Publish(natsbridge.HelloSubject("a"), helloBytes(t, forged)); err != nil {
+		t.Fatal(err)
+	}
+	unknown := mt5test.NewNATS("c").Hello // would be a new Terminal for c
+	if err := raw.Publish(natsbridge.HelloSubject("a"), helloBytes(t, unknown)); err != nil {
+		t.Fatal(err)
+	}
+	a := mt5test.NewNATS("a").Hello
+	if err := raw.Publish(natsbridge.HelloSubject("a"), helloBytes(t, a)); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	aterm := accept(t, srv)
+	if h := aterm.Hello(); h.Node != "a" || h.Session != a.Session {
+		t.Fatalf("accepted %+v, want node a: a hello whose body names another node than its subject became a Terminal", h)
+	}
+	if n := logs.count("hello for another node than its subject", "subject=gomql5.hello.a"); n != 2 {
+		t.Errorf("%d hello drops logged, want 2", n)
+	}
+
+	bye, _ := json.Marshal(map[string]string{"node": "b", "session": b.Hello.Session})
+	if err := raw.Publish(natsbridge.ByeSubject("a"), bye); err != nil {
+		t.Fatal(err)
+	}
+	abye, _ := json.Marshal(map[string]string{"node": "a", "session": a.Session})
+	if err := raw.Publish(natsbridge.ByeSubject("a"), abye); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, aterm, 5*time.Second)
+	assertOpen(t, bterm)
+	if _, err := bterm.Ping(context.Background()); err != nil {
+		t.Fatalf("node b after a bye for it on node a's subject: %v", err)
+	}
+	if n := logs.count("bye for another node than its subject", "node=b", "subject=gomql5.bye.a"); n != 1 {
+		t.Errorf("%d bye drops logged, want 1", n)
+	}
 }
 
 // A hello with an empty session is refused even for a node whose last
@@ -903,7 +964,7 @@ func TestEmptySessionHelloAfterByeIgnored(t *testing.T) {
 	empty.Session = ""
 	marker := mt5test.NewNATS("marker").Hello
 	for _, h := range []protocol.Hello{empty, marker} {
-		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, h)); err != nil {
+		if err := raw.Publish(natsbridge.HelloSubject(h.Node), helloBytes(t, h)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -929,7 +990,7 @@ func TestDuplicateSessionHelloNoNewTerminal(t *testing.T) {
 		t.Helper()
 		m := mt5test.NewNATS(name).Hello
 		raw := dial(t, url)
-		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, m)); err != nil {
+		if err := raw.Publish(natsbridge.HelloSubject(m.Node), helloBytes(t, m)); err != nil {
 			t.Fatal(err)
 		}
 		if err := raw.Flush(); err != nil {
@@ -941,15 +1002,16 @@ func TestDuplicateSessionHelloNoNewTerminal(t *testing.T) {
 	}
 	// replay publishes hello `copies` times on each of `conns` new connections
 	// at the same time and returns once every copy reached the server.
-	replay := func(t *testing.T, hello []byte, conns, copies int) {
+	replay := func(t *testing.T, h protocol.Hello, conns, copies int) {
 		t.Helper()
+		hello := helloBytes(t, h)
 		var wg sync.WaitGroup
 		errs := make(chan error, conns)
 		for range conns {
 			nc := dial(t, url)
 			wg.Go(func() {
 				for range copies {
-					if err := nc.Publish(natsbridge.SubjectHello, hello); err != nil {
+					if err := nc.Publish(natsbridge.HelloSubject(h.Node), hello); err != nil {
 						errs <- err
 						return
 					}
@@ -978,7 +1040,7 @@ func TestDuplicateSessionHelloNoNewTerminal(t *testing.T) {
 		if err := ea.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		replay(t, helloBytes(t, ea.Hello), 8, 50)
+		replay(t, ea.Hello, 8, 50)
 		marker(t, "marker1")
 		assertOpen(t, term)
 		if _, err := term.Ping(context.Background()); err != nil {
@@ -987,7 +1049,7 @@ func TestDuplicateSessionHelloNoNewTerminal(t *testing.T) {
 	})
 	t.Run("new session flooded before Accept", func(t *testing.T) {
 		h := mt5test.NewNATS("dup").Hello
-		replay(t, helloBytes(t, h), 8, 50)
+		replay(t, h, 8, 50)
 		term := accept(t, srv)
 		if got := term.Hello(); got.Node != "dup" || got.Session != h.Session {
 			t.Fatalf("accepted %+v, want node dup", got)
@@ -1094,7 +1156,7 @@ func TestDiscoverRacingHelloNoDuplicate(t *testing.T) {
 		}
 	}
 	m := mt5test.NewNATS("marker").Hello
-	if err := goNC.Publish(natsbridge.SubjectHello, helloBytes(t, m)); err != nil {
+	if err := goNC.Publish(natsbridge.HelloSubject(m.Node), helloBytes(t, m)); err != nil {
 		t.Fatal(err)
 	}
 	if h := accept(t, srv).Hello(); h.Node != "marker" {
@@ -1257,20 +1319,15 @@ func TestConcurrentCallsMixedTimeoutsNoCrossTalk(t *testing.T) {
 
 // ------------------------------------------------ permissions (nats.conf)
 
-// The shipped docker/nats/nats.conf, loaded into an embedded server with its
-// "ea" and "go" users: the whole NATS transport works within the
+// The shipped docker/nats/nats.conf, loaded into an embedded server with the
+// "go" user and one "ea-<node>" user per node (testConf, the users.conf
+// tools/natsusers writes): the whole NATS transport works within the
 // permissions, and each forbidden publish or subscribe is answered by the
 // server with -ERR, reported to the connection's error handler as
 // nats.ErrPermissionViolation, without closing the connection or the
 // Terminals on it.
 func TestPermissionsShippedConfig(t *testing.T) {
-	eaPass, goPass := "ea-"+mt5test.NewSession(), "go-"+mt5test.NewSession()
-	t.Setenv("NATS_EA_PASS", eaPass)
-	t.Setenv("NATS_GO_PASS", goPass)
-	opts, err := server.ProcessConfigFile(filepath.Join("..", "..", "docker", "nats", "nats.conf"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	opts := testConf(t, node, "n2", "n3")
 	if opts.MaxPayload != 32<<20 {
 		t.Fatalf("nats.conf max_payload = %d, want 32 MiB", opts.MaxPayload)
 	}
@@ -1316,7 +1373,7 @@ func TestPermissionsShippedConfig(t *testing.T) {
 	ea.Handlers[mt5.MethodSubscribeTicks] = okHandler
 	ea.Handlers["big"] = func(map[string]any) (any, *protocol.Error) { return big, nil }
 	eaEv := newConnEvents()
-	if err := ea.Connect(url, eaEv.options(nats.UserInfo("ea", eaPass))...); err != nil {
+	if err := ea.Connect(url, eaEv.options(nats.UserInfo(natsbridge.EAUser(node), eaPassFor(node)))...); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ea.Close() })
@@ -1365,7 +1422,7 @@ func TestPermissionsShippedConfig(t *testing.T) {
 
 	t.Run("EA forbidden publish and subscribe", func(t *testing.T) {
 		rawEv := newConnEvents()
-		rawEA, err := nats.Connect(url, rawEv.options(nats.UserInfo("ea", eaPass))...)
+		rawEA, err := nats.Connect(url, rawEv.options(nats.UserInfo(natsbridge.EAUser("n2"), eaPassFor("n2")))...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1380,10 +1437,10 @@ func TestPermissionsShippedConfig(t *testing.T) {
 		}
 		waitErr(t, rawEv.errs, 5*time.Second, violation("Publish", natsbridge.SubjectDiscover), "EA publish discover")
 		// An EA snooping other EAs' hellos and Go's replies.
-		if _, err := rawEA.Subscribe(natsbridge.SubjectHello, func(*nats.Msg) {}); err != nil {
+		if _, err := rawEA.Subscribe(natsbridge.HelloWildcard, func(*nats.Msg) {}); err != nil {
 			t.Fatal(err)
 		}
-		waitErr(t, rawEv.errs, 5*time.Second, violation("Subscription", natsbridge.SubjectHello), "EA subscribe hello")
+		waitErr(t, rawEv.errs, 5*time.Second, violation("Subscription", natsbridge.HelloWildcard), "EA subscribe hello")
 		if _, err := rawEA.Subscribe("_INBOX.>", func(*nats.Msg) {}); err != nil {
 			t.Fatal(err)
 		}
@@ -1391,7 +1448,7 @@ func TestPermissionsShippedConfig(t *testing.T) {
 
 		// The connection survives: its next allowed hello is accepted.
 		h := mt5test.NewNATS("n2").Hello
-		if err := rawEA.Publish(natsbridge.SubjectHello, helloBytes(t, h)); err != nil {
+		if err := rawEA.Publish(natsbridge.HelloSubject(h.Node), helloBytes(t, h)); err != nil {
 			t.Fatal(err)
 		}
 		if got := accept(t, srv).Hello(); got.Node != "n2" {
@@ -1405,32 +1462,32 @@ func TestPermissionsShippedConfig(t *testing.T) {
 		// subscription never sees it. Had it been allowed it would have
 		// reached goNC before the flush returned, ahead of the marker.
 		forged := mt5test.NewNATS("forged").Hello
-		if err := goNC.Publish(natsbridge.SubjectHello, helloBytes(t, forged)); err != nil {
+		if err := goNC.Publish(natsbridge.HelloSubject(forged.Node), helloBytes(t, forged)); err != nil {
 			t.Fatal(err)
 		}
 		if err := goNC.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		waitErr(t, goEv.errs, 5*time.Second, violation("Publish", natsbridge.SubjectHello), "Go publish hello")
+		waitErr(t, goEv.errs, 5*time.Second, violation("Publish", natsbridge.HelloSubject(forged.Node)), "Go publish hello")
 		// Go forging the EA's bye and events: also refused. Either would close
 		// or fake the live Terminal.
 		bye, _ := json.Marshal(map[string]string{"node": node, "session": ea.Hello.Session})
-		if err := goNC.Publish(natsbridge.SubjectBye, bye); err != nil {
+		if err := goNC.Publish(natsbridge.ByeSubject(node), bye); err != nil {
 			t.Fatal(err)
 		}
-		waitErr(t, goEv.errs, 5*time.Second, violation("Publish", natsbridge.SubjectBye), "Go publish bye")
+		waitErr(t, goEv.errs, 5*time.Second, violation("Publish", natsbridge.ByeSubject(node)), "Go publish bye")
 		evt := "gomql5." + node + ".evt.tick"
 		if err := goNC.Publish(evt, []byte(`{"type":"event","event":"tick","data":{"symbol":"EURUSD"}}`)); err != nil {
 			t.Fatal(err)
 		}
 		waitErr(t, goEv.errs, 5*time.Second, violation("Publish", evt), "Go publish event")
 		assertOpen(t, term)
-		rawEA, err := nats.Connect(url, nats.UserInfo("ea", eaPass))
+		rawEA, err := nats.Connect(url, nats.UserInfo(natsbridge.EAUser("n3"), eaPassFor("n3")))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer rawEA.Close()
-		if err := rawEA.Publish(natsbridge.SubjectHello, helloBytes(t, mt5test.NewNATS("n3").Hello)); err != nil {
+		if err := rawEA.Publish(natsbridge.HelloSubject("n3"), helloBytes(t, mt5test.NewNATS("n3").Hello)); err != nil {
 			t.Fatal(err)
 		}
 		if got := accept(t, srv).Hello(); got.Node != "n3" {
@@ -1479,7 +1536,7 @@ func TestPermissionsShippedConfig(t *testing.T) {
 }
 
 // A Go user whose subscriptions the NATS server refuses: NewServer fails when
-// it may not subscribe to gomql5.hello (instead of returning a Server whose
+// it may not subscribe to gomql5.hello.* (instead of returning a Server whose
 // Accept can only time out), and a node whose event subject is refused is
 // never offered by Accept (its Terminal would receive no events).
 func TestSubscribePermissionDenied(t *testing.T) {
@@ -1490,9 +1547,9 @@ func TestSubscribePermissionDenied(t *testing.T) {
 	opts := localOpts(-1)
 	opts.Users = []*server.User{
 		{Username: "ea", Password: "ea"},
-		{Username: "nohello", Password: "go", Permissions: perms(natsbridge.SubjectBye, "_INBOX.>", "gomql5.*.evt.>")},
-		{Username: "nobye", Password: "go", Permissions: perms(natsbridge.SubjectHello, "_INBOX.>", "gomql5.*.evt.>")},
-		{Username: "okevt", Password: "go", Permissions: perms(natsbridge.SubjectHello, natsbridge.SubjectBye, "_INBOX.>", "gomql5.ok.evt.>")},
+		{Username: "nohello", Password: "go", Permissions: perms(natsbridge.ByeWildcard, "_INBOX.>", "gomql5.*.evt.>")},
+		{Username: "nobye", Password: "go", Permissions: perms(natsbridge.HelloWildcard, "_INBOX.>", "gomql5.*.evt.>")},
+		{Username: "okevt", Password: "go", Permissions: perms(natsbridge.HelloWildcard, natsbridge.ByeWildcard, "_INBOX.>", "gomql5.ok.evt.>")},
 	}
 	ns := startNATS(t, opts)
 	t.Cleanup(func() { stopNATS(ns) })
@@ -1506,7 +1563,7 @@ func TestSubscribePermissionDenied(t *testing.T) {
 		return nc
 	}
 
-	for user, subj := range map[string]string{"nohello": natsbridge.SubjectHello, "nobye": natsbridge.SubjectBye} {
+	for user, subj := range map[string]string{"nohello": natsbridge.HelloWildcard, "nobye": natsbridge.ByeWildcard} {
 		srv, err := natsbridge.NewServer(conn(user, "go"), natsbridge.Config{})
 		if err == nil {
 			srv.Close()
@@ -1531,7 +1588,7 @@ func TestSubscribePermissionDenied(t *testing.T) {
 	// hellos are handled in order, so the allowed node must come first.
 	raw := conn("ea", "ea")
 	for _, n := range []string{"denied", "ok"} {
-		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, mt5test.NewNATS(n).Hello)); err != nil {
+		if err := raw.Publish(natsbridge.HelloSubject(n), helloBytes(t, mt5test.NewNATS(n).Hello)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1563,7 +1620,7 @@ func TestAcceptSkipsTerminalReplacedInQueue(t *testing.T) {
 	barrier := h1
 	barrier.Type = protocol.TypeResponse
 	for _, h := range []protocol.Hello{h1, h2, barrier} {
-		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, h)); err != nil {
+		if err := raw.Publish(natsbridge.HelloSubject(h.Node), helloBytes(t, h)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1586,7 +1643,7 @@ func TestSubscribePermissionGrantedAfterReload(t *testing.T) {
 	pub := &server.SubjectPermission{Allow: []string{natsbridge.SubjectDiscover, "gomql5.*.rpc"}}
 	goUser := func(evt string) *server.User {
 		return &server.User{Username: "go", Password: "go", Permissions: &server.Permissions{Publish: pub,
-			Subscribe: &server.SubjectPermission{Allow: []string{natsbridge.SubjectHello, natsbridge.SubjectBye, "_INBOX.>", evt}}}}
+			Subscribe: &server.SubjectPermission{Allow: []string{natsbridge.HelloWildcard, natsbridge.ByeWildcard, "_INBOX.>", evt}}}}
 	}
 	opts := localOpts(-1)
 	opts.Users = []*server.User{{Username: "ea", Password: "ea"}, goUser("gomql5.ok.evt.>")}
@@ -1610,7 +1667,7 @@ func TestSubscribePermissionGrantedAfterReload(t *testing.T) {
 	t.Cleanup(raw.Close)
 	pubHello := func(h protocol.Hello) {
 		t.Helper()
-		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, h)); err != nil {
+		if err := raw.Publish(natsbridge.HelloSubject(h.Node), helloBytes(t, h)); err != nil {
 			t.Fatal(err)
 		}
 		if err := raw.Flush(); err != nil {

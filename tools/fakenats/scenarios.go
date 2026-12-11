@@ -181,7 +181,7 @@ func scenarioG(ctx context.Context, r *runner) error {
 	defer cancel()
 	for len(ids) > 0 {
 		e, err := s.Until(sctx, fmt.Sprintf("replies on %d subjects", len(ids)), func(e natsfake.Event) bool {
-			return e.Kind == natsfake.KindPub && e.Subject != natsfake.SubjHello
+			return e.Kind == natsfake.KindPub && e.Subject != natsfake.HelloSubject(r.cfg.node)
 		})
 		if err != nil {
 			return err

@@ -193,6 +193,9 @@ run fails. In host mode the terminal and the server share the network
 `<id>-<transport>-net`, and the app reaches the server through a port
 published on `127.0.0.1`. With `--compose` the run adds
 `docker-compose.nats.yml`. The NATS passwords are random for every run.
+The server has one user per node (`docker/nats/users.conf`: node
+`default`); `--check node` writes a users file for the nodes it moves the
+EA through (`tools/natsusers`), all with the run's EA password.
 `--id` sets the prefix of every container, network and compose project
 (default `gomql5-e2e-<timestamp>`).
 
@@ -308,7 +311,7 @@ The fake server checks what reaches the wire:
 | i | `{}` on `gomql5.discover`, sent right after a heartbeat hello, 3 times | publish its hello (same session) within a quarter of `InpHeartbeatMs`, not at the next heartbeat |
 | j | a tick subscription after an INFO that lowers `max_payload` below the tick event (but above the replies) | drop the event and log it, never publish it, keep the connection (ping answered, heartbeat resumes) |
 | k | the server goes silent: it keeps reading but answers nothing, not even PONG, and never closes | send a PING every `NATS_PING_MS` (20 s), drop the connection when the 4th is due with 3 unanswered (`NATS_MAX_PINGS_OUT`), reconnect with a new session |
-| y | the script re-initialises the EA (its chart's timeframe, `ui_ea_chart_timeframe`), 3 times | `y1`: `gomql5.bye {node, session}` on the session's connection, flushed, no second bye; `y2` (the server resets the connection on the bye and never answers the flush): the same bye again on a new connection named `gomql5-ea-<node>-bye`, with no SUB or hello; `y3` (session lost, the reconnect held before PONG): no bye at all |
+| y | the script re-initialises the EA (its chart's timeframe, `ui_ea_chart_timeframe`), 3 times | `y1`: `gomql5.bye.<node> {node, session}` on the session's connection, flushed, no second bye; `y2` (the server resets the connection on the bye and never answers the flush): the same bye again on a new connection named `gomql5-ea-<node>-bye`, with no SUB or hello; `y3` (session lost, the reconnect held before PONG): no bye at all |
 | z | `docker stop` (the terminal closes) | the bye reaches the server; the terminal invalidates the EA's socket first (5270), so it comes on a new connection |
 | w | (`--ws-port 0`) | connect over `nats-tcp` only: the WebSocket port is never dialled |
 | n | (`--node ''`, no account) | resolve the node to `default` (SUB `gomql5.default.rpc`) and keep it over heartbeats |

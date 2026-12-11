@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// Hello is the EA's announcement on gomql5.hello (docs/protocol.md, "NATS
-// transport").
+// Hello is the EA's announcement on gomql5.hello.<node> (docs/protocol.md,
+// "NATS transport").
 type Hello struct {
 	Type      string  `json:"type"`
 	Proto     int     `json:"proto"`
@@ -35,12 +35,20 @@ type Response struct {
 	} `json:"error"`
 }
 
-// Subjects (docs/protocol.md).
+// Subjects (docs/protocol.md). The EA publishes its hello and bye on
+// SubjHello and SubjBye followed by "." and its node (HelloSubject,
+// ByeSubject).
 const (
 	SubjHello    = "gomql5.hello"
 	SubjDiscover = "gomql5.discover"
 	SubjBye      = "gomql5.bye"
 )
+
+// HelloSubject is the subject node publishes its hello on.
+func HelloSubject(node string) string { return SubjHello + "." + node }
+
+// ByeSubject is the subject node publishes its bye on.
+func ByeSubject(node string) string { return SubjBye + "." + node }
 
 // RPCSubject is the request subject of a node.
 func RPCSubject(node string) string { return "gomql5." + node + ".rpc" }
@@ -218,7 +226,7 @@ func (s *Session) Announce(ctx context.Context, node string) error {
 			s.RPCSid = e.Sid
 		case e.Kind == KindSub && e.Subject == SubjDiscover:
 			s.DiscSid = e.Sid
-		case e.Kind == KindPub && e.Subject == SubjHello:
+		case e.Kind == KindPub && e.Subject == HelloSubject(node):
 			if s.RPCSid == "" || s.DiscSid == "" {
 				return Contractf("hello published before both SUBs")
 			}
@@ -237,13 +245,13 @@ func (s *Session) Announce(ctx context.Context, node string) error {
 	return nil
 }
 
-// Bye is the payload of gomql5.bye.
+// Bye is the payload of gomql5.bye.<node>.
 type Bye struct {
 	Node    string `json:"node"`
 	Session string `json:"session"`
 }
 
-// ParseBye decodes a gomql5.bye payload and checks that it names node and
+// ParseBye decodes a gomql5.bye.<node> payload and checks that it names node and
 // session and nothing else.
 func ParseBye(data []byte, node, session string) (Bye, error) {
 	var m map[string]any
@@ -259,15 +267,16 @@ func ParseBye(data []byte, node, session string) (Bye, error) {
 }
 
 // ByeConn plays a connection the EA opened only to say bye
-// (ByeOnFreshConnection): after the greeting it must publish gomql5.bye at
-// once, with no SUB and no hello first. The bye is returned undecoded.
-func ByeConn(ctx context.Context, s *Session) (Event, error) {
+// (ByeOnFreshConnection): after the greeting it must publish
+// gomql5.bye.<node> at once, with no SUB and no hello first. The bye is
+// returned undecoded.
+func ByeConn(ctx context.Context, s *Session, node string) (Event, error) {
 	s.C.SetAutoPong(true) // the EA flushes with a PING after the bye
 	e, err := s.Until(ctx, "the bye", func(e Event) bool { return e.Kind == KindSub || e.Kind == KindPub })
 	if err != nil {
 		return e, err
 	}
-	if e.Kind != KindPub || e.Subject != SubjBye || e.Reply != "" {
+	if e.Kind != KindPub || e.Subject != ByeSubject(node) || e.Reply != "" {
 		return e, Contractf("bye connection: %s before (or instead of) the bye", e)
 	}
 	return e, nil
@@ -374,7 +383,7 @@ func (s *Session) Quiet(ctx context.Context, n int) error {
 		if err != nil {
 			return err
 		}
-		if e.Subject != SubjHello {
+		if e.Subject != HelloSubject(s.Hello.Node) {
 			return Contractf("unexpected publish: %s", e)
 		}
 		var h Hello
@@ -400,7 +409,7 @@ func (s *Session) Quiet(ctx context.Context, n int) error {
 // prevHello is the time of the hello before the last event in s.Seen.
 func (s *Session) prevHello() (time.Time, bool) {
 	for i := len(s.Seen) - 2; i >= 0; i-- {
-		if e := s.Seen[i]; e.Kind == KindPub && e.Subject == SubjHello {
+		if e := s.Seen[i]; e.Kind == KindPub && e.Subject == HelloSubject(s.Hello.Node) {
 			return e.At, true
 		}
 	}

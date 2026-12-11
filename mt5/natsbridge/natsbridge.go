@@ -2,10 +2,11 @@
 // connection (docs/protocol.md, "NATS transport").
 //
 // The GoBridge EA (InpTransport=nats) and the Go application both connect to
-// a NATS server. The EA announces itself on gomql5.hello; a Server turns each
-// new (node, session) pair into an *mt5.Terminal with the usual API. Requests
-// travel as NATS requests on gomql5.<node>.rpc and events arrive on
-// gomql5.<node>.evt.<event>:
+// a NATS server. The EA announces itself on gomql5.hello.<node>; a Server
+// turns each new (node, session) pair into an *mt5.Terminal with the usual
+// API. Requests travel as NATS requests on gomql5.<node>.rpc and events arrive
+// on gomql5.<node>.evt.<event>. Every subject an EA uses names its node, so
+// the NATS server can hold each node's user to its own subjects (UsersConf):
 //
 //	nc, _ := nats.Connect("nats://127.0.0.1:4222", nats.UserInfo(user, pass))
 //	srv, _ := natsbridge.NewServer(nc, natsbridge.Config{})
@@ -19,7 +20,8 @@
 // when the EA says bye, and when a request finds no subscriber on the node's
 // rpc subject (NATS "no responders"). A node whose event subject the NATS
 // server refuses to the Go user is not offered: its Terminal is closed with
-// that error.
+// that error. A hello or bye whose body names another node than its subject
+// is dropped (and logged): the server checked the subject, not the body.
 package natsbridge
 
 import (
@@ -41,10 +43,20 @@ import (
 
 // Subjects (docs/protocol.md, "NATS transport").
 const (
-	SubjectHello    = "gomql5.hello"    // EA -> Go: hello (on connect, every InpHeartbeatMs, on discover)
 	SubjectDiscover = "gomql5.discover" // Go -> EA: {} asks every EA to publish its hello now
-	SubjectBye      = "gomql5.bye"      // EA -> Go: {"node","session"} on a clean shutdown
+	// HelloWildcard and ByeWildcard are what the Go side subscribes to; an
+	// EA publishes on HelloSubject and ByeSubject of its own node.
+	HelloWildcard = "gomql5.hello.*"
+	ByeWildcard   = "gomql5.bye.*"
 )
+
+// HelloSubject is the subject node publishes its hello to (on connect, every
+// InpHeartbeatMs, on discover).
+func HelloSubject(node string) string { return "gomql5.hello." + node }
+
+// ByeSubject is the subject node publishes {"node","session"} to on a clean
+// shutdown.
+func ByeSubject(node string) string { return "gomql5.bye." + node }
 
 // RPCSubject is the subject requests for node are sent to.
 func RPCSubject(node string) string { return "gomql5." + node + ".rpc" }
@@ -85,7 +97,7 @@ type Server struct {
 	done   chan struct{}
 }
 
-// NewServer subscribes to gomql5.hello and gomql5.bye on nc and publishes
+// NewServer subscribes to gomql5.hello.* and gomql5.bye.* on nc and publishes
 // gomql5.discover, so EAs that are already running announce themselves at
 // once. It fails with an error wrapping nats.ErrPermissionViolation when the
 // NATS server refuses either subscription. The caller keeps ownership of nc:
@@ -109,7 +121,7 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 		done:   make(chan struct{}),
 	}
 	prev := nc.LastError()
-	for subj, h := range map[string]nats.MsgHandler{SubjectHello: s.onHello, SubjectBye: s.onBye} {
+	for subj, h := range map[string]nats.MsgHandler{HelloWildcard: s.onHello, ByeWildcard: s.onBye} {
 		sub, err := nc.Subscribe(subj, h)
 		if err != nil {
 			s.unsubscribe()
@@ -122,7 +134,7 @@ func NewServer(nc *nats.Conn, cfg Config) (*Server, error) {
 		s.unsubscribe()
 		return nil, fmt.Errorf("natsbridge: flush: %w", err)
 	}
-	for _, subj := range []string{SubjectHello, SubjectBye} {
+	for _, subj := range []string{HelloWildcard, ByeWildcard} {
 		if err := subDenied(nc, prev, subj); err != nil {
 			s.unsubscribe()
 			return nil, fmt.Errorf("natsbridge: subscribe %s: %w", subj, err)
@@ -213,6 +225,9 @@ func (s *Server) unsubscribe() error {
 
 // validNode reports whether node is one subject token of letters, digits,
 // '-' and '_'.
+// subjectNode is the node token of a hello or bye subject (its last token).
+func subjectNode(subject string) string { return subject[strings.LastIndexByte(subject, '.')+1:] }
+
 func validNode(node string) bool {
 	if node == "" {
 		return false
@@ -245,6 +260,9 @@ func (s *Server) onHello(m *nats.Msg) {
 		return
 	case h.Session == "":
 		s.log.Warn("natsbridge: hello without session", "node", h.Node)
+		return
+	case h.Node != subjectNode(m.Subject):
+		s.log.Warn("natsbridge: hello for another node than its subject, dropped", "node", h.Node, "subject", m.Subject)
 		return
 	}
 	h.Token = ""
@@ -291,6 +309,10 @@ func (s *Server) onBye(m *nats.Msg) {
 	}
 	if err := json.Unmarshal(m.Data, &b); err != nil || b.Node == "" || b.Session == "" {
 		s.log.Warn("natsbridge: bad bye", "data", string(m.Data))
+		return
+	}
+	if b.Node != subjectNode(m.Subject) {
+		s.log.Warn("natsbridge: bye for another node than its subject, dropped", "node", b.Node, "subject", m.Subject)
 		return
 	}
 	s.mu.Lock()

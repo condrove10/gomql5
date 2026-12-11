@@ -51,7 +51,7 @@ check "direct is the default"            "PEER=h1 PORTS=7788 log: resolved h1 ->
   GOBRIDGE_TOKEN=t GOBRIDGE_HOST=h1
 check "direct needs the token"           "GOBRIDGE_TOKEN is required" GOBRIDGE_TRANSPORT=direct
 check "direct without token exits 1"     "exit=1" GOBRIDGE_TRANSPORT=direct
-check "nats defaults"                    "PEER=nats PORTS=8080 4222 log: resolved nats -> 10.0.0.2 InpTransport=nats InpNatsHost=10.0.0.2 InpNatsWsPort=8080 InpNatsPort=4222 InpNatsUser=ea InpNatsPass=p InpNode= InpHeartbeatMs=2000 exit=0" \
+check "nats defaults"                    "PEER=nats PORTS=8080 4222 log: resolved nats -> 10.0.0.2 InpTransport=nats InpNatsHost=10.0.0.2 InpNatsWsPort=8080 InpNatsPort=4222 InpNatsUser= InpNatsPass=p InpNode= InpHeartbeatMs=2000 exit=0" \
   GOBRIDGE_TRANSPORT=nats NATS_EA_PASS=p
 check "nats overrides"                   "PEER=n1 PORTS=0 4223 log: resolved n1 -> 10.0.0.4 InpTransport=nats InpNatsHost=10.0.0.4 InpNatsWsPort=0 InpNatsPort=4223 InpNatsUser=u InpNatsPass=p InpNode=node-1 InpHeartbeatMs=500 exit=0" \
   GOBRIDGE_TRANSPORT=nats NATS_HOST=n1 NATS_WS_PORT=0 NATS_PORT=4223 NATS_EA_USER=u NATS_EA_PASS=p GOBRIDGE_NODE=node-1 GOBRIDGE_HEARTBEAT_MS=500

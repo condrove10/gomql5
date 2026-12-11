@@ -265,9 +265,9 @@ func (p *probe) reconnect(ctx context.Context, old *mt5.Terminal) error {
 	// One channel for both subjects keeps the order they arrive in, so a
 	// tick seen after the new session's first hello came from that session.
 	msgs := make(chan *nats.Msg, 4096)
-	helloSub, err := p.nc.ChanSubscribe(natsbridge.SubjectHello, msgs)
+	helloSub, err := p.nc.ChanSubscribe(natsbridge.HelloWildcard, msgs)
 	if err != nil {
-		return failf(check, "subscribe %s: %w", natsbridge.SubjectHello, err)
+		return failf(check, "subscribe %s: %w", natsbridge.HelloWildcard, err)
 	}
 	defer helloSub.Unsubscribe()
 	tickSub, err := p.nc.ChanSubscribe(natsbridge.EventSubject(oh.Node, "tick"), msgs)
@@ -310,7 +310,7 @@ func (p *probe) reconnect(ctx context.Context, old *mt5.Terminal) error {
 	for hellos < p.cfg.QuietHellos {
 		select {
 		case m := <-msgs:
-			if m.Subject != natsbridge.SubjectHello {
+			if !strings.HasPrefix(m.Subject, natsbridge.HelloSubject("")) {
 				if hellos > 0 {
 					return failf(check, "tick from session %s before Go subscribed (the EA kept its tick subscriptions across the reconnect): %s", nh.Session, m.Data)
 				}
@@ -342,9 +342,9 @@ func (p *probe) reconnect(ctx context.Context, old *mt5.Terminal) error {
 // meanwhile, with the name of the Terminal that got it.
 func (p *probe) quietHellos(ctx context.Context, check string, nc *nats.Conn, h protocol.Hello, a, b *mt5.Terminal, aName, bName string) (*mt5.Tick, string, error) {
 	msgs := make(chan *nats.Msg, 256)
-	sub, err := nc.ChanSubscribe(natsbridge.SubjectHello, msgs)
+	sub, err := nc.ChanSubscribe(natsbridge.HelloWildcard, msgs)
 	if err != nil {
-		return nil, "", failf(check, "subscribe %s: %w", natsbridge.SubjectHello, err)
+		return nil, "", failf(check, "subscribe %s: %w", natsbridge.HelloWildcard, err)
 	}
 	defer sub.Unsubscribe()
 	if err := nc.Flush(); err != nil {
@@ -500,9 +500,9 @@ func (p *probe) clients(ctx context.Context, a *mt5.Terminal) error {
 // caller closes it), the Terminal and how long it took after NewServer.
 func (p *probe) discoverAccept(ctx context.Context, check, who string, nc *nats.Conn, h protocol.Hello) (*natsbridge.Server, *mt5.Terminal, time.Duration, error) {
 	msgs := make(chan *nats.Msg, 64)
-	sub, err := nc.ChanSubscribe(natsbridge.SubjectHello, msgs)
+	sub, err := nc.ChanSubscribe(natsbridge.HelloWildcard, msgs)
 	if err != nil {
-		return nil, nil, 0, failf(check, "%s: subscribe %s: %w", who, natsbridge.SubjectHello, err)
+		return nil, nil, 0, failf(check, "%s: subscribe %s: %w", who, natsbridge.HelloWildcard, err)
 	}
 	defer sub.Unsubscribe()
 	if err := nc.Flush(); err != nil {
@@ -659,7 +659,7 @@ func (p *probe) nodeChange(ctx context.Context, cur *mt5.Terminal, login string)
 	// subscribed to the new node's events.
 	msgs := make(chan *nats.Msg, 4096)
 	evPrefix := natsbridge.EventSubject(want, "")
-	for _, subj := range []string{natsbridge.SubjectBye, natsbridge.SubjectHello, evPrefix + ">"} {
+	for _, subj := range []string{natsbridge.ByeWildcard, natsbridge.HelloWildcard, evPrefix + ">"} {
 		sub, err := p.nc.ChanSubscribe(subj, msgs)
 		if err != nil {
 			return nil, failf(check, "subscribe %s: %w", subj, err)
@@ -687,9 +687,9 @@ func (p *probe) nodeChange(ctx context.Context, cur *mt5.Terminal, login string)
 				continue
 			}
 			switch {
-			case m.Subject == natsbridge.SubjectBye && v.Node == oh.Node && v.Session == oh.Session:
+			case m.Subject == natsbridge.ByeSubject(oh.Node) && v.Node == oh.Node && v.Session == oh.Session:
 				byeAt = time.Now()
-			case m.Subject == natsbridge.SubjectHello && v.Node != oh.Node:
+			case strings.HasPrefix(m.Subject, natsbridge.HelloSubject("")) && v.Node != oh.Node:
 				return nil, failf(check, "login %s: node %s announced (session %s) before the bye of node %s session %s", login, v.Node, v.Session, oh.Node, oh.Session)
 			}
 		case <-wctx.Done():

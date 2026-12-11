@@ -199,7 +199,7 @@ func (ea *simEA) conn(ctx context.Context, addr string) error {
 	session := newSession()
 	hello := func(s string) string {
 		h := fmt.Sprintf(`{"type":"hello","proto":1,"ea_version":"0.1.0","login":0,"node":%q,"session":%q,"transport":"nats-ws"}`, ea.node, s)
-		return fmt.Sprintf("PUB %s %d\r\n%s\r\n", natsfake.SubjHello, len(h), h)
+		return fmt.Sprintf("PUB %s %d\r\n%s\r\n", natsfake.HelloSubject(ea.node), len(h), h)
 	}
 	never := make(<-chan time.Time)
 	beat, pingTick := never, never
