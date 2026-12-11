@@ -33,6 +33,17 @@
 //	           and the same transport, no tick for -quiet-hellos hellos, a tick
 //	           after subscribe_ticks.
 //
+// -live (scripts/e2e.sh --account; not with node) runs right after the first
+// tick, against a terminal with a broker account: the EA ends on node
+// -expect-node (NATS; default the login, after a "default" node while the
+// terminal logs in), the hello and account_info name the expected login on
+// -expect-server, and goldrec's live classifier (record.CheckLive, as
+// goldrec -check-live) sees -live-fresh fresh ticks, all within -live-budget
+// of the probe's start. The expected login comes from $MT5_LOGIN, never from
+// argv (every user on the host sees argv), and every output line has it
+// replaced by "<login>". What the check records goes to -live-dir in
+// goldrec's file format. It prints "live: ok login=<login> server=... node=...".
+//
 // Each passed check prints "<check>: ok ...", then "probe: ok" (exit 0). A
 // failure prints "probe: FAIL <check>: <reason>" (exit 1).
 //
@@ -51,6 +62,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"time"
 
@@ -89,6 +101,14 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&cfg.QuietHellos, "quiet-hellos", 3, "hellos that must pass without a tick (clients, restart, node, reconnect)")
 	fs.DurationVar(&cfg.NodeWait, "node-wait", time.Minute, "per login: the old node's bye and the new node's terminal (node)")
 	fs.DurationVar(&cfg.ByeClose, "bye-close", 2*time.Second, "the old terminal must close this soon after its bye (node)")
+	fs.BoolVar(&cfg.Live, "live", false, "the terminal has a broker account: the live check (login from $MT5_LOGIN, never argv)")
+	fs.StringVar(&cfg.ExpectServer, "expect-server", "", "the trade server account_info and the hello must name (live)")
+	expectNode := fs.String("expect-node", "", "the node the EA must end on (live, -transport nats; default the login)")
+	fs.DurationVar(&cfg.LiveBudget, "live-budget", time.Minute, "from the probe's start: node, identity and the fresh ticks (live)")
+	fs.IntVar(&cfg.LiveFresh, "live-fresh", 1, "fresh ticks required, the cached quote not counted (live)")
+	fs.DurationVar(&cfg.LivePoll, "live-poll", 2*time.Second, "account_info/terminal_info/ping period (live)")
+	fs.DurationVar(&cfg.MaxLag, "max-lag", time.Minute, "how far behind the broker's clock the newest fresh tick may arrive (live, goldrec L7)")
+	fs.StringVar(&cfg.LiveDir, "live-dir", "", "directory for the live check's records, goldrec's format (live)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -150,6 +170,33 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 			return nil
 		}
 	}
+	if cfg.Live {
+		l := os.Getenv("MT5_LOGIN")
+		n, err := strconv.ParseInt(l, 10, 64)
+		if l == "" || strings.Trim(l, "0123456789") != "" || err != nil || n <= 0 {
+			return usage("-live needs MT5_LOGIN in the environment: a login (digits, not 0)")
+		}
+		cfg.ExpectLogin = n
+		switch {
+		case cfg.ExpectServer == "":
+			return usage("-live needs -expect-server")
+		case cfg.LiveDir == "":
+			return usage("-live needs -live-dir")
+		case cfg.Node:
+			return usage("-live and -checks node exclude each other (node sets fake logins)")
+		case cfg.LiveFresh < 1 || cfg.LivePoll <= 0 || cfg.MaxLag <= 0 || cfg.LiveBudget <= 0:
+			return usage("-live-fresh, -live-poll, -max-lag and -live-budget must be positive")
+		}
+		if *transport == "nats" {
+			cfg.ExpectNode = *expectNode
+			if cfg.ExpectNode == "" {
+				cfg.ExpectNode = nodeFor(l)
+			}
+		}
+	} else if cfg.ExpectServer != "" || *expectNode != "" || cfg.LiveDir != "" {
+		return usage("-expect-server, -expect-node and -live-dir need -live")
+	}
+	cfg.Start = time.Now()
 	if *disrupt != "" {
 		cmdline := *disrupt
 		cfg.DisruptDesc = cmdline
@@ -166,6 +213,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	p := &probe{cfg: cfg, out: stdout}
+	fail := func(w io.Writer, err error) int { return failMasked(w, p, err) }
 	switch *transport {
 	case "direct":
 		s, err := mt5.Listen(*listen, mt5.Config{Token: os.Getenv("GOBRIDGE_TOKEN")})
@@ -206,7 +254,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func fail(w io.Writer, err error) int {
-	fmt.Fprintf(w, "probe: FAIL %v\n", err)
+func failMasked(w io.Writer, p *probe, err error) int {
+	fmt.Fprintln(w, p.mask(fmt.Sprintf("probe: FAIL %v", err)))
 	return 1
 }
