@@ -53,7 +53,17 @@ title_holds() {
 # the investor password only, never the master password). The title title_holds
 # read says Read Only, which the terminal shows under the investor password (E1).
 title_read_only() {
-  case $MAIN_TITLE in *'Read Only'*) return 0 ;; *) return 1 ;; esac
+  # "<login> - <server>: <type> Account - <mode> - …": the mode segment, the one
+  # right after "<type> Account - ", must be exactly "Read Only" (build 6368:
+  # "… Demo Account - Read Only - Hedge - <company> …"). The phrase elsewhere,
+  # e.g. in the company name, does not count.
+  local rest=${MAIN_TITLE#*: } acct mode
+  [ "$rest" != "$MAIN_TITLE" ] || return 1
+  acct=${rest%% - *}
+  case $acct in *' Account') ;; *) return 1 ;; esac
+  mode=${rest#"$acct - "}
+  mode=${mode%% - *}
+  [ "$mode" = 'Read Only' ]
 }
 # READ_ONLY_LACK: the start of the not_read_only message (both callers).
 READ_ONLY_LACK="the window title lacks 'Read Only'"

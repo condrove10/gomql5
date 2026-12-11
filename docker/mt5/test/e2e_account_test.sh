@@ -330,7 +330,9 @@ for lv in ok hang; do
 done
 # The words without the phrase are not Read Only (a guard widened to *Read* or *Only*
 # would pass these).
-for ttl in "$LOGIN - $SRV: Demo Account - Hedge - Ready Only Ltd" "$LOGIN - $SRV: Demo Account - Read-Only - Hedge - Broker Ltd"; do
+# "Read Only" outside the mode segment (the one right after "<type> Account - ")
+# is not Read Only either: here it is only in the company name.
+for ttl in "$LOGIN - $SRV: Demo Account - Hedge - Ready Only Ltd" "$LOGIN - $SRV: Demo Account - Read-Only - Hedge - Broker Ltd" "$LOGIN - $SRV: Demo Account - Hedge - Read Only Markets Ltd"; do
   e2e "${ACC[@]}" FAKE_TITLE="$ttl" -- --account --transport nats-ws,nats-tcp
   same "not read-only (${ttl#*Account - }): exit 31" "$RC" 31
   has "not read-only (${ttl#*Account - }): reason" "$OUTPUT" "reason=not_read_only: the window title lacks 'Read Only': <login> - $SRV: Demo Account - ${ttl#*Account - }"
