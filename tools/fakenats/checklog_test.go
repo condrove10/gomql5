@@ -170,3 +170,67 @@ func TestCheckLog(t *testing.T) {
 		})
 	}
 }
+
+func bye(how, sess string) string {
+	return "GoBridge: bye sent" + how + " (node 't3', session " + sess + ")"
+}
+
+const sessC = "00112233445566778899aabbccddeeff"
+
+func TestCheckLogLifecycle(t *testing.T) {
+	const initLine = "GoBridge 0.1.0: will connect to NATS at 172.30.0.2 (ws port 8080, tcp port 4222)"
+	const evtDrop = "GoBridge: tick event not sent: payload of 190 bytes exceeds the server's max_payload 120"
+	j := withFacts(span("j", 0, 5), "evt_max_payload", "120", "evt_bytes", "190", "j_tiny", at(1), "j_done", at(4))
+	k := withFacts(span("k", 0, 90), "k_silent", at(1), "k_closed", at(81))
+	y := withFacts(span("y", 0, 60), "y1_session", sessA, "y2_session", sessB, "y3_trigger", at(40), "y3_end", at(55))
+	yOK := []string{"+5 " + bye("", sessA), "+20 " + bye(" on a new connection", sessB), "+45 " + initLine}
+	z := withFacts(span("z", 0, 30), "z_session", sessC, "z_path", "new")
+	v := withFacts(span("v", 0, 180), "node", "a.b")
+	n := span("n", 0, 20)
+	nodeLine := func(node string) string {
+		return "GoBridge: connected to NATS 172.30.0.2 via nats-tcp as node '" + node + "' (session " + sessA + ", max_payload 1048576)"
+	}
+	cases := []struct {
+		name    string
+		results []result
+		lines   []string
+		wantRC  int
+		want    string
+	}{
+		{"j ok", []result{j}, []string{"+2 " + evtDrop}, 0, "ok   log-j"},
+		{"j no drop line", []result{j}, []string{"+2 " + connected("nats-ws", sessA)}, 1, "FAIL log-j: no 'tick event not sent"},
+		{"j other max_payload", []result{j}, []string{"+2 " + strings.Replace(evtDrop, "max_payload 120", "max_payload 1048576", 1)}, 1, "FAIL log-j: logged max_payload 1048576"},
+		{"j disconnect", []result{j}, []string{"+2 " + evtDrop, "+2.1 " + disc("server: 'Maximum Payload Violation'")}, 1, "FAIL log-j: the connection did not stay up"},
+		{"j teardown", []result{j}, []string{"+2 " + evtDrop, "+4.01 " + disc("ws: read failed: 5273")}, 0, "ok   log-j"},
+		{"j no facts", []result{withFacts(span("j", 0, 5), "evt_max_payload", "120", "evt_bytes", "190")}, []string{"+2 " + evtDrop}, 1, `FAIL log-j: results.json has no "j_tiny" fact`},
+		{"k ok", []result{k}, []string{"+81 " + disc(msgStale)}, 0, "ok   log-k"},
+		{"k other reason", []result{k}, []string{"+81 " + disc("ws: read failed: 5273")}, 1, "FAIL log-k"},
+		{"k no drop", []result{k}, []string{"+95 " + disc(msgStale)}, 1, "FAIL log-k"},
+		{"y ok", []result{y}, yOK, 0, "ok   log-y"},
+		{"y1 bye on a new connection", []result{y}, []string{"+5 " + bye(" on a new connection", sessA), yOK[1], yOK[2]}, 1, "FAIL log-y: y1_session: want 'bye sent'"},
+		{"y2 bye not on a new connection", []result{y}, []string{yOK[0], "+20 " + bye("", sessB), yOK[2]}, 1, "FAIL log-y: y2_session"},
+		{"y2 missing", []result{y}, []string{yOK[0], yOK[2]}, 1, "FAIL log-y: no bye line for y2_session"},
+		{"y3 bye", []result{y}, append(yOK, "+44 "+bye(" on a new connection", sessC)), 1, "FAIL log-y: y3: a bye line"},
+		{"y3 not re-initialised", []result{y}, yOK[:2], 1, "FAIL log-y: y3: no OnInit line"},
+		{"z ok", []result{z}, []string{"+10 " + bye(" on a new connection", sessC)}, 0, "ok   log-z"},
+		{"z path differs", []result{z}, []string{"+10 " + bye("", sessC)}, 1, "FAIL log-z"},
+		{"z not seen", []result{withFacts(span("z", 0, 30), "z_session", sessC)}, []string{"+10 GoBridge: bye not confirmed (node 't3', session " + sessC + ")"}, 1, "FAIL log-z: the server saw no bye"},
+		{"z missing", []result{z}, []string{"+10 " + bye("", sessA)}, 1, "FAIL log-z: no bye line"},
+		{"w ok", []result{span("w", 0, 10)}, []string{"+1 " + nodeLine("t3")}, 0, "1 connections via nats-tcp, no WebSocket line"},
+		{"w websocket", []result{span("w", 0, 10)}, []string{"+1 GoBridge: nats websocket unavailable (connect 172.30.0.2:0 failed: 5272); falling back to nats://172.30.0.2:4222", "+1.1 " + nodeLine("t3")}, 1, "FAIL log-w"},
+		{"n ok", []result{n}, []string{"+1 " + nodeLine("default")}, 0, "ok   log-n"},
+		{"n other node", []result{n}, []string{"+1 " + nodeLine("0")}, 1, "FAIL log-n"},
+		{"n changes", []result{n}, []string{"+1 " + nodeLine("default"), "+5 GoBridge: node id changes from 'default' to '1'; reconnecting"}, 1, "FAIL log-n: node changed"},
+		{"v ok", []result{v}, []string{"+3 GoBridge: InpNode 'a.b' is not a single subject token (letters, digits, '-', '_')"}, 0, "ok   log-v"},
+		{"v accepted", []result{v}, []string{"+3 " + initLine}, 1, "FAIL log-v: InpNode \"a.b\" was accepted"},
+		{"v no refusal", []result{v}, []string{"+3 GoBridge: something else"}, 1, "FAIL log-v: no \"InpNode 'a.b'"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rc, out := runCheck(t, c.results, c.lines...)
+			if rc != c.wantRC || !strings.Contains(out, c.want) {
+				t.Fatalf("rc %d (want %d), output:\n%s\nwant it to contain %q", rc, c.wantRC, out, c.want)
+			}
+		})
+	}
+}

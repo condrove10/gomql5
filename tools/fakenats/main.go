@@ -12,6 +12,25 @@
 //	f  WebSocket upgrade refused (HTTP 400): fallback to nats-tcp
 //	g  rpc with a reply subject gets exactly one reply with the same id
 //	h  tiny max_payload: error reply instead of an oversized PUB
+//	i  gomql5.discover gets a hello at once, off the heartbeat schedule
+//	j  an event over max_payload is dropped and logged; the connection stays up
+//	k  a server that goes silent (no PONG, no FIN or RST): the EA's own PINGs
+//	   find it dead and it reconnects
+//	y  bye on OnDeinit (the EA re-initialised by a timeframe change):
+//	   on the session's connection; on a new connection when that one is gone;
+//	   none for a session that was never announced
+//	z  bye when the terminal shuts down (docker stop); always last
+//
+// Scenarios run only when named in -only, each needing the terminal started
+// with other inputs (scripts/fakenats-ea.sh --ws-port, --node):
+//
+//	w  InpNatsWsPort=0: TCP only, the WebSocket port is never dialled
+//	n  empty InpNode and no login: node "default", and it stays put
+//	v  invalid InpNode: refused at init, the EA never connects (no setup)
+//
+// y and z need the runner script to act on the terminal: the server prints
+// "fakenats: TRIGGER <action> <n>" and the script answers by writing
+// <out>/trigger-<n>.done ("rc=<exit status>").
 //
 // Usage:
 //
@@ -90,6 +109,9 @@ type config struct {
 	reconnectWait time.Duration // deadline for a reconnect
 	settle        time.Duration // how long setup retries failed handshakes
 	heartbeat     time.Duration // the EA's InpHeartbeatMs
+	triggerWait   time.Duration // deadline for the runner script to act on a trigger
+	noneFor       time.Duration // v: how long no connection must arrive
+	symbol        string        // j: a symbol with a quote
 }
 
 // result is one scenario's outcome, written to results.json.
@@ -118,6 +140,54 @@ type runner struct {
 	trace io.Writer // every event of every connection, for the evidence
 	seen  []*natsfake.Session
 	conns []*natsfake.Conn
+	trigs int
+}
+
+// ack is the runner script's answer to a trigger.
+type ack struct {
+	At  time.Time // when the answer was seen
+	Err error     // nil when the action ran
+}
+
+// trigger asks the runner script to act on the terminal (action "reinit" or
+// "stop") and returns at once: the scenario must keep serving connections
+// meanwhile (a bye connection gets 1.5 s). The channel delivers the script's
+// answer, or an error when none comes within -trigger-wait.
+func (r *runner) trigger(ctx context.Context, action string) <-chan ack {
+	r.trigs++
+	n := r.trigs
+	ch := make(chan ack, 1)
+	if r.cfg.out == "" {
+		ch <- ack{At: time.Now(), Err: fmt.Errorf("trigger %s: no -out directory to exchange acknowledgements", action)}
+		return ch
+	}
+	path := filepath.Join(r.cfg.out, fmt.Sprintf("trigger-%d.done", n))
+	_ = os.Remove(path)
+	fmt.Fprintf(r.out, "fakenats: TRIGGER %s %d\n", action, n)
+	go func() {
+		ctx, cancel := context.WithTimeout(ctx, r.cfg.triggerWait)
+		defer cancel()
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			if b, err := os.ReadFile(path); err == nil && strings.HasSuffix(string(b), "\n") {
+				rc := strings.TrimSpace(strings.TrimPrefix(string(b), "rc="))
+				a := ack{At: time.Now()}
+				if rc != "0" {
+					a.Err = fmt.Errorf("trigger %s %d: the runner script's action failed (rc=%s)", action, n, rc)
+				}
+				ch <- a
+				return
+			}
+			select {
+			case <-ctx.Done():
+				ch <- ack{At: time.Now(), Err: fmt.Errorf("trigger %s %d: no answer from the runner script within %s (is it scripts/fakenats-ea.sh?)", action, n, r.cfg.triggerWait)}
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	return ch
 }
 
 func (r *runner) notef(format string, args ...any) {
@@ -195,7 +265,7 @@ func run(args []string, stdout io.Writer) int {
 	fs.StringVar(&cfg.node, "node", "t3", "the EA's node id (GOBRIDGE_NODE)")
 	fs.StringVar(&cfg.user, "user", "ea", "user the EA must send in CONNECT")
 	fs.StringVar(&cfg.pass, "pass", "", "password the EA must send in CONNECT (FAKENATS_PASS if empty)")
-	fs.StringVar(&cfg.only, "only", "", "comma-separated scenario ids (default: all, in the fixed order g,c,b,a,e,d,f,h)")
+	fs.StringVar(&cfg.only, "only", "", "comma-separated scenario ids (default: all but w, n and v, in the fixed order g,c,b,a,e,d,f,h,i,j,k,y,z)")
 	fs.StringVar(&cfg.out, "out", "", "directory for results.json and events.log")
 	fs.DurationVar(&cfg.gap, "gap", 30*time.Millisecond, "pause after each trickled byte (scenario a): above the EA's InpTimerMs (10ms); "+
 		"the framed INFO (59 bytes) must fit in 60% of NATS_TIMEOUT_MS (5s), so at most 50ms; "+
@@ -205,6 +275,9 @@ func run(args []string, stdout io.Writer) int {
 	fs.DurationVar(&cfg.settle, "settle", 3*time.Minute, "after the EA's first connection, how long setup waits for one complete handshake")
 	fs.DurationVar(&cfg.reconnect, "reconnect", 2*time.Second, "the EA's InpReconnectMs")
 	fs.DurationVar(&cfg.heartbeat, "heartbeat", 2*time.Second, "the EA's InpHeartbeatMs")
+	fs.DurationVar(&cfg.triggerWait, "trigger-wait", 4*time.Minute, "deadline for the runner script to act on a trigger (y, z)")
+	fs.DurationVar(&cfg.noneFor, "none-for", 3*time.Minute, "v: how long no connection from the EA must arrive")
+	fs.StringVar(&cfg.symbol, "symbol", "EURUSD", "j: a symbol whose quote the terminal has")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -239,15 +312,19 @@ func run(args []string, stdout io.Writer) int {
 		srv.TCPAddr(), srv.WSAddr(), cfg.node, ids(todo), cfg.first)
 
 	ctx := context.Background()
-	setup := r.setup(ctx)
-	results := []result{*setup}
-	fails := 0
-	switch {
-	case setup.Error == "no connection from the EA":
-		writeResults(cfg.out, results)
-		return 1
-	case !setup.OK:
-		fails++
+	var results []result
+	fails, checks := 0, len(todo)
+	if needSetup(todo) {
+		checks++
+		setup := r.setup(ctx)
+		results = append(results, *setup)
+		switch {
+		case setup.Error == "no connection from the EA":
+			writeResults(cfg.out, results)
+			return 1
+		case !setup.OK:
+			fails++
+		}
 	}
 
 	for _, sc := range todo {
@@ -276,7 +353,7 @@ func run(args []string, stdout io.Writer) int {
 	}
 	writeResults(cfg.out, results)
 	if fails > 0 {
-		fmt.Fprintf(stdout, "fakenats: %d of %d checks FAILED\n", fails, len(todo)+1)
+		fmt.Fprintf(stdout, "fakenats: %d of %d checks FAILED\n", fails, checks)
 		return 1
 	}
 	fmt.Fprintf(stdout, "fakenats: all %d scenarios ok\n", len(todo))
@@ -344,9 +421,25 @@ func (r *runner) setup(ctx context.Context) *result {
 	return setup
 }
 
+// needSetup is false when every scenario expects the EA not to connect.
+func needSetup(todo []scenario) bool {
+	for _, sc := range todo {
+		if !sc.noSetup {
+			return true
+		}
+	}
+	return false
+}
+
 func pick(only string) ([]scenario, error) {
 	if only == "" {
-		return scenarios, nil
+		var all []scenario
+		for _, sc := range scenarios {
+			if !sc.opt {
+				all = append(all, sc)
+			}
+		}
+		return all, nil
 	}
 	want := map[string]bool{}
 	for _, id := range strings.Split(only, ",") {
@@ -364,6 +457,13 @@ func pick(only string) ([]scenario, error) {
 	for _, sc := range scenarios {
 		if want[sc.id] {
 			out = append(out, sc)
+		}
+	}
+	if needSetup(out) && len(out) > 1 {
+		for _, sc := range out {
+			if sc.noSetup {
+				return nil, fmt.Errorf("scenario %s expects no connection from the EA: run it on its own", sc.id)
+			}
 		}
 	}
 	return out, nil

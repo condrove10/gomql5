@@ -89,7 +89,7 @@ build: ## build the example and the recorder into bin/
 goldrec: build ## run the recorder locally (replay positioning, EA on :7788); ARGS=... to override
 	GOBRIDGE_TOKEN=$${GOBRIDGE_TOKEN:-dev-token} bin/goldrec $(or $(ARGS),-source replay -interval 15s -listen :7788)
 
-fakenats-ea: ## the compiled EA against a scripted fake NATS server, scenarios a-h (ONLY=a,c MQL5=dir E2E_IMAGE=tag)
+fakenats-ea: ## the compiled EA against a scripted fake NATS server, scenarios a-k,y,z (ONLY=a,c MQL5=dir E2E_IMAGE=tag)
 	scripts/fakenats-ea.sh $(if $(ONLY),--only $(ONLY)) $(if $(MQL5),--mql5 $(MQL5))
 
 clean: ## remove local outputs (keeps session-out/)

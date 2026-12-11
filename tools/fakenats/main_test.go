@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -191,5 +193,65 @@ func TestResultFacts(t *testing.T) {
 	got, err := factTime(back, "end_fin")
 	if err != nil || !got.Equal(at) {
 		t.Fatalf("factTime: %v %v, want %v", got, err, at)
+	}
+}
+
+// trigger prints the request and delivers the runner script's answer: rc=0
+// is success, anything else an error, no answer an error at the deadline.
+func TestTrigger(t *testing.T) {
+	dir := t.TempDir()
+	out := &syncBuf{wrote: make(chan struct{}, 1)}
+	r := &runner{out: out, cfg: config{out: dir, triggerWait: 2 * time.Second}}
+	ctx := context.Background()
+	for i, c := range []struct {
+		answer string // "" = none
+		ok     bool
+	}{{"rc=0\n", true}, {"rc=1\n", false}, {"", false}} {
+		n := i + 1
+		acks := r.trigger(ctx, "reinit")
+		line := fmt.Sprintf("fakenats: TRIGGER reinit %d\n", n)
+		if !strings.Contains(out.String(), line) {
+			t.Fatalf("output %q lacks %q", out.String(), line)
+		}
+		if c.answer != "" {
+			if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("trigger-%d.done", n)), []byte(c.answer), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case a := <-acks:
+			if (a.Err == nil) != c.ok {
+				t.Fatalf("answer %q: err %v, want ok=%v", c.answer, a.Err, c.ok)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("answer %q: nothing delivered", c.answer)
+		}
+	}
+	// Without -out there is nobody to answer.
+	r.cfg.out = ""
+	if a := <-r.trigger(ctx, "stop"); a.Err == nil {
+		t.Fatal("trigger without -out succeeded")
+	}
+}
+
+// The default run leaves out the scenarios that need other terminal inputs;
+// v (no connection expected) cannot share a run with the others.
+func TestPick(t *testing.T) {
+	all, err := pick("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(all); got != "g,c,b,a,e,d,f,h,i,j,k,y,z" {
+		t.Fatalf("default scenarios %s", got)
+	}
+	if !needSetup(all) {
+		t.Fatal("the default run skips setup")
+	}
+	v, err := pick("v")
+	if err != nil || needSetup(v) {
+		t.Fatalf("pick(v): %v, needSetup=%v", err, needSetup(v))
+	}
+	if _, err := pick("g,v"); err == nil {
+		t.Fatal("pick(g,v) accepted")
 	}
 }

@@ -43,6 +43,7 @@ type Server struct {
 	upGap    atomic.Int64 // >0: trickle the 101 response head, one byte per write
 	upExtra  atomic.Pointer[[]byte]
 	nextID   atomic.Int64
+	wsDials  atomic.Int64 // TCP connections accepted on the WebSocket port
 	wg       sync.WaitGroup
 	// Logf, when set, reports listener-level problems (bad handshakes).
 	Logf func(format string, args ...any)
@@ -99,6 +100,13 @@ func (s *Server) Next(ctx context.Context) (*Conn, error) {
 	}
 }
 
+// Conns delivers accepted connections, like Next, for use in a select.
+func (s *Server) Conns() <-chan *Conn { return s.conns }
+
+// WSDials counts the TCP connections accepted on the WebSocket port so far,
+// whether or not they completed the upgrade.
+func (s *Server) WSDials() int64 { return s.wsDials.Load() }
+
 // Refusals delivers every refused WebSocket upgrade.
 func (s *Server) Refusals() <-chan Refusal { return s.refusals }
 
@@ -129,6 +137,7 @@ func (s *Server) accept(l net.Listener, ws bool) {
 			s.conns <- newConn(int(s.nextID.Add(1)), nc, bufio.NewReader(nc), false)
 			continue
 		}
+		s.wsDials.Add(1)
 		go s.upgrade(nc)
 	}
 }

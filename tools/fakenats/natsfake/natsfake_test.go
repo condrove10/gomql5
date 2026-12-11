@@ -638,3 +638,164 @@ func TestFaultShaping(t *testing.T) {
 		}
 	})
 }
+
+// eaByeClient plays the EA's bye connection (ByeOnFreshConnection): CONNECT
+// with the -bye name, PING, then after the PONG writes `after` and, once the
+// flush PING is answered, closes.
+func eaByeClient(t *testing.T, addr, after string) (net.Conn, <-chan string) {
+	t.Helper()
+	nc, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan string, 4)
+	go func() {
+		defer close(got)
+		br := bufio.NewReader(nc)
+		if _, err := br.ReadString('\n'); err != nil {
+			return
+		}
+		fmt.Fprint(nc, `CONNECT {"verbose":false,"pedantic":false,"name":"gomql5-ea-t3-bye","lang":"mql5","protocol":1,"user":"ea","pass":"pw"}`+"\r\nPING\r\n")
+		for i := 0; i < 2; i++ { // the handshake PONG, then the flush PONG
+			l, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			got <- l
+			if i == 0 {
+				fmt.Fprint(nc, after+"PING\r\n")
+			}
+		}
+		nc.Close()
+	}()
+	return nc, got
+}
+
+func TestByeConn(t *testing.T) {
+	s, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const sess = "0123456789abcdef0123456789abcdef"
+	pub := func(subj, data string) string { return fmt.Sprintf("PUB %s %d\r\n%s\r\n", subj, len(data), data) }
+	good := `{"node":"t3","session":"` + sess + `"}`
+	for _, c := range []struct{ name, after, want string }{
+		{"good", pub(SubjBye, good), ""},
+		{"SUB first", "SUB gomql5.t3.rpc 1\r\n" + pub(SubjBye, good), "SUB gomql5.t3.rpc 1 before (or instead of) the bye"},
+		{"hello first", pub(SubjHello, `{}`) + pub(SubjBye, good), "PUB gomql5.hello"},
+		{"other session", pub(SubjBye, `{"node":"t3","session":"ffffffffffffffffffffffffffffffff"}`), "want {\"node\":\"t3\""},
+		{"other node", pub(SubjBye, `{"node":"t4","session":"`+sess+`"}`), "want {\"node\":\"t3\""},
+		{"extra field", pub(SubjBye, `{"node":"t3","session":"`+sess+`","token":"x"}`), "want {\"node\":\"t3\""},
+		{"not JSON", pub(SubjBye, `bye`), "bye is not JSON"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			nc, pongs := eaByeClient(t, s.TCPAddr().String(), c.after)
+			defer nc.Close()
+			conn, err := s.Next(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			sess0, err := Greet(ctx, conn, Opts{User: "ea", Pass: "pw", Node: "t3"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sess0.Name() != "gomql5-ea-t3-bye" {
+				t.Fatalf("Name() = %q", sess0.Name())
+			}
+			e, err := ByeConn(ctx, sess0)
+			if err == nil {
+				_, err = ParseBye(e.Data, "t3", sess)
+			}
+			if c.want == "" {
+				if err != nil {
+					t.Fatalf("good bye: %v", err)
+				}
+				// The flush PING is answered automatically.
+				var ls []string
+				for l := range pongs {
+					ls = append(ls, l)
+				}
+				if len(ls) != 2 || ls[1] != "PONG\r\n" {
+					t.Fatalf("client read %q, want the handshake PONG and the flush PONG", ls)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.want) || !errors.Is(err, ErrContract) {
+				t.Fatalf("got %v, want a contract error containing %q", err, c.want)
+			}
+		})
+	}
+}
+
+// Greet with NoPong holds the EA before READY: nothing follows its PING.
+func TestGreetNoPong(t *testing.T) {
+	s, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	nc, err := net.Dial("tcp", s.TCPAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	conn, err := s.Next(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(nc)
+	if _, err := nc.Write([]byte(`CONNECT {"verbose":false,"pedantic":false,"lang":"mql5","protocol":1}` + "\r\nPING\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Greet(ctx, conn, Opts{Node: "t3", NoPong: true}); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(l, "INFO ") {
+		t.Fatalf("first line %q %v", l, err)
+	}
+	conn.Close() // ends the read below: everything after INFO is what Greet sent
+	rest, _ := io.ReadAll(br)
+	if len(rest) != 0 {
+		t.Fatalf("Greet with NoPong sent %q after INFO", rest)
+	}
+}
+
+// WSDials counts every TCP connection on the WebSocket port, upgraded or not.
+func TestWSDials(t *testing.T) {
+	s, err := Listen("127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	nc, err := net.Dial("tcp", s.TCPAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := s.Next(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.WSDials(); n != 0 {
+		t.Fatalf("a TCP-port connection counted as %d WebSocket dials", n)
+	}
+	ws, err := net.Dial("tcp", s.WSAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.Close() // no upgrade at all
+	for s.WSDials() == 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("a dial on the WebSocket port was not counted")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}

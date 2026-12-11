@@ -16,6 +16,7 @@ type Hello struct {
 	Type      string  `json:"type"`
 	Proto     int     `json:"proto"`
 	EAVersion string  `json:"ea_version"`
+	Login     int64   `json:"login"`
 	Node      string  `json:"node"`
 	Session   string  `json:"session"`
 	Transport string  `json:"transport"`
@@ -89,6 +90,7 @@ type Opts struct {
 	Trickle    time.Duration // >0: INFO and PONG go out one byte per write
 	User, Pass string        // expected in CONNECT
 	Node       string        // expected node id
+	NoPong     bool          // stop after the EA's PING: no PONG, no SUB or hello expected
 }
 
 // Next reads one event. Protocol errors and a closed connection are errors.
@@ -141,6 +143,20 @@ func (s *Session) Write(b []byte, gap time.Duration) error {
 // for the EA's two SUBs and its first hello, and checks all of them against
 // the contract. Afterwards client PINGs are answered automatically.
 func Handshake(ctx context.Context, c *Conn, o Opts) (*Session, error) {
+	s, err := Greet(ctx, c, o)
+	if err != nil {
+		return s, err
+	}
+	if o.NoPong {
+		return s, nil
+	}
+	return s, s.Announce(ctx, o.Node)
+}
+
+// Greet plays the NATS part of the handshake: INFO (unless o.InfoSent),
+// CONNECT checked against the contract, the EA's PING and, unless o.NoPong,
+// the PONG that makes the EA ready. s.Connect holds the CONNECT options.
+func Greet(ctx context.Context, c *Conn, o Opts) (*Session, error) {
 	if o.MaxPayload == 0 {
 		o.MaxPayload = 1 << 20
 	}
@@ -168,39 +184,94 @@ func Handshake(ctx context.Context, c *Conn, o Opts) (*Session, error) {
 	if _, err := s.Until(ctx, "PING after CONNECT", func(e Event) bool { return e.Kind == KindPing }); err != nil {
 		return s, err
 	}
+	if o.NoPong {
+		return s, nil
+	}
 	if err := s.Write([]byte("PONG\r\n"), o.Trickle); err != nil {
 		return s, fmt.Errorf("PONG: %w", err)
 	}
+	return s, nil
+}
+
+// Name is the client name the EA sent in CONNECT.
+func (s *Session) Name() string {
+	n, _ := s.Connect["name"].(string)
+	return n
+}
+
+// Announce waits for the EA's two SUBs and its first hello after the PONG and
+// checks them; afterwards client PINGs are answered automatically.
+func (s *Session) Announce(ctx context.Context, node string) error {
+	c := s.C
 	for s.RPCSid == "" || s.DiscSid == "" || s.Hello.Session == "" {
 		e, err := s.Until(ctx, "SUB rpc, SUB discover and the first hello", func(e Event) bool {
 			return e.Kind == KindSub || e.Kind == KindPub
 		})
 		if err != nil {
-			return s, err
+			return err
 		}
 		switch {
-		case e.Kind == KindSub && e.Subject == RPCSubject(o.Node):
+		case e.Kind == KindSub && e.Subject == RPCSubject(node):
 			s.RPCSid = e.Sid
 		case e.Kind == KindSub && e.Subject == SubjDiscover:
 			s.DiscSid = e.Sid
 		case e.Kind == KindPub && e.Subject == SubjHello:
 			if s.RPCSid == "" || s.DiscSid == "" {
-				return s, Contractf("hello published before both SUBs")
+				return Contractf("hello published before both SUBs")
 			}
 			if err := json.Unmarshal(e.Data, &s.Hello); err != nil {
-				return s, Contractf("hello is not JSON: %v (%q)", err, e.Data)
+				return Contractf("hello is not JSON: %v (%q)", err, e.Data)
 			}
 			s.HelloSize = e.Size
-			if err := CheckHello(s.Hello, o.Node, c.Transport); err != nil {
-				return s, err
+			if err := CheckHello(s.Hello, node, c.Transport); err != nil {
+				return err
 			}
 		default:
-			return s, Contractf("unexpected %s before the first hello", e)
+			return Contractf("unexpected %s before the first hello", e)
 		}
 	}
 	c.SetAutoPong(true)
-	return s, nil
+	return nil
 }
+
+// Bye is the payload of gomql5.bye.
+type Bye struct {
+	Node    string `json:"node"`
+	Session string `json:"session"`
+}
+
+// ParseBye decodes a gomql5.bye payload and checks that it names node and
+// session and nothing else.
+func ParseBye(data []byte, node, session string) (Bye, error) {
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return Bye{}, Contractf("bye is not JSON: %v (%q)", err, data)
+	}
+	var b Bye
+	_ = json.Unmarshal(data, &b)
+	if len(m) != 2 || b.Node != node || b.Session != session {
+		return b, Contractf("bye %s, want {\"node\":%q,\"session\":%q}", data, node, session)
+	}
+	return b, nil
+}
+
+// ByeConn plays a connection the EA opened only to say bye
+// (ByeOnFreshConnection): after the greeting it must publish gomql5.bye at
+// once, with no SUB and no hello first. The bye is returned undecoded.
+func ByeConn(ctx context.Context, s *Session) (Event, error) {
+	s.C.SetAutoPong(true) // the EA flushes with a PING after the bye
+	e, err := s.Until(ctx, "the bye", func(e Event) bool { return e.Kind == KindSub || e.Kind == KindPub })
+	if err != nil {
+		return e, err
+	}
+	if e.Kind != KindPub || e.Subject != SubjBye || e.Reply != "" {
+		return e, Contractf("bye connection: %s before (or instead of) the bye", e)
+	}
+	return e, nil
+}
+
+// Discover is the MSG Go sends on gomql5.discover to a subscription sid.
+func Discover(sid string) []byte { return Msg(SubjDiscover, sid, "", []byte("{}")) }
 
 // CheckConnect checks the CONNECT options the EA must send.
 func CheckConnect(m map[string]any, user, pass string) error {

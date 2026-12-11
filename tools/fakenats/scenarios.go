@@ -16,17 +16,27 @@ import (
 type scenario struct {
 	id, title string
 	run       func(ctx context.Context, r *runner) error
+	opt       bool // runs only when named in -only (needs other terminal inputs)
+	noSetup   bool // expects no connection at all: no setup, run on its own
 }
 
 var scenarios = []scenario{
-	{"g", "rpc with a reply subject gets exactly one reply with the same id", scenarioG},
-	{"c", "server PING gets PONG (NATS and WebSocket level)", scenarioC},
-	{"b", "MSG split across WebSocket continuation frames", scenarioB},
-	{"a", "INFO, PONG and MSG split at every byte boundary (ws and tcp)", scenarioA},
-	{"e", "server closes the socket: reconnect with a new session hello", scenarioE},
-	{"d", "-ERR 'Authorization Violation': reconnect with backoff, no tight loop", scenarioD},
-	{"f", "WebSocket upgrade refused (HTTP 400): fallback to nats-tcp", scenarioF},
-	{"h", "tiny max_payload: error reply instead of an oversized PUB", scenarioH},
+	{"g", "rpc with a reply subject gets exactly one reply with the same id", scenarioG, false, false},
+	{"c", "server PING gets PONG (NATS and WebSocket level)", scenarioC, false, false},
+	{"b", "MSG split across WebSocket continuation frames", scenarioB, false, false},
+	{"a", "INFO, PONG and MSG split at every byte boundary (ws and tcp)", scenarioA, false, false},
+	{"e", "server closes the socket: reconnect with a new session hello", scenarioE, false, false},
+	{"d", "-ERR 'Authorization Violation': reconnect with backoff, no tight loop", scenarioD, false, false},
+	{"f", "WebSocket upgrade refused (HTTP 400): fallback to nats-tcp", scenarioF, false, false},
+	{"h", "tiny max_payload: error reply instead of an oversized PUB", scenarioH, false, false},
+	{"i", "gomql5.discover gets a hello at once, off the heartbeat schedule", scenarioI, false, false},
+	{"j", "event over max_payload: dropped and logged, the connection stays up", scenarioJ, false, false},
+	{"k", "silent server (no PONG, no FIN/RST): the EA's PINGs find it dead, it reconnects", scenarioK, false, false},
+	{"y", "bye on OnDeinit: own connection, new connection, none for an unannounced session", scenarioY, false, false},
+	{"z", "bye when the terminal shuts down", scenarioZ, false, false},
+	{"w", "InpNatsWsPort=0: TCP only, no WebSocket attempt", scenarioW, true, false},
+	{"n", "empty InpNode without a login: node 'default', stable", scenarioN, true, false},
+	{"v", "invalid InpNode: refused at init, no connection", scenarioV, true, true},
 }
 
 // accept waits for the EA's next connection and checks its transport.

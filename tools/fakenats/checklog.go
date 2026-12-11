@@ -73,6 +73,9 @@ var (
 	reAuthFail  = regexp.MustCompile(`GoBridge: NATS connect to \S+ failed: server: 'Authorization Violation'`)
 	reFallback  = regexp.MustCompile(`GoBridge: nats websocket handshake failed \(ws handshake: unexpected status 'HTTP/1\.1 400 Bad Request'\); falling back to nats://`)
 	reTooLarge  = regexp.MustCompile(`GoBridge: response to request (\d+) not sent: payload of (\d+) bytes exceeds the server's max_payload (\d+)`)
+	reEvtDrop   = regexp.MustCompile(`GoBridge: tick event not sent: payload of (\d+) bytes exceeds the server's max_payload (\d+)`)
+	reBye       = regexp.MustCompile(`GoBridge: bye (sent|not confirmed)( on a new connection)? \(node '([^']*)', session ([0-9a-f]{32})\)`)
+	reBadNode   = regexp.MustCompile(`GoBridge: InpNode '(.*)' is not a single subject token`)
 )
 
 // Substrings of EA lines; TestEAStrings pins each to mql5/.
@@ -80,7 +83,31 @@ const (
 	msgDisconnected = "GoBridge: disconnected from NATS ("
 	msgStale        = "stale connection (no PONG)"
 	msgClose1001    = "server closed the connection (1001 t3 going away)"
+	msgInit         = ": will connect to NATS at "
+	msgWebSocket    = "websocket"
+	msgNodeChange   = "GoBridge: node id changes from"
 )
+
+// byeLine finds the bye line for session.
+func byeLine(in []logLine, session string) (logLine, []string, bool) {
+	for _, l := range in {
+		if sm := reBye.FindStringSubmatch(l.Msg); sm != nil && sm[4] == session {
+			return l, sm, true
+		}
+	}
+	return logLine{}, nil, false
+}
+
+// within returns the lines in [from, to].
+func within(in []logLine, from, to time.Time) []logLine {
+	var out []logLine
+	for _, l := range in {
+		if !l.At.Before(from) && !l.At.After(to) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
 
 // factTime reads a time fact written by the scenario (runner.factTime).
 func factTime(res result, k string) (time.Time, error) {
@@ -233,6 +260,177 @@ var logChecks = map[string]logCheck{
 		}
 		return "", fmt.Errorf("no 'response to request 7402 not sent: ... exceeds the server's max_payload %s' line", want)
 	},
+}
+
+func init() {
+	// j: the dropped event is logged with the announced max_payload, and the
+	// connection stays up: no disconnect between lowering max_payload (j_tiny)
+	// and the last check on the connection (j_done); j's teardown follows.
+	logChecks["j"] = func(res result, in []logLine, _ checkCfg) (string, error) {
+		want, size := res.Facts["evt_max_payload"], res.Facts["evt_bytes"]
+		from, err := factTime(res, "j_tiny")
+		if err != nil {
+			return "", err
+		}
+		to, err := factTime(res, "j_done")
+		if err != nil {
+			return "", err
+		}
+		var drop logLine
+		for _, l := range in {
+			if sm := reEvtDrop.FindStringSubmatch(l.Msg); sm != nil {
+				if sm[2] != want {
+					return "", fmt.Errorf("logged max_payload %s, the server announced %s: %s", sm[2], want, l)
+				}
+				if sm[1] != size {
+					return "", fmt.Errorf("logged an event of %s bytes, the server measured %s: %s", sm[1], size, l)
+				}
+				drop = l
+				break
+			}
+		}
+		if drop.At.IsZero() {
+			return "", fmt.Errorf("no 'tick event not sent: payload of %s bytes exceeds the server's max_payload %s' line", size, want)
+		}
+		if l, ok := find(within(in, from, to), msgDisconnected); ok {
+			return "", fmt.Errorf("the connection did not stay up: %s", l)
+		}
+		return fmt.Sprintf("drop logged at %s (%s bytes > %s), no disconnect", drop.At.Format("15:04:05.000"), size, want), nil
+	}
+	// k: the drop is logged as a stale connection, between the moment the
+	// server went silent and the moment it saw the connection close.
+	logChecks["k"] = func(res result, in []logLine, _ checkCfg) (string, error) {
+		from, err := factTime(res, "k_silent")
+		if err != nil {
+			return "", err
+		}
+		to, err := factTime(res, "k_closed")
+		if err != nil {
+			return "", err
+		}
+		var got []logLine
+		for _, l := range within(in, from, to.Add(500*time.Millisecond)) {
+			if strings.Contains(l.Msg, msgDisconnected) {
+				got = append(got, l)
+			}
+		}
+		if len(got) != 1 || !strings.Contains(got[0].Msg, msgStale) {
+			return "", fmt.Errorf("want one 'disconnected from NATS (stale connection (no PONG))' line between %s and %s, got %v",
+				from.Format("15:04:05.000"), to.Format("15:04:05.000"), got)
+		}
+		return fmt.Sprintf("stale drop logged at %s, %s after the server went silent", got[0].At.Format("15:04:05.000"), got[0].At.Sub(from).Round(time.Second)), nil
+	}
+	// y: y1's bye logged as sent on its connection, y2's as sent on a new
+	// connection; between y3's trigger and its end the EA was re-initialised
+	// (an OnInit line) and logged no bye at all.
+	logChecks["y"] = func(res result, in []logLine, _ checkCfg) (string, error) {
+		for _, c := range []struct{ fact, how string }{{"y1_session", ""}, {"y2_session", " on a new connection"}} {
+			sess := res.Facts[c.fact]
+			if sess == "" {
+				return "", fmt.Errorf("results.json has no %q fact", c.fact)
+			}
+			l, sm, ok := byeLine(in, sess)
+			if !ok {
+				return "", fmt.Errorf("no bye line for %s %s", c.fact, sess)
+			}
+			if sm[1] != "sent" || sm[2] != c.how {
+				return "", fmt.Errorf("%s: want 'bye sent%s', got: %s", c.fact, c.how, l)
+			}
+		}
+		from, err := factTime(res, "y3_trigger")
+		if err != nil {
+			return "", err
+		}
+		to, err := factTime(res, "y3_end")
+		if err != nil {
+			return "", err
+		}
+		inits := 0
+		for _, l := range within(in, from, to) {
+			if reBye.MatchString(l.Msg) {
+				return "", fmt.Errorf("y3: a bye line although no session was announced: %s", l)
+			}
+			if strings.Contains(l.Msg, msgInit) {
+				inits++
+			}
+		}
+		if inits == 0 {
+			return "", fmt.Errorf("y3: no OnInit line between %s and %s: the EA was not re-initialised, so the guard was not exercised",
+				from.Format("15:04:05.000"), to.Format("15:04:05.000"))
+		}
+		return "y1 bye sent, y2 bye sent on a new connection, y3 re-initialised without a bye", nil
+	}
+	// z: the shutdown bye is logged as sent, on the path the server saw.
+	logChecks["z"] = func(res result, in []logLine, _ checkCfg) (string, error) {
+		sess := res.Facts["z_session"]
+		l, sm, ok := byeLine(in, sess)
+		if !ok {
+			return "", fmt.Errorf("no bye line for session %s", sess)
+		}
+		how, path := "", res.Facts["z_path"]
+		switch path {
+		case "":
+			return "", fmt.Errorf("the server saw no bye; the EA logged: %s", l)
+		case "new":
+			how = " on a new connection"
+		}
+		if sm[1] != "sent" || sm[2] != how {
+			return "", fmt.Errorf("want 'bye sent%s' (the server saw it on the %s connection), got: %s", how, path, l)
+		}
+		return "shutdown bye logged: " + l.Msg, nil
+	}
+	// w: no WebSocket attempt or fallback logged; every connection nats-tcp.
+	logChecks["w"] = func(res result, in []logLine, _ checkCfg) (string, error) {
+		n := 0
+		for _, l := range in {
+			if strings.Contains(strings.ToLower(l.Msg), msgWebSocket) {
+				return "", fmt.Errorf("a WebSocket attempt logged with InpNatsWsPort=0: %s", l)
+			}
+			if sm := reConnected.FindStringSubmatch(l.Msg); sm != nil {
+				if sm[1] != "nats-tcp" {
+					return "", fmt.Errorf("connected via %s with InpNatsWsPort=0: %s", sm[1], l)
+				}
+				n++
+			}
+		}
+		return fmt.Sprintf("%d connections via nats-tcp, no WebSocket line", n), nil
+	}
+	// n: connected as node 'default', no node change.
+	logChecks["n"] = func(res result, in []logLine, _ checkCfg) (string, error) {
+		n := 0
+		for _, l := range in {
+			if strings.Contains(l.Msg, msgNodeChange) {
+				return "", fmt.Errorf("node changed: %s", l)
+			}
+			if sm := reConnected.FindStringSubmatch(l.Msg); sm != nil {
+				if sm[2] != "default" {
+					return "", fmt.Errorf("connected as node %q, want 'default': %s", sm[2], l)
+				}
+				n++
+			}
+		}
+		if n == 0 {
+			return "", fmt.Errorf("no 'connected to NATS' line")
+		}
+		return fmt.Sprintf("%d connections as node 'default', no node change", n), nil
+	}
+	// v: the refusal names the value; the EA never started connecting.
+	logChecks["v"] = func(res result, in []logLine, _ checkCfg) (string, error) {
+		node := res.Facts["node"]
+		var refused logLine
+		for _, l := range in {
+			if sm := reBadNode.FindStringSubmatch(l.Msg); sm != nil && sm[1] == node {
+				refused = l
+			}
+			if strings.Contains(l.Msg, msgInit) || reConnected.MatchString(l.Msg) {
+				return "", fmt.Errorf("InpNode %q was accepted: %s", node, l)
+			}
+		}
+		if refused.At.IsZero() {
+			return "", fmt.Errorf("no \"InpNode '%s' is not a single subject token\" line (did the EA start?)", node)
+		}
+		return "refusal logged: " + refused.Msg, nil
+	}
 }
 
 func find(in []logLine, sub string) (logLine, bool) {

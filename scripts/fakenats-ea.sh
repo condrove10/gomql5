@@ -1,16 +1,24 @@
 #!/bin/bash
 # fakenats-ea.sh - the real, compiled GoBridge EA (InpTransport=nats) against
 # a scripted fake NATS server (tools/fakenats). Both run in containers on a
-# private docker network. The fake server plays fault scenarios a-h (see
-# tools/fakenats/main.go) and checks what the EA puts on the wire. Then
+# private docker network. The fake server plays fault and lifecycle scenarios
+# (see tools/fakenats/main.go) and checks what the EA puts on the wire. Then
 # `fakenats checklog` reads the EA's Experts log (MQL5/Logs) and checks the
 # EA's own account of each scenario. Every check prints an "ok" or "FAIL" line.
 #
 # Usage: scripts/fakenats-ea.sh [options]
-#   --only a,c       scenarios to run (default: all, in the order g,c,b,a,e,d,f,h)
+#   --only a,c       scenarios to run (default: all but w, n and v, in the order
+#                    g,c,b,a,e,d,f,h,i,j,k,y,z)
+#   --ws-port N      NATS_WS_PORT for the terminal (default 8080; 0 = TCP only,
+#                    for scenario w)
+#   --node VALUE     GOBRIDGE_NODE for the terminal (default t3). An empty value
+#                    leaves it unset, so the EA picks its own node ('default'
+#                    without a login; scenario n). An invalid one is for v.
 #   --mql5 DIR       EA sources, bind-mounted on /opt/gobridge/mql5 and compiled
 #                    by the container's MetaEditor at start (default: this
-#                    checkout's mql5/, so the image's own copy never matters)
+#                    checkout's mql5/, so the image's own copy never matters).
+#                    The checkout's docker/mt5/lib.sh (UI coordinates) is
+#                    bind-mounted over the image's copy the same way.
 #   --image TAG      terminal image (default $E2E_IMAGE, else gomql5/mt5:local).
 #                    It is built (scripts/e2e.sh --build --image-only) when it is
 #                    missing or its entrypoint predates GOBRIDGE_TRANSPORT=nats
@@ -23,6 +31,12 @@
 #                    one that does not fit the EA's deadlines)
 #   --keep           leave the containers and the network in place
 #
+# Scenarios y and z ask this script to act on the terminal: the fake server
+# prints "fakenats: TRIGGER reinit|stop <n>", the script re-initialises the EA
+# (switches its chart between M5 and M1, ui_ea_chart_timeframe in
+# docker/mt5/lib.sh, under the UI lock) or stops the container, and answers
+# with <out>/trigger-<n>.done.
+#
 # Exit 0 = every scenario and every log check passed; 1 = a check failed or the
 # run broke (reason printed); 2 = bad usage. Evidence: fakenats.log (server
 # output), events.log (every operation per connection), results.json,
@@ -32,6 +46,7 @@ cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 
 GAP="" ONLY="" MQL5="$ROOT/mql5" IMAGE=${E2E_IMAGE:-gomql5/mt5:local} BUILD=0 KEEP=0 TIMEOUT=600 OUT="" ID=""
+WS_PORT=8080 NODE=t3
 while [ $# -gt 0 ]; do
   case $1 in
     --only) ONLY=$2; shift ;;
@@ -42,6 +57,8 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift ;;
     --timeout) TIMEOUT=$2; shift ;;
     --gap) GAP=$2; shift ;;
+    --ws-port) WS_PORT=$2; shift ;;
+    --node) NODE=$2; shift ;;
     --keep) KEEP=1 ;;
     -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     *) echo "fakenats-ea: unknown option $1" >&2; exit 2 ;;
@@ -57,7 +74,12 @@ OUT="${OUT:-e2e-out/fakenats-$TS}"
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 NET=$ID-net FAKE=$ID-fake MT5=$ID-mt5
-NODE=t3
+[[ "$WS_PORT" =~ ^[0-9]+$ ]] || { echo "fakenats-ea: bad --ws-port '$WS_PORT'" >&2; exit 2; }
+# The node the fake server expects: the EA's own choice when GOBRIDGE_NODE is
+# unset (no login in this container).
+FAKE_NODE=${NODE:-default}
+node_env=()
+[ -n "$NODE" ] && node_env=(-e "GOBRIDGE_NODE=$NODE")
 # A throwaway password: CONNECT must carry it, nothing else uses it.
 PASS=t3-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 
@@ -93,22 +115,65 @@ trap cleanup EXIT
 docker network create "$NET" >/dev/null
 docker run -d --name "$FAKE" --network "$NET" --user "$(id -u):$(id -g)" \
   -v "$OUT:/out" -e FAKENATS_PASS="$PASS" --entrypoint /out/fakenats "$IMAGE" \
-  run -out /out -node "$NODE" -user ea -first "${TIMEOUT}s" ${ONLY:+-only "$ONLY"} ${GAP:+-gap "$GAP"} >/dev/null
+  run -out /out -node "$FAKE_NODE" -user ea -first "${TIMEOUT}s" ${ONLY:+-only "$ONLY"} ${GAP:+-gap "$GAP"} >/dev/null
 docker logs -f "$FAKE" 2>&1 | tee "$OUT/fakenats.log" &
 FOLLOW=$!
 docker run -d --name "$MT5" --network "$NET" --shm-size 512m \
-  -v "$MQL5:/opt/gobridge/mql5:ro" \
-  -e GOBRIDGE_TRANSPORT=nats -e NATS_HOST="$FAKE" -e NATS_EA_USER=ea -e NATS_EA_PASS="$PASS" \
-  -e GOBRIDGE_NODE="$NODE" "$IMAGE" >/dev/null
+  -v "$MQL5:/opt/gobridge/mql5:ro" -v "$ROOT/docker/mt5/lib.sh:/usr/local/lib/gomql5/lib.sh:ro" \
+  -e GOBRIDGE_TRANSPORT=nats -e NATS_HOST="$FAKE" -e NATS_WS_PORT="$WS_PORT" -e NATS_EA_USER=ea -e NATS_EA_PASS="$PASS" \
+  "${node_env[@]}" "$IMAGE" >/dev/null
 say "terminal $MT5 (EA sources $MQL5), fake server $FAKE, network $NET"
+
+# --- triggers ------------------------------------------------------------------
+# The fake server asks for an action with "fakenats: TRIGGER <action> <n>" and
+# waits for <out>/trigger-<n>.done ("rc=<status>"). reinit switches the EA's
+# chart to M5, the next one back to M1 (a timeframe change re-initialises the
+# EA in place: OnDeinit, OnInit); stop is the docker stop that ends a run,
+# done while the fake still listens.
+TRIGGERED=0 STOPPING=0 STOP_PID="" TF=M1
+handle_triggers() {
+  local action n rc
+  while read -r _ _ action n; do
+    [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt "$TRIGGERED" ] || continue
+    TRIGGERED=$n
+    case $action in
+      reinit)
+        if [ $TF = M1 ]; then TF=M5; else TF=M1; fi
+        say "trigger $n: re-initialising the EA (its chart to $TF)"
+        rc=0
+        docker exec "$MT5" bash -c 'source /usr/local/lib/gomql5/lib.sh; ui_lock 120 && ui_ea_chart_timeframe "$1"' _ "$TF" || rc=$?
+        printf 'rc=%s\n' "$rc" >"$OUT/trigger-$n.done"
+        ;;
+      stop)
+        say "trigger $n: stopping the terminal"
+        STOPPING=1
+        (
+          rc=0
+          docker stop -t 60 "$MT5" >/dev/null || rc=$?
+          printf 'rc=%s\n' "$rc" >"$OUT/trigger-$n.done"
+        ) &
+        STOP_PID=$!
+        ;;
+      *) printf 'rc=unknown-action\n' >"$OUT/trigger-$n.done" ;;
+    esac
+  done < <(docker logs "$FAKE" 2>/dev/null | grep '^fakenats: TRIGGER ' || true)
+}
 
 # --- wait for the fake server to finish ----------------------------------------
 # Its own deadlines bound every step; this loop only stops early when the
-# terminal cannot run the EA at all.
+# terminal cannot run the EA at all. Triggers are answered within half a
+# second; the other checks run every 2 s.
 reason=""
 compiled=0
 deadline=$((SECONDS + TIMEOUT + 1800))
+tick=0
 while [ "$(docker inspect -f '{{.State.Running}}' "$FAKE" 2>/dev/null)" = "true" ]; do
+  handle_triggers
+  tick=$((tick + 1))
+  if [ $((tick % 4)) != 0 ]; then
+    sleep 0.5
+    continue
+  fi
   if [ $compiled = 0 ] && docker logs "$MT5" 2>&1 | grep -q 'Result:'; then
     compiled=1
     say "MetaEditor: $(docker logs "$MT5" 2>&1 | grep -m1 'Result:')"
@@ -116,12 +181,13 @@ while [ "$(docker inspect -f '{{.State.Running}}' "$FAKE" 2>/dev/null)" = "true"
   if docker logs "$MT5" 2>&1 | grep -qE 'compilation failed|cannot resolve'; then
     reason="terminal container: $(docker logs "$MT5" 2>&1 | grep -E 'compilation failed|cannot resolve' | head -1)"; break
   fi
-  if [ "$(docker inspect -f '{{.State.Running}}' "$MT5" 2>/dev/null)" != "true" ]; then
+  if [ $STOPPING = 0 ] && [ "$(docker inspect -f '{{.State.Running}}' "$MT5" 2>/dev/null)" != "true" ]; then
     reason="terminal container exited"; break
   fi
   [ $SECONDS -lt $deadline ] || { reason="fake server still running after $((TIMEOUT + 1800))s"; break; }
-  sleep 2
+  sleep 0.5
 done
+[ -n "$STOP_PID" ] && wait "$STOP_PID" 2>/dev/null || true
 fake_rc=$(docker inspect -f '{{.State.ExitCode}}' "$FAKE" 2>/dev/null || echo 1)
 [ -n "$reason" ] && fake_rc=1
 kill "$FOLLOW" 2>/dev/null || true

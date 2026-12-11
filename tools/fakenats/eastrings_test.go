@@ -110,6 +110,51 @@ func TestEAStrings(t *testing.T) {
 	lit(fTooLarge)
 	matches("too large", reTooLarge, render(fNotSent, "7402", render(fTooLarge, "459", "320")))
 
+	// log-j: the dropped event.
+	const fEvtNotSent = "GoBridge: %s event not sent: %s"
+	lit(fEvtNotSent)
+	if !strings.Contains(src, `NatsEvent("tick",`) {
+		t.Errorf("the EA source does not publish tick events through NatsEvent(\"tick\", ...)")
+	}
+	matches("event drop", reEvtDrop, render(fEvtNotSent, "tick", render(fTooLarge, "175", "123")))
+
+	// log-y, log-z: the bye line, on the session's connection or a new one.
+	const fBye = "GoBridge: bye %s%s (node '%s', session %s)"
+	lit(fBye)
+	lit("sent")
+	lit(" on a new connection")
+	for _, how := range []string{"", " on a new connection"} {
+		l := render(fBye, "sent", how, "t3", sessA)
+		if sm := reBye.FindStringSubmatch(l); sm == nil || sm[1] != "sent" || sm[2] != how || sm[3] != "t3" || sm[4] != sessA {
+			t.Errorf("bye: %q gives submatches %q", l, sm)
+		}
+	}
+	// The bye connection's CONNECT name (byeConn, y3).
+	if !strings.Contains(src, `"gomql5-ea-"+g_node+"-bye"`) || !strings.Contains(src, `"gomql5-ea-"+g_node,`) {
+		t.Errorf("the EA source does not name its connections gomql5-ea-<node> and gomql5-ea-<node>-bye")
+	}
+
+	// log-v: the refusal; log-y, log-v: the OnInit line.
+	const fBadNode = "GoBridge: InpNode '%s' is not a single subject token (letters, digits, '-', '_')"
+	lit(fBadNode)
+	if sm := reBadNode.FindStringSubmatch(render(fBadNode, "a b")); sm == nil || sm[1] != "a b" {
+		t.Errorf("bad node: submatches %q", sm)
+	}
+	const fInit = "GoBridge %s: will connect to NATS at %s (ws port %u, tcp port %u)"
+	lit(fInit)
+	contains("init", render(fInit, "0.1.0", "172.30.0.2", "8080", "4222"), msgInit)
+
+	// log-w: both WebSocket fallback lines mention it.
+	const fUnavailable = "GoBridge: nats websocket unavailable (%s); falling back to nats://%s:%u"
+	lit(fUnavailable)
+	contains("ws unavailable", strings.ToLower(render(fUnavailable, "x", "h", "4222")), msgWebSocket)
+	contains("ws fallback", strings.ToLower(render(fFallback, "x", "h", "4222")), msgWebSocket)
+
+	// log-n: the node change.
+	const fNodeChange = "GoBridge: node id changes from '%s' to '%s'; reconnecting"
+	lit(fNodeChange)
+	contains("node change", render(fNodeChange, "default", "1"), msgNodeChange)
+
 	// log-all: every protocol complaint checklog treats as an EA bug is a
 	// message the EA can print.
 	alts := strings.Split(reParseBug.String(), "|")
@@ -138,6 +183,7 @@ func TestEAConstants(t *testing.T) {
 		{`#define\s+WS_HANDSHAKE_MS\s+(\d+)`, eaWSHandshake},
 		{`#define\s+NATS_TIMEOUT_MS\s+(\d+)`, eaNATSStep},
 		{`input\s+int\s+InpTimerMs\s*=\s*(\d+);`, eaTimer},
+		{`#define\s+NATS_PING_MS\s+(\d+)`, eaPing},
 	} {
 		sm := regexp.MustCompile(c.re).FindStringSubmatch(src)
 		if sm == nil {
@@ -148,5 +194,9 @@ func TestEAConstants(t *testing.T) {
 		if got := time.Duration(ms) * time.Millisecond; got != c.want {
 			t.Errorf("%s: the EA has %s, fakenats assumes %s", sm[0], got, c.want)
 		}
+	}
+	// Scenario k counts the unanswered PINGs.
+	if sm := regexp.MustCompile(`#define\s+NATS_MAX_PINGS_OUT\s+(\d+)`).FindStringSubmatch(src); sm == nil || sm[1] != strconv.Itoa(eaMaxPingsOut) {
+		t.Errorf("NATS_MAX_PINGS_OUT: the EA has %q, fakenats assumes %d", sm, eaMaxPingsOut)
 	}
 }
