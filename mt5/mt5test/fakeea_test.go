@@ -28,7 +28,9 @@ func TestFakeEAMatchesMQL5Source(t *testing.T) {
 		t.Errorf("EA oversize message format %q, FakeEA DirectTooLarge %q", f, DirectTooLarge)
 	}
 	sf := one("SendFrameN", ea, `(?s)\nbool SendFrameN\(const string json,int &n\)\s*\{(.*?)\n  \}`)[1]
-	one("SendFrameN refusal", sf, `if\(n<=0 \|\| n>MAX_FRAME\)`)
+	// The whole refusal block: it keeps n (HandleMessage answers with it)
+	// and the connection (the error reply goes out on it).
+	one("SendFrameN refusal", sf, `if\(n<=0 \|\| n>MAX_FRAME\)\s*\{\s*PrintFormat\("GoBridge: refusing to send frame of %d bytes",n\);\s*return false;\s*\}`)
 	if v := one("MAX_FRAME", ea, `#define MAX_FRAME\s+(\d+)`)[1]; v != strconv.Itoa(protocol.DefaultMaxFrame) {
 		t.Errorf("EA MAX_FRAME %s, FakeEA default protocol.DefaultMaxFrame %d", v, protocol.DefaultMaxFrame)
 	}

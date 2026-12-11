@@ -84,8 +84,9 @@ func directEA(t *testing.T, rateFn mt5test.Handler) (*mt5.Server, *mt5test.FakeE
 	return directEAMax(t, 0, rateFn)
 }
 
-// directEAMax is directEA with the EA's MAX_FRAME (FakeEA.MaxFrame).
-func directEAMax(t *testing.T, maxFrame int, rateFn mt5test.Handler) (*mt5.Server, *mt5test.FakeEA) {
+// directEAMax is directEA with the EA's MAX_FRAME (FakeEA.MaxFrame). Each
+// setup runs on the FakeEA before it dials.
+func directEAMax(t *testing.T, maxFrame int, rateFn mt5test.Handler, setup ...func(*mt5test.FakeEA)) (*mt5.Server, *mt5test.FakeEA) {
 	t.Helper()
 	srv, err := mt5.Listen("127.0.0.1:0", mt5.Config{Token: "tok"})
 	if err != nil {
@@ -101,6 +102,9 @@ func directEAMax(t *testing.T, maxFrame int, rateFn mt5test.Handler) (*mt5.Serve
 		return true, nil
 	}
 	ea.Handlers[mt5.MethodCopyRatesFromPos] = rateFn
+	for _, f := range setup {
+		f(ea)
+	}
 	if err := ea.Dial(srv.Addr().String()); err != nil {
 		t.Fatal(err)
 	}
@@ -251,27 +255,53 @@ func TestLargeRefused(t *testing.T) {
 }
 
 func TestLargeRefusedFails(t *testing.T) {
+	refused := func(map[string]any) (any, *protocol.Error) {
+		return nil, &protocol.Error{Code: protocol.ErrCodeFail, Message: "response too large: 5000000 bytes"}
+	}
 	for _, tc := range []struct {
 		name     string
 		maxFrame int
 		h        mt5test.Handler
+		ping     func(ea *mt5test.FakeEA) mt5test.Handler // nil: FakeEA's ping
 		substr   string
 	}{
 		// The old EA: SendFrame refuses the response and nothing comes back.
-		{"dropped", 0, func(map[string]any) (any, *protocol.Error) { return nil, mt5test.NoReply }, "context deadline exceeded"},
+		{"dropped", 0, func(map[string]any) (any, *protocol.Error) { return nil, mt5test.NoReply }, nil, "context deadline exceeded"},
 		// MAX_FRAME is not below the response after all.
-		{"whole result", 0, ratesHandler(bigRates), "byte result, want the EA's \"response too large: \" error"},
+		{"whole result", 0, ratesHandler(bigRates), nil, "byte result, want the EA's \"response too large: \" error"},
 		// Another E_FAIL error is not the refusal.
 		{"other error", 0, func(map[string]any) (any, *protocol.Error) {
 			return nil, &protocol.Error{Code: -1, Message: "result too large for the terminal"}
-		}, "result too large for the terminal"},
+		}, nil, "result too large for the terminal"},
+		// The refusal text under another code is not the EA's E_FAIL refusal.
+		{"refusal text, code -2", 0, func(map[string]any) (any, *protocol.Error) {
+			return nil, &protocol.Error{Code: protocol.ErrCodeInvalidParams, Message: "response too large: 1 bytes"}
+		}, nil, "mt5 error -2: response too large: 1 bytes"},
+		// The refusal comes back, but the connection does not answer after it.
+		{"ping swallowed", 0, refused, func(*mt5test.FakeEA) mt5test.Handler {
+			return func(map[string]any) (any, *protocol.Error) { return nil, mt5test.NoReply }
+		}, "ping after the refused response: mt5: ping: context deadline exceeded"},
+		// The refusal comes back, then the EA drops the connection.
+		{"closed after the refusal", 0, refused, func(ea *mt5test.FakeEA) mt5test.Handler {
+			return func(map[string]any) (any, *protocol.Error) {
+				go ea.Close() // Close waits for the serve loop this handler runs in
+				return nil, mt5test.NoReply
+			}
+		}, "ping after the refused response: mt5: terminal connection closed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv, ea := directEAMax(t, tc.maxFrame, tc.h)
+			var setup []func(*mt5test.FakeEA)
+			if tc.ping != nil {
+				setup = append(setup, func(ea *mt5test.FakeEA) { ea.Handlers["ping"] = tc.ping(ea) })
+			}
+			srv, ea := directEAMax(t, tc.maxFrame, tc.h, setup...)
 			cfg := baseConfig()
 			cfg.Large, cfg.LargeRefused = true, true
-			if tc.name == "dropped" {
+			switch tc.name {
+			case "dropped":
 				cfg.LargeTimeout = 300 * time.Millisecond
+			case "ping swallowed":
+				cfg.TickWait = 300 * time.Millisecond // the ping's wait
 			}
 			_, err := runProbe(t, &probe{cfg: cfg, acc: srv})
 			wantFail(t, err, "large", tc.substr)

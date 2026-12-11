@@ -4,9 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
-	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -222,45 +221,63 @@ func TestRequestTimeout(t *testing.T) {
 
 // A response over the EA's MAX_FRAME comes back as an E_FAIL error at once
 // (docs/protocol.md "Framing"), not as a RequestTimeout, and the connection
-// stays usable.
+// stays usable. The limit is on the whole response envelope: one of exactly
+// MAX_FRAME bytes is sent, one of MAX_FRAME+1 is refused, and the message
+// carries the refused envelope's size.
 func TestOversizeResponseIsError(t *testing.T) {
 	const maxFrame = 4096
+	// overhead is the size of the EA's response envelope around an empty
+	// string result, written out here so it does not come from FakeEA.
+	overhead := func(id int64) int {
+		return len(fmt.Sprintf(`{"type":"res","id":%d,"ok":true,"result":""}`, id))
+	}
 	ea := mt5test.New(token)
 	ea.MaxFrame = maxFrame
+	// "size" is the wanted envelope size in bytes.
 	ea.Handlers["copy_rates_from_pos"] = func(p map[string]any) (any, *protocol.Error) {
-		n, _ := p["count"].(float64)
-		return strings.Repeat("x", int(n)), nil
+		size, _ := p["size"].(float64)
+		id, _ := p["id"].(float64)
+		return strings.Repeat("x", int(size)-overhead(int64(id))), nil
 	}
 	const timeout = 10 * time.Second
 	_, term := setup(t, mt5.Config{RequestTimeout: timeout}, ea)
 	call := func(size int) (json.RawMessage, error) {
 		var raw json.RawMessage
-		err := term.Call(context.Background(), mt5.MethodCopyRatesFromPos, map[string]any{"count": size}, &raw)
+		err := term.Call(context.Background(), mt5.MethodCopyRatesFromPos, map[string]any{"size": size}, &raw)
 		return raw, err
 	}
-	// Just under the limit: the result arrives whole.
-	if raw, err := call(maxFrame - 64); err != nil || len(raw) != maxFrame-64+2 {
-		t.Fatalf("under MAX_FRAME: %d bytes, %v", len(raw), err)
+	// lastOverhead is the envelope overhead of the last copy_rates_from_pos.
+	lastOverhead := func() int {
+		reqs := ea.Requests()
+		for i := len(reqs) - 1; i >= 0; i-- {
+			if reqs[i]["method"] == mt5.MethodCopyRatesFromPos {
+				id, _ := reqs[i]["id"].(float64)
+				return overhead(int64(id))
+			}
+		}
+		t.Fatal("no copy_rates_from_pos request")
+		return 0
 	}
-	start := time.Now()
-	_, err := call(2 * maxFrame)
-	took := time.Since(start)
-	var pe *protocol.Error
-	if !errors.As(err, &pe) || pe.Code != protocol.ErrCodeFail {
-		t.Fatalf("over MAX_FRAME after %v: %v, want an E_FAIL error", took, err)
+	// Exactly MAX_FRAME: the result arrives whole.
+	if raw, err := call(maxFrame); err != nil || len(raw) != maxFrame-lastOverhead()+2 {
+		t.Fatalf("envelope of exactly MAX_FRAME %d: %d byte result, %v; want it sent", maxFrame, len(raw), err)
 	}
-	// Assert the literal wire shape, not the shared FakeEA format const: a
-	// change to that const must fail here as well as in the EA source pin.
-	m := regexp.MustCompile(`^response too large: ([0-9]+) bytes$`).FindStringSubmatch(pe.Message)
-	if m == nil {
-		t.Fatalf("message %q, want \"response too large: <n> bytes\"", pe.Message)
-	}
-	n, err := strconv.Atoi(m[1])
-	if err != nil || n <= maxFrame {
-		t.Fatalf("message %q: n = %d (%v), want n > MAX_FRAME %d", pe.Message, n, err, maxFrame)
-	}
-	if took > timeout/10 {
-		t.Fatalf("error after %v, want well before RequestTimeout %v", took, timeout)
+	for _, size := range []int{maxFrame + 1, 2 * maxFrame} {
+		start := time.Now()
+		_, err := call(size)
+		took := time.Since(start)
+		var pe *protocol.Error
+		if !errors.As(err, &pe) || pe.Code != protocol.ErrCodeFail {
+			t.Fatalf("envelope of %d bytes (MAX_FRAME %d) after %v: %v, want an E_FAIL error", size, maxFrame, took, err)
+		}
+		// The literal wire shape, not the shared FakeEA format const, so a
+		// change to that const fails here as well as in the EA source pin.
+		if want := fmt.Sprintf("response too large: %d bytes", size); pe.Message != want {
+			t.Fatalf("envelope of %d bytes: message %q, want %q", size, pe.Message, want)
+		}
+		if took > timeout/10 {
+			t.Fatalf("envelope of %d bytes: error after %v, want well before RequestTimeout %v", size, took, timeout)
+		}
 	}
 	if _, err := term.Ping(context.Background()); err != nil {
 		t.Fatalf("ping after the refused response: %v", err)
