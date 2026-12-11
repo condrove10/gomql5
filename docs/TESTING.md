@@ -33,6 +33,8 @@ Every command quoted here was run in sessions 1–2 (2026-11-04) against MT5 bui
 | MQL5 compile | runs inside every container start; `scripts/mt5ctl.sh logs compile` | MQL5 syntax/API errors (e.g. `TERMINAL_TRADEAPI_DISABLED` doesn't exist in MQL5) | in e2e |
 | End to end | `scripts/e2e.sh [--build] [--compose] [--transport direct,nats-ws,nats-tcp] [--check large,clients,restart,node,reconnect]` | everything between Go and the real terminal, over each transport; `--check large`: a 5 MB response from the compiled EA (through nats.conf's max_payload for nats-\*); `--check reconnect`: a nats server restart under the real EA (new session, subscriptions renewed); `clients`/`restart`/`node`: a second Go client, a Go restart and a node id change under the real EA | 1–2 min per transport (+~6 min build) |
 | EA NATS client vs. a fake server | `make fakenats-ea` (`scripts/fakenats-ea.sh`) | the compiled EA's WebSocket/NATS client under scripted faults: split frames, server PING, auth errors, socket closes, refused upgrade, max_payload, discover, a silent server, bye on deinit and shutdown; with `--ws-port 0`, `--node`: TCP only, node resolution and validation (§3a) | ~8 min |
+| NATS Go side and shipped config | `go test -race ./mt5/natsbridge/... ./mt5/mt5test/... ./tools/fakenats/...` | per-node users and subjects, hello/bye/discover, heartbeat timeouts, server shutdown; `docker/nats/nats.conf` is loaded by nats-server in `conf_test.go` and `wire_test.go`, and `TestPermissionsShippedConfig` checks its `max_payload` and the Go user's permissions; `WireEA` (the EA's bytes without nats.go) | seconds |
+| Compose NATS overlay | `bash docker/mt5/test/compose_nats_test.sh` | the `:?` guards, the pinned `nats` image, the mounts, the EA and app settings, one network; through `docker compose config`, no daemon | seconds |
 | Visual walkthrough | `scripts/mt5ctl.sh goto …` / `shot` | UI state, dialogs, EA log lines that never reach disk | seconds per screen |
 | Broker / trading | `examples/basic -trade` on a demo account | real trade-server behaviour | **not run yet** |
 
@@ -53,6 +55,7 @@ Proving a check can fail: examples from sessions 1–2, each with a matching tes
 | `docker/mt5/test/e2e_transport_test.sh` (`--check`) | nats liveness checked while the probe restarts it → `FAIL --check large,reconnect over direct,nats-ws: exit 1`; nats published on `127.0.0.1::4222` for reconnect → `nats port not fixed`; no `-disrupt` → `nats probe: …`; reconnect asked of direct → `direct probe: …`; the new session's transport not compared → `FAIL EA reconnects over another transport`; `^tick` as the probe's pass line → `FAIL probe check fails`; `E2E_MQL5` not mounted for nats → `E2E_MQL5 mounts`; check lines not printed → `no large line`; `E2E_LARGE_REFUSED` not passed on → `FAIL E2E_LARGE_REFUSED=1 passes -large-refused` |
 | `docker/mt5/test/transport_test.sh` | preset writing `InpNatsHost=$NATS_HOST` (the unresolved service name) → `FAIL nats defaults` |
 | `docker/mt5/test/compose_nats_test.sh` | `${NATS_EA_PASS:-}` instead of the `:?` guard → `FAIL overlay without NATS_EA_PASS fails`; a profiled `nats` service with `:?` guards in docker-compose.yml → `FAIL base needs no NATS settings` (even with the passwords in `.env`: the test reads `--env-file /dev/null`); `networks: [bridge]` deleted from the overlay's nats → `FAIL one network for nats, mt5 and app`; nats.conf's websocket port 8081 → `FAIL EA WebSocket port defaults to nats.conf's` |
+| `mt5/natsbridge` tests | `TestNewSessionReplacesOld`, `TestBye`, `TestHeartbeatTimeout`: the old terminal not closed, the bye not closing its terminal, or the heartbeat timer never armed → `terminal still open after …`; `beat()` removed → `terminal closed: mt5: terminal connection closed`; `TestAcceptReturnsWhenConnCloses`: `Accept` not returning once the NATS connection closed for good → `Accept still waiting 5s after the Go connection closed for good` |
 | `docker/mt5/test/app_dockerfile_test.sh` | `COPY go.mod ./` without go.sum → `FAIL build stage builds from its COPY lines: … missing go.sum entry … nats.go` |
 | `docker/mt5/test/exectmp_test.sh` | `exectmp.sh` no longer exporting `TMPDIR` → `FAIL noexec TMPDIR (/tmp) is replaced` (and, on a noexec `/tmp`, 12 shell tests fail with `Permission denied`/rc 126); a test whose `mktemp` comes before `source "$(dirname "$0")/exectmp.sh"` → `FAIL <test> makes temp dirs … without sourcing exectmp.sh first` |
 
@@ -303,11 +306,22 @@ without rebuilding the image. The compile log is in the evidence
 ## 3a. EA NATS client against a scripted fake server (`make fakenats-ea`)
 
 ```bash
-scripts/fakenats-ea.sh [--only a,c] [--mql5 DIR] [--gap 30ms] [--keep]
-scripts/fakenats-ea.sh --ws-port 0 --node '' --only w,n
-scripts/fakenats-ea.sh --node 'a.b' --only v      # also '*', '>', 'a b'
-scripts/fakenats-ea.sh --only v --heartbeat-ms 600001   # or below 100: InpHeartbeatMs refused
+scripts/fakenats-ea.sh [--only a,c] [--mql5 DIR] [--gap 30ms] [--keep]   # default: g,c,b,a,e,d,f,h,i,j,k,y,z
+make fakenats-ea ONLY=a,c MQL5=DIR E2E_IMAGE=TAG                          # the same, through make
+scripts/fakenats-ea.sh --ws-port 0 --node '' --only w,n                   # w and n: named, never in the default run
+scripts/fakenats-ea.sh --node 'a.b' --only v                              # v alone; also '*', '>', 'a b', 'hello'
+scripts/fakenats-ea.sh --only v --heartbeat-ms 600001                     # or below 100: InpHeartbeatMs refused
 ```
+
+`w` and `n` are opt-in because they need terminal inputs the default run does
+not set: `--ws-port 0` (no WebSocket port at all) and `--node ''` (no node id,
+so the EA picks `default`). `make fakenats-ea` passes neither flag, so use the
+script for them. `v` expects no connection, so it runs alone (`-only v`). A
+`--heartbeat-ms` outside [100, 600000] is also for `v` alone. Verified on a real
+terminal (Session 8): `--ws-port 0 --node '' --only w,n` printed
+`[fakenats-ea] PASS: 3 server checks and 4 log checks ok`, and
+`--node a.b --only v` passed with `PASS: 1 server checks and 2 log checks ok`.
+Evidence goes to `e2e-out/fakenats-<time>/` (or `--out DIR`).
 
 `tools/fakenats` is a fake NATS server written for this test. It serves NATS
 over TCP and over WebSocket (server side of RFC 6455), and it only does what
@@ -509,6 +523,9 @@ E2E_CA_CERT=/root/.ccr/ca-bundle.crt BASE_IMAGE=mirror.gcr.io/library/debian:tri
 
 ## 7. Known limits of the current checks
 
+* NATS: the open items, with the report each came from, are in
+  `docs/ROADMAP.md` ("NATS transport: open items"). The node-from-login path
+  and NATS over a broker account have not run (no account in the sandbox).
 * Broker login, `order_send`, positions, history and `copy_ticks_range` have
   only been tested against the FakeEA.
 * `allow-host.sh` coordinates are tied to the measured build. When they break,

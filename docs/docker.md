@@ -96,6 +96,56 @@ Verified on the slim image: `scripts/e2e.sh` PASS, `scripts/goldrec-e2e.sh
 `E2E_IMAGE=<tag>` makes both scripts build/run another tag than
 `gomql5/mt5:local`.
 
+## NATS service (`docker-compose.nats.yml`)
+
+The overlay adds a `nats` service and points `mt5` and `app` at it
+(README, "NATS transport"; protocol in `docs/protocol.md`, "NATS transport").
+
+* **Image and config.** `nats:2.15.3`, pinned. `docker/nats/nats.conf` and
+  `docker/nats/users.conf` are mounted read-only at `/etc/nats/`. The config
+  includes the users file and reads the passwords from the environment, so
+  neither file holds a secret.
+* **Ports.** The service has no `ports:`, so nothing is published to the host.
+  Inside the `bridge` network it serves TCP 4222 and WebSocket 8080
+  (`no_tls`, no compression). `max_payload` is 32 MiB, `max_pending` 64 MiB.
+* **Guards.** The overlay requires `NATS_EA_PASS` (the EA's password, passed
+  to the server as `NATS_EA_PASS_default`) and `NATS_GO_PASS` with `:?`. The
+  guards live in the overlay, not in `docker-compose.yml`: Compose v5.8.0
+  interpolates `:?` in every service, active or not, so a NATS service in the
+  base file would make a plain `docker compose up` demand the passwords.
+* **EA settings.** The overlay sets `GOBRIDGE_TRANSPORT=nats`, `NATS_HOST=nats`,
+  `NATS_PORT=4222`, `NATS_WS_PORT` (default 8080), `GOBRIDGE_NODE=default`.
+  `docker/mt5/entrypoint.sh` turns them into `GoBridge.set` (`InpTransport`,
+  `InpNatsHost`, `InpNatsWsPort`, `InpNatsPort`, `InpNatsUser` empty so the EA
+  logs in as `ea-<node>`, `InpNatsPass`, `InpNode`, `InpHeartbeatMs` with
+  default 2000). It resolves `nats` to an IP first, because the terminal's
+  allow-list rejects single-label names.
+* **Fallback.** The EA tries WebSocket on `NATS_WS_PORT`, then TCP 4222. Any
+  port other than 8080 is closed on the `nats` service, so the EA falls back to
+  TCP. `scripts/e2e.sh --transport nats-tcp` uses 8081 for this.
+* **App.** `app` runs `-transport nats -nats-url nats://nats:4222` with
+  `NATS_GO_USER=go` and `NATS_GO_PASS`.
+* **Still required.** `docker-compose.yml` still requires `GOBRIDGE_TOKEN`
+  (`:?`), though NATS does not use it.
+
+Verify the merged configuration without starting anything:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.nats.yml config
+bash docker/mt5/test/compose_nats_test.sh
+```
+
+The shell test checks the guards, the pinned image, the mounts, the EA and app
+settings and the network, with `--env-file /dev/null`.
+
+| symptom | cause |
+|---|---|
+| `required variable NATS_EA_PASS is missing a value` | the overlay was used without `NATS_EA_PASS` in `.env` |
+| `NATS_EA_PASS is required with GOBRIDGE_TRANSPORT=nats` (entrypoint) | the `mt5` service runs without its NATS password |
+| `cannot resolve nats` (entrypoint) | the `nats` service is not on the `mt5` container's network |
+| `GoBridge: nats websocket unavailable (…); falling back to nats://…` | expected when `NATS_WS_PORT` is not 8080, the one port the server opens for WebSocket; with 8080 it means the WebSocket upgrade failed (see `docs/TESTING.md` §3a, scenario f) |
+| `GoBridge: InpNode '…' is not a single subject token …` / `… is reserved …` | `GOBRIDGE_NODE` has a character outside letters, digits, `-`, `_`, or is `hello` or `bye` |
+
 ## Community images seen in a 2026 search
 
 I haven't audited any of these.
