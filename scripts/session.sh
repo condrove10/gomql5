@@ -153,7 +153,9 @@ s_fuzz() {
     rm -f "$OUT/fuzz.tmp"
     # A failing input is saved under <pkg>/testdata/fuzz/<fn>/ : copy it into the bundle.
     [ -d "$pkg/testdata/fuzz/$fn" ] && cp -r "$pkg/testdata/fuzz/$fn" "$OUT/fuzz-crashers-$fn"
-  done < <(grep -rl --include='*_test.go' '^func Fuzz' . | while read -r f; do
+  # Tracked files only: a plain grep -r also walks into git-ignored nested
+  # worktrees (.claude/worktrees/*), whose packages are other modules.
+  done < <(git grep -l '^func Fuzz' -- '*_test.go' | while read -r f; do
     grep -o '^func Fuzz[A-Za-z0-9_]*' "$f" | sed 's/^func //' | while read -r fn; do echo "$(dirname "${f#./}") $fn"; done
   done)
   return $rc
