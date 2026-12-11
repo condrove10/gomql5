@@ -1512,8 +1512,12 @@ func TestSubscribePermissionDenied(t *testing.T) {
 			srv.Close()
 			t.Fatalf("%s: NewServer succeeded although the subscription to %s is refused", user, subj)
 		}
-		if !errors.Is(err, nats.ErrPermissionViolation) || !strings.Contains(err.Error(), `"`+subj+`"`) {
-			t.Fatalf("%s: NewServer err = %v, want nats.ErrPermissionViolation for %q", user, err, subj)
+		// The wrapper names the refused subject: with hello allowed and bye
+		// refused, the bye refusal must not be reported against hello
+		// (subDenied matches the error to its own subject).
+		if !errors.Is(err, nats.ErrPermissionViolation) || !strings.Contains(err.Error(), `"`+subj+`"`) ||
+			!strings.HasPrefix(err.Error(), "natsbridge: subscribe "+subj+": ") {
+			t.Fatalf("%s: NewServer err = %v, want \"natsbridge: subscribe %s: \" and nats.ErrPermissionViolation for %q", user, err, subj, subj)
 		}
 	}
 
@@ -1573,4 +1577,63 @@ func TestAcceptSkipsTerminalReplacedInQueue(t *testing.T) {
 		t.Fatalf("Accept offered session %s (Err %v), want the current session %s", got, term.Err(), h2.Session)
 	}
 	assertOpen(t, term)
+}
+
+// A node refused once is offered after the permission is granted (server
+// config reload): the stale refusal recorded as the connection's LastError
+// must not refuse the next subscription to the same subject.
+func TestSubscribePermissionGrantedAfterReload(t *testing.T) {
+	pub := &server.SubjectPermission{Allow: []string{natsbridge.SubjectDiscover, "gomql5.*.rpc"}}
+	goUser := func(evt string) *server.User {
+		return &server.User{Username: "go", Password: "go", Permissions: &server.Permissions{Publish: pub,
+			Subscribe: &server.SubjectPermission{Allow: []string{natsbridge.SubjectHello, natsbridge.SubjectBye, "_INBOX.>", evt}}}}
+	}
+	opts := localOpts(-1)
+	opts.Users = []*server.User{{Username: "ea", Password: "ea"}, goUser("gomql5.ok.evt.>")}
+	ns := startNATS(t, opts)
+	t.Cleanup(func() { stopNATS(ns) })
+	url := ns.ClientURL()
+	goNC, err := nats.Connect(url, newConnEvents().options(nats.UserInfo("go", "go"))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(goNC.Close)
+	srv, err := natsbridge.NewServer(goNC, natsbridge.Config{HeartbeatTimeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close() })
+	raw, err := nats.Connect(url, nats.UserInfo("ea", "ea"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(raw.Close)
+	pubHello := func(h protocol.Hello) {
+		t.Helper()
+		if err := raw.Publish(natsbridge.SubjectHello, helloBytes(t, h)); err != nil {
+			t.Fatal(err)
+		}
+		if err := raw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	denied := mt5test.NewNATS("late").Hello
+	pubHello(denied)
+	pubHello(mt5test.NewNATS("ok").Hello)
+	if h := accept(t, srv).Hello(); h.Node != "ok" {
+		t.Fatalf("accepted %s, want ok", h.Node)
+	}
+	if !errors.Is(goNC.LastError(), nats.ErrPermissionViolation) {
+		t.Fatalf("LastError = %v, want the refusal of node late", goNC.LastError())
+	}
+	// Grant the node's event subject and announce it again.
+	re := opts.Clone()
+	re.Users = []*server.User{{Username: "ea", Password: "ea"}, goUser("gomql5.*.evt.>")}
+	if err := ns.ReloadOptions(re); err != nil {
+		t.Fatal(err)
+	}
+	pubHello(denied)
+	if h := accept(t, srv).Hello(); h.Node != "late" {
+		t.Fatalf("accepted %s, want late", h.Node)
+	}
 }

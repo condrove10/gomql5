@@ -512,7 +512,7 @@ func TestEAHeartbeatSlowerThanTimeout(t *testing.T) {
 	eventually(t, 5*time.Second, func() bool {
 		return logs.count("WARN", "natsbridge: heartbeat timeout", "node="+node, "session="+ea.Hello.Session) >= rounds
 	}, func() string {
-		return fmt.Sprintf("%d heartbeat-timeout warnings for %s/%s, want >= %d; log:\n%s", logs.count("natsbridge: heartbeat timeout"),
+		return fmt.Sprintf("%d heartbeat-timeout warnings for %s/%s, want >= %d; log:\n%s", logs.count("WARN", "natsbridge: heartbeat timeout"),
 			node, ea.Hello.Session, rounds, strings.Join(logs.lines, "\n"))
 	})
 }
