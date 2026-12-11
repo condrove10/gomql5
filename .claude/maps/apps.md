@@ -129,7 +129,7 @@ flowchart LR
 | Client.Fetch | Method | apps/goldrec/myfxbook/client.go | `func (c *Client) Fetch(ctx` | Login if needed, outlook fetch, one re-login per call on invalid session |
 | Ledger.Reserve | Method | apps/goldrec/myfxbook/ledger.go | `func (l *Ledger) Reserve(` | Records a request before send, or returns ErrBudget |
 | Normalize | Function | apps/goldrec/myfxbook/parse.go | `func Normalize(` | Derives values per symbol; sets Quarantined when a needed field is unreadable |
-| Listen | Function | mt5/server.go | `func Listen(` | Opens the listener the GoBridge EA dials into |
+| Listen | Function | mt5/server.go | `func Listen(addr string, cfg Config)` | Opens the listener the GoBridge EA dials into |
 | ErrLedger | Variable | apps/goldrec/myfxbook/ledger.go | `var ErrLedger = ` | Sentinel for an unusable request ledger; a reservation that fails with it sends nothing |
 | ledgerFault | Struct | apps/goldrec/myfxbook/ledger.go | `type ledgerFault struct` | Keeps the cause's text; Unwrap matches both ErrLedger and the cause |
 | Ledger.reopen | Method | apps/goldrec/myfxbook/ledger.go | `func (l *Ledger) reopen(` | Reloads the ledger file after a failed write; never creates a missing file |
