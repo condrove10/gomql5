@@ -32,6 +32,7 @@ Every command quoted here was run in sessions 1–2 (2026-11-04) against MT5 bui
 | Container shell helpers | `for t in docker/mt5/test/*_test.sh; do bash "$t"; done` | entrypoint/lib logic (`/proc` parsing, name resolution, UI lock) | seconds |
 | MQL5 compile | runs inside every container start; `scripts/mt5ctl.sh logs compile` | MQL5 syntax/API errors (e.g. `TERMINAL_TRADEAPI_DISABLED` doesn't exist in MQL5) | in e2e |
 | End to end | `scripts/e2e.sh [--build] [--compose]` | everything between Go and the real terminal | 1–2 min (+~6 min build) |
+| EA NATS client vs. a fake server | `make fakenats-ea` (`scripts/fakenats-ea.sh`) | the compiled EA's WebSocket/NATS client under scripted faults: split frames, server PING, auth errors, socket closes, refused upgrade, max_payload, discover, a silent server, bye on deinit and shutdown; with `--ws-port 0`, `--node`: TCP only, node resolution and validation (§3a) | ~8 min |
 | Visual walkthrough | `scripts/mt5ctl.sh goto …` / `shot` | UI state, dialogs, EA log lines that never reach disk | seconds per screen |
 | Broker / trading | `examples/basic -trade` on a demo account | real trade-server behaviour | **not run yet** |
 
@@ -175,6 +176,98 @@ This leaves the terminal running afterwards, for use with `mt5ctl.sh`.
 * **On failure:** open `screen.png` first. In the injected-coordinate failure
   it showed the Options dialog stuck open with `127.0.0.1` typed but not
   confirmed, so the cause was visible immediately.
+
+## 3a. EA NATS client against a scripted fake server (`make fakenats-ea`)
+
+```bash
+scripts/fakenats-ea.sh [--only a,c] [--mql5 DIR] [--gap 30ms] [--keep]
+scripts/fakenats-ea.sh --ws-port 0 --node '' --only w,n
+scripts/fakenats-ea.sh --node 'a.b' --only v      # also '*', '>', 'a b'
+```
+
+`tools/fakenats` is a fake NATS server written for this test. It serves NATS
+over TCP and over WebSocket (server side of RFC 6455), and it only does what
+its scenario script says. The script puts the fake server and the real
+terminal on a private network, `<id>-net` (default id `t3-<time>`). The
+terminal compiles the EA from `--mql5` (default: this checkout's `mql5/`),
+which is bind-mounted over the image's copy, so a stale image doesn't matter
+for EA changes.
+
+The fake server checks what reaches the wire:
+
+| id | fault | the EA must |
+|---|---|---|
+| a | the 101 head, INFO, PONG and MSG written one byte per write (`a/ws`, then `a/tcp`), and a MSG sent as one WebSocket frame per byte | reassemble across reads and answer |
+| b | `b0`: the 101 head and the INFO frame in one write; `b1`: a MSG in 4 continuation fragments with a ping in between; `b2`: two MSGs in 3 fragments across the message boundary | parse the frame that came with the handshake, answer every request once and the ping |
+| c | `c/nats`: server `PING` 3 times; `c/ws`: a WebSocket ping | send `PONG` and a pong with the same payload |
+| d | `-ERR 'Authorization Violation'` after CONNECT, 3 times | close within 1 s of the -ERR (not at its 5 s step deadline) and wait `InpReconnectMs` (0.75x to +1 s) between attempts |
+| e | FIN, close frame 1001, RST | echo the close code, reconnect, and announce a new session |
+| f | upgrade answered `400 Bad Request` | fall back to `nats://` within the same attempt (hello `transport=nats-tcp`) |
+| g | 3 pipelined requests plus one without a reply subject | send exactly one reply per reply subject, with the same id, and nothing for the 4th |
+| h | INFO `max_payload` below the size of a `terminal_info` reply | send an error reply that names `max_payload`, never an oversized `PUB` |
+| i | `{}` on `gomql5.discover`, sent right after a heartbeat hello, 3 times | publish its hello (same session) within a quarter of `InpHeartbeatMs`, not at the next heartbeat |
+| j | a tick subscription after an INFO that lowers `max_payload` below the tick event (but above the replies) | drop the event and log it, never publish it, keep the connection (ping answered, heartbeat resumes) |
+| k | the server goes silent: it keeps reading but answers nothing, not even PONG, and never closes | send a PING every `NATS_PING_MS` (20 s), drop the connection when the 4th is due with 3 unanswered (`NATS_MAX_PINGS_OUT`), reconnect with a new session |
+| y | the script re-initialises the EA (its chart's timeframe, `ui_ea_chart_timeframe`), 3 times | `y1`: `gomql5.bye {node, session}` on the session's connection, flushed, no second bye; `y2` (the server resets the connection on the bye and never answers the flush): the same bye again on a new connection named `gomql5-ea-<node>-bye`, with no SUB or hello; `y3` (session lost, the reconnect held before PONG): no bye at all |
+| z | `docker stop` (the terminal closes) | the bye reaches the server; the terminal invalidates the EA's socket first (5270), so it comes on a new connection |
+| w | (`--ws-port 0`) | connect over `nats-tcp` only: the WebSocket port is never dialled |
+| n | (`--node ''`, no account) | resolve the node to `default` (SUB `gomql5.default.rpc`) and keep it over heartbeats |
+| v | (`--node <invalid>`, run alone) | refuse the input at OnInit: no connection for 3 min, no "will connect" line |
+
+A failure names the step (`a/ws`, `b1`, `c/ws`, ...). Scenarios a and b
+control the writes, not the EA's reads: one write per byte (a) or per
+fragment (b2), each followed by the trickle gap. Read boundaries are not
+observed. The network stack may still coalesce writes, and the EA's parser
+accepts any split, so a run whose writes were coalesced passes as well. The
+trickle gap (`--gap`, default 30ms) must exceed the EA's 10 ms timer and fit
+the trickled INFO in 60% of its 5 s `NATS_TIMEOUT_MS`, so at most 50ms; the
+101 head uses a shorter gap where needed to fit 60% of `WS_HANDSHAKE_MS`.
+Wherever a scenario waits for quiet heartbeats (setup, g, h, i, j, n), each
+hello is decoded and checked: a valid hello of the connection's node and
+transport, the handshake's session, and about `InpHeartbeatMs` after the
+previous hello (0.75x to 1.25x, plus 20 ms). Setup retries a first
+handshake that fails because the connection ended, timed out or a heartbeat
+came off schedule (the terminal invalidates sockets while the allow-list is
+confirmed), never one where the EA broke the contract.
+
+The scenario code is tested without a terminal as well: `go test
+./tools/fakenats/` runs d, i, k and n against `simEA` (`simea_test.go`), an
+in-process stand-in for the EA on short clocks, once as the EA behaves and
+once per injected fault (socket held after `-ERR`, tight or long backoff, one
+PING too many, slow PINGs, a new session per heartbeat, a slow or fast
+heartbeat, discover ignored). Each fault must fail with its own message.
+
+Then `fakenats checklog` reads the EA's Experts log (`MQL5/Logs`). Every
+session the server accepted must appear there with its transport. No runtime
+error and no EA-side protocol complaint is allowed. Scenarios a, c, d, e, f
+and h must also leave their own account: no step timeout while bytes were
+trickled (a), no disconnect while the server pinged (c), the auth failures
+and their spacing (d), exactly one disconnect per server-side end, the 1001
+one with its code and reason (e), the fallback reason (f), and the
+max_payload refusal (h), the dropped event with the announced max_payload and
+no disconnect (j), the stale drop (k), the bye lines and their path (y, z), and
+for y3 an OnInit line with no bye (proof the re-init happened), no WebSocket
+line (w), node 'default' (n), and the refusal naming the value (v).
+`go test ./tools/fakenats` pins every EA message and deadline these checks
+rely on to `mql5/`.
+
+y and z need the script to act on the terminal: the fake server prints
+`fakenats: TRIGGER reinit|stop <n>` and waits for `<out>/trigger-<n>.done`.
+The script bind-mounts the checkout's `docker/mt5/lib.sh` (UI coordinates) for
+that. The node-from-login path (and the login race that ends on 'default') is
+not covered: it needs a broker account.
+
+* **Output:** one `ok`/`FAIL` line per scenario and per log check, then
+  `PASS`/`FAIL`.
+* **Evidence:** `e2e-out/fakenats-<time>/`:
+  * `fakenats.log`, `events.log` (every operation, per connection; the
+    CONNECT password is redacted)
+  * `results.json`
+  * `container.log` (MetaEditor's `Result:` line)
+  * `mql5-logs/`, `logcheck.log`
+
+**Proving a scenario can fail:** copy `mql5/`, break the copy, and pass it
+with `--mql5 <copy> --only <id>`.
 
 ## 4. Visual walkthrough (`scripts/mt5ctl.sh`)
 

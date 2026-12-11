@@ -22,6 +22,12 @@ UI_TOOLBOX_TAB_JOURNAL="472 993"  # bottom Toolbox: "Journal" tab (terminal log)
 # and Experts/Journal move right (measured on a user's FTMO-Demo screenshot, build 6300).
 UI_TOOLBOX_TAB_EXPERTS_ACCOUNT="656 993"
 UI_TOOLBOX_TAB_JOURNAL_ACCOUNT="712 993"
+# The chart the start-up config attaches GoBridge to (EURUSD,M1 by default) is
+# the bottom-right tile of the default layout; the toolbar's timeframe buttons
+# act on the active chart. Measured on build 6368 (scripts/fakenats-ea.sh, y).
+UI_EA_CHART="1000 600"            # inside the EA's chart window
+UI_TF_M1="1098 62"                # toolbar: M1
+UI_TF_M5="1127 62"                # toolbar: M5
 
 # --- crop regions for screenshots (ImageMagick geometry WxH+X+Y) ---------------
 UI_CROP_OPTIONS="620x380+350+395"  # whole Options dialog
@@ -92,6 +98,21 @@ ui_options_add_url() {
 }
 
 ui_options_ok() { ui_click $UI_OPTIONS_OK; sleep 1; }
+
+# ui_ea_chart_timeframe M1|M5: activate the EA's chart and switch its
+# timeframe. The terminal then re-initialises the EA in place (OnDeinit, then
+# OnInit, reason REASON_CHARTCHANGE) without touching its sockets.
+ui_ea_chart_timeframe() {
+  local tf
+  case "$1" in
+    M1) tf=$UI_TF_M1 ;;
+    M5) tf=$UI_TF_M5 ;;
+    *) return 2 ;;
+  esac
+  ui_dismiss
+  ui_click $UI_EA_CHART; sleep 1
+  ui_click $tf; sleep 1
+}
 
 # True when an account is authorized: the main window title then reads
 # "<login> - <server>: Demo Account - Read Only - …" (or "Real Account");
