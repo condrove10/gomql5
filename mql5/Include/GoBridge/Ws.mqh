@@ -302,6 +302,14 @@ private:
                return Fail("ws: bad control frame");
             if(op==WS_OP_CLOSE)
               {
+               // Read the code and reason before echoing: a failed echo (the
+               // server is already gone, as on nats-server shutdown) Drop()s,
+               // which empties m_rx; reading it afterwards was "array out of
+               // range" and stopped the EA.
+               string why="ws: server closed the connection";
+               if(plen>=2)
+                  why=StringFormat("ws: server closed the connection (%d%s%s)",((int)m_rx[ps]<<8)|(int)m_rx[ps+1],
+                                   plen>2 ? " " : "",plen>2 ? CharArrayToString(m_rx,ps+2,plen-2,CP_UTF8) : "");
                if(!m_close_sent)
                  {
                   uchar body[];
@@ -310,10 +318,6 @@ private:
                      BytesAppend(body,m_rx,ps,2); // echo the status code
                   SendFrame(WS_OP_CLOSE,body,ArraySize(body));
                  }
-               string why="ws: server closed the connection";
-               if(plen>=2)
-                  why=StringFormat("ws: server closed the connection (%d%s%s)",((int)m_rx[ps]<<8)|(int)m_rx[ps+1],
-                                   plen>2 ? " " : "",plen>2 ? CharArrayToString(m_rx,ps+2,plen-2,CP_UTF8) : "");
                m_err=why;
                Drop();
                return false;

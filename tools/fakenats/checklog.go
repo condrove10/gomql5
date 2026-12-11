@@ -193,14 +193,15 @@ var logChecks = map[string]logCheck{
 		}
 		return fmt.Sprintf("%d auth failures logged, %s apart", len(at), strings.Join(gaps, ", ")), nil
 	},
-	// e: each of the three ends (facts end_<x>, then accept_<x> for the
+	// e: each of the four ends (facts end_<x>, then accept_<x> for the
 	// reconnection) must be logged as exactly one disconnect in
-	// [end - 500ms, accept]; the 1001 one with the server's code and reason.
+	// [end - 500ms, accept]; the two 1001 ones with the server's code and
+	// reason.
 	// The previous scenario's teardown and e's own final close fall outside
 	// those slots.
 	"e": func(res result, in []logLine, _ checkCfg) (string, error) {
 		var notes []string
-		for _, end := range []string{"fin", "1001", "rst"} {
+		for _, end := range []string{"fin", "1001", "rst", "1001fin"} {
 			from, err := factTime(res, "end_"+end)
 			if err != nil {
 				return "", err
@@ -219,8 +220,8 @@ var logChecks = map[string]logCheck{
 				return "", fmt.Errorf("end %s: %d disconnect lines between %s and the reconnection at %s, want 1 %v",
 					end, len(got), from.Format("15:04:05.000"), to.Format("15:04:05.000"), got)
 			}
-			if end == "1001" && !strings.Contains(got[0].Msg, msgClose1001) {
-				return "", fmt.Errorf("end 1001: the disconnect does not report the server's close code and reason: %s", got[0])
+			if strings.HasPrefix(end, "1001") && !strings.Contains(got[0].Msg, msgClose1001) {
+				return "", fmt.Errorf("end %s: the disconnect does not report the server's close code and reason: %s", end, got[0])
 			}
 			notes = append(notes, end+" at "+got[0].At.Format("15:04:05.000"))
 		}

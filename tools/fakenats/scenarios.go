@@ -471,6 +471,19 @@ func scenarioE(ctx context.Context, r *runner) error {
 			return nil
 		}},
 		{"reset (RST)", "rst", func(s *natsfake.Session) error { s.C.Reset(); return nil }},
+		// What nats-server does on shutdown (seen in the e2e reconnect check,
+		// 2026-12-11): a close frame, then the socket is closed without
+		// waiting for the echo. The EA reads the frame, but its echo fails on
+		// the closed socket; that failed send used to empty the receive buffer
+		// the EA was still reading the close code from ("array out of range in
+		// 'Ws.mqh'": the EA stopped and never reconnected).
+		{"WebSocket close 1001, then FIN without waiting for the echo", "1001fin", func(s *natsfake.Session) error {
+			if err := s.C.WriteRaw(natsfake.CloseFrame(1001, "t3 going away")); err != nil {
+				return err
+			}
+			s.C.Close()
+			return nil
+		}},
 	}
 	// checklog (log-e) looks for exactly one disconnect line between each
 	// end_<fact> and the following accept_<fact>.

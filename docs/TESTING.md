@@ -301,7 +301,7 @@ The fake server checks what reaches the wire:
 | b | `b0`: the 101 head and the INFO frame in one write; `b1`: a MSG in 4 continuation fragments with a ping in between; `b2`: two MSGs in 3 fragments across the message boundary | parse the frame that came with the handshake, answer every request once and the ping |
 | c | `c/nats`: server `PING` 3 times; `c/ws`: a WebSocket ping | send `PONG` and a pong with the same payload |
 | d | `-ERR 'Authorization Violation'` after CONNECT, 3 times | close within 1 s of the -ERR (not at its 5 s step deadline) and wait `InpReconnectMs` (0.75x to +1 s) between attempts |
-| e | FIN, close frame 1001, RST | echo the close code, reconnect, and announce a new session |
+| e | FIN, close frame 1001, RST, close frame 1001 then FIN at once (nats-server shutdown) | echo the close code, reconnect, and announce a new session; a failed echo must not stop the EA (it did: `array out of range in 'Ws.mqh' (315,91)`, 2026-12-11) |
 | f | upgrade answered `400 Bad Request` | fall back to `nats://` within the same attempt (hello `transport=nats-tcp`) |
 | g | 3 pipelined requests plus one without a reply subject | send exactly one reply per reply subject, with the same id, and nothing for the 4th |
 | h | INFO `max_payload` below the size of a `terminal_info` reply | send an error reply that names `max_payload`, never an oversized `PUB` |
@@ -342,8 +342,8 @@ session the server accepted must appear there with its transport. No runtime
 error and no EA-side protocol complaint is allowed. Scenarios a, c, d, e, f
 and h must also leave their own account: no step timeout while bytes were
 trickled (a), no disconnect while the server pinged (c), the auth failures
-and their spacing (d), exactly one disconnect per server-side end, the 1001
-one with its code and reason (e), the fallback reason (f), and the
+and their spacing (d), exactly one disconnect per server-side end, the two 1001
+ones with their code and reason (e), the fallback reason (f), and the
 max_payload refusal (h), the dropped event with the announced max_payload and
 no disconnect (j), the stale drop (k), the bye lines and their path (y, z), and
 for y3 an OnInit line with no bye (proof the re-init happened), no WebSocket

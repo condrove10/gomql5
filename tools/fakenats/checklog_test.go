@@ -90,17 +90,18 @@ func TestCheckLog(t *testing.T) {
 	// e: the three ends and their reconnections; the previous scenario's
 	// teardown (+0.01) and e's final close (+9.5) pad the window.
 	e := withFacts(span("e", 0, 9.4), "end_fin", at(2), "accept_fin", at(4), "end_1001", at(4.5), "accept_1001", at(6.5),
-		"end_rst", at(7), "accept_rst", at(9))
+		"end_rst", at(7), "accept_rst", at(9), "end_1001fin", at(9.1), "accept_1001fin", at(9.3))
 	eLines := func(drop ...string) []string {
 		all := map[string]string{
 			"teardown": "+0.01 " + disc("ws: read failed: 5273"),
 			"fin":      "+2.01 " + disc("ws: read failed: 5273"),
 			"1001":     "+4.51 " + disc("ws: server closed the connection (1001 t3 going away)"),
 			"rst":      "+7.01 " + disc("ws: read failed: 5273"),
+			"1001fin":  "+9.11 " + disc("ws: server closed the connection (1001 t3 going away)"),
 			"final":    "+9.5 " + disc("ws: read failed: 5273"),
 		}
 		var out []string
-		for _, k := range []string{"teardown", "fin", "1001", "rst", "final"} {
+		for _, k := range []string{"teardown", "fin", "1001", "rst", "1001fin", "final"} {
 			if !slices.Contains(drop, k) {
 				out = append(out, all[k])
 			}
@@ -161,6 +162,9 @@ func TestCheckLog(t *testing.T) {
 		{"e RST disconnect missing", []result{e}, eLines("rst"), 1, "FAIL log-e: end rst: 0 disconnect lines"},
 		{"e no 1001", []result{e}, append(eLines("1001"), "+4.51 "+disc("ws: read failed: 5273")), 1,
 			"FAIL log-e: end 1001: the disconnect does not report the server's close code"},
+		{"e 1001 then FIN without the code", []result{e}, append(eLines("1001fin"), "+9.11 "+disc("ws: send failed: 5273")), 1,
+			"FAIL log-e: end 1001fin: the disconnect does not report the server's close code"},
+		{"e 1001 then FIN, no disconnect logged", []result{e}, eLines("1001fin"), 1, "FAIL log-e: end 1001fin: 0 disconnect lines"},
 		{"e two disconnects for one end", []result{e}, append(eLines(), "+3 "+disc("peer closed")), 1, "FAIL log-e: end fin: 2 disconnect lines"},
 		{"e no facts", []result{span("e", 0, 9.4)}, eLines(), 1, `FAIL log-e: results.json has no "end_fin" fact`},
 		{"h outside the window", []result{h},
