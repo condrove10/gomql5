@@ -132,6 +132,21 @@ scripts/e2e.sh --build --transport direct,nats-ws,nats-tcp --check large,reconne
 
 `--check` also takes `clients`, `restart` and `node`, which need `nats-*`.
 
+With a broker account (`MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER` in the
+environment or in `.env`, `E2E_ENV` to pick another file), the same run logs
+the terminal in and needs a live tick:
+
+```bash
+scripts/e2e.sh --account --transport nats-ws,nats-tcp
+```
+
+Each transport passes only when the EA ends on the login's node, its hello and
+`account_info` name your login on the expected server, and a live tick (not
+the cached quote) arrives within `LIVE_BUDGET` seconds (default 60). The login
+is printed as `<login>`. A login the broker rejects stops the run at once
+(exit 23) without trying the next transport. `make e2e-live-nats` runs it
+with a session log. Details: `docs/TESTING.md` §3, "With a broker account".
+
 ### Several nodes
 
 Each terminal has a node id: `GOBRIDGE_NODE` (the EA's `InpNode`), else the
@@ -533,6 +548,7 @@ make help
 | `make e2e-live` | recorder with your broker account: passes only when the account (login and server, from the `account` event), the trade-server connection, the window title and fresh ticks all hold (rules L1 to L7 in `docs/TESTING.md`), **within 1 minute** of the terminal starting (`LIVE_BUDGET`). A named run never skips |
 | `make session` | **everything above, in order, into one log** |
 | `make session-live` | env, image, probes, e2e-live (account-focused) |
+| `make e2e-live-nats` | the NATS transports (`nats-ws,nats-tcp`) with your broker account: the EA on the login's node, a live tick within `LIVE_BUDGET` seconds per transport (`scripts/e2e.sh --account`). Not part of `make session` |
 | `make clean`, `make clean-docker` | local outputs; leftover containers and Docker build cache |
 
 ### Running a session and handing it back
