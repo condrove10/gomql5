@@ -620,6 +620,25 @@ func TestHeartbeatTimeoutFromHelloFires(t *testing.T) {
 			t.Fatalf("beating EA offered again as %s", again.RemoteAddr())
 		}
 	})
+	// The later hellos reset the timer to the hello-derived 300 ms, not to
+	// the 6 s default: once the beats stop, the Terminal closes 300 ms after
+	// the last hello, well inside half the default.
+	t.Run("beating then silent", func(t *testing.T) {
+		logs := &logSink{}
+		ea := mt5test.NewNATS(node)
+		ea.HeartbeatInterval = time.Duration(natsbridge.MinHeartbeatMs) * time.Millisecond
+		url := runNATS(t, 0)
+		srv := newServer(t, url, natsbridge.Config{Config: mt5.Config{PingInterval: time.Minute, Logger: slog.New(logs)}})
+		connectEA(t, url, ea)
+		term := acceptWithin(t, srv, 5*time.Second, "the connect hello")
+		waitHellos(t, url, ea.Hello.Session, 3, 10*time.Second)
+		assertOpen(t, term)
+		ea.StopHeartbeat()
+		waitDone(t, term, natsbridge.DefaultHeartbeatTimeout/2)
+		if n := logs.count("WARN natsbridge: heartbeat timeout", "session="+ea.Hello.Session, "after=300ms"); n != 1 {
+			t.Fatalf("%d heartbeat-timeout warnings with after=300ms, want 1; log:\n%s", n, strings.Join(logs.lines, "\n"))
+		}
+	})
 }
 
 // ------------------------------------------------ slow consumers (max_pending)
