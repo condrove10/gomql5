@@ -333,6 +333,11 @@ for lv in ok hang; do
   hasnt "not read-only ($lv): nats-tcp never mentioned" "$OUTPUT" "nats-tcp"
   hasnt "not read-only ($lv): masking holds in the title message" "$OUTPUT" "$LOGIN"
 done
+# The title is masked as a whole number only (title_holds, then the output filter): a
+# longer number holding the login's digits, here in the company name, stays as it is.
+e2e "${ACC[@]}" FAKE_TITLE="$LOGIN - $SRV: Demo Account - Hedge - Broker ${LOGIN}9 Ltd" -- --account --transport nats-ws
+same "not read-only, number in the company: exit 31" "$RC" 31
+has "not read-only, number in the company: only the login masked" "$OUTPUT" "reason=not_read_only: the window title lacks 'Read Only': <login> - $SRV: Demo Account - Hedge - Broker ${LOGIN}9 Ltd; "
 # The words without the phrase are not Read Only (a guard widened to *Read* or *Only*
 # would pass these).
 # "Read Only" outside the mode segment (the one right after "<type> Account - ")

@@ -18,17 +18,30 @@ SERVERS_DAT_HINT="provide a servers.dat that lists it (MT5_SERVERS_DAT=/path/to/
 
 # mask_login TEXT: TEXT with MT5_LOGIN replaced by <login> (goldrec-e2e.sh's
 # window title, e2e.sh's and goldrec-e2e.sh's output), and a numeric login
-# without its leading zeros too (recorder JSON, the EA's node). Unchanged when
-# MT5_LOGIN is empty.
+# without its leading zeros too (recorder JSON, the EA's node). A numeric login
+# matches only as a whole digit run, as in scripts/session-redact.pl: a longer
+# run holding it (time_msc, a price, a volume) is another number and stays as
+# it is; "login=N", "N - Server:", "node=N" and NATS_EA_PASS_N are masked.
+# A non-numeric login is replaced wherever it occurs. Unchanged when MT5_LOGIN
+# is empty. Bytewise (LC_ALL=C): a line that is not valid in the caller's
+# locale is masked all the same.
 mask_login() {
-  local s=$1 bare
-  if [ -n "${MT5_LOGIN:-}" ]; then
-    s=${s//"$MT5_LOGIN"/<login>}
-    bare=${MT5_LOGIN#"${MT5_LOGIN%%[1-9]*}"}
-    # Shorter than 3 digits it would match ordinary numbers (session-redact.pl's rule).
-    if [[ "$MT5_LOGIN" =~ ^0[0-9]*$ ]] && [ ${#bare} -ge 3 ]; then s=${s//"$bare"/<login>}; fi
+  local s=$1 out="" run bare LC_ALL=C
+  if [ -z "${MT5_LOGIN:-}" ]; then printf '%s\n' "$s"; return 0; fi
+  if [[ ! "$MT5_LOGIN" =~ ^[0-9]+$ ]]; then printf '%s\n' "${s//"$MT5_LOGIN"/<login>}"; return 0; fi
+  bare=${MT5_LOGIN#"${MT5_LOGIN%%[1-9]*}"}
+  # Shorter than 3 digits it would match ordinary numbers (session-redact.pl's rule).
+  [ ${#bare} -ge 3 ] || bare=$MT5_LOGIN
+  # bare is a substring of MT5_LOGIN: a line without it holds neither.
+  if [[ "$s" == *"$bare"* ]]; then
+    while [[ "$s" =~ ^([^0-9]*)([0-9]+)(.*)$ ]]; do
+      run=${BASH_REMATCH[2]}
+      out+=${BASH_REMATCH[1]}
+      if [ "$run" = "$MT5_LOGIN" ] || [ "$run" = "$bare" ]; then out+='<login>'; else out+=$run; fi
+      s=${BASH_REMATCH[3]}
+    done
   fi
-  printf '%s\n' "$s"
+  printf '%s\n' "$out$s"
 }
 # mask_login_stream: mask_login on every line of stdin (a last line without
 # its newline included), as it comes.
@@ -53,7 +66,7 @@ title_holds() {
   # rc > 128: timed out (a partial read is dropped); else EOF, MAIN_TITLE as read.
   IFS= read -r -t "$TITLE_READ_TIMEOUT" -u "$fd" MAIN_TITLE || { [ $? -le 128 ] || MAIN_TITLE=""; }
   exec {fd}<&-
-  MAIN_TITLE=${MAIN_TITLE//"$MT5_LOGIN"/<login>}
+  MAIN_TITLE=$(mask_login "$MAIN_TITLE")
   [[ "$MAIN_TITLE" == *"$EXPECT_SERVER"* && "$MAIN_TITLE" == *" Account - "* ]]
 }
 # title_read_only: the read-only guard (decision 2026-11-05: live runs log in with

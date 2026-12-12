@@ -102,6 +102,36 @@ out=$(echo "$text" | LOGIN_VAR_LIST=MT5_LOGIN MT5_LOGIN=0051501230 perl "$root/s
 if [ "$out" = 'login=<login> vol=1515012301 id=951501230 t=<login>.5 ea-<login> <login>' ]; then
   echo 'ok   the login matches only as a whole number'
 else echo "FAIL login masking: $out"; fail=1; fi
+# The same rule on the bash side: scripts/lib/live.sh mask_login, which
+# e2e.sh --account and goldrec-e2e.sh run over all their output. Only a whole
+# digit run is the login: timestamps, prices and volumes holding its digits stay.
+# blm LOGIN TEXT: TEXT through mask_login_stream with MT5_LOGIN=LOGIN, under a
+# UTF-8 locale (the masking must not depend on the caller's).
+blm() { (source "$root/scripts/lib/live.sh"; export LC_ALL=C.UTF-8 MT5_LOGIN=$1; printf '%s' "$2" | mask_login_stream); }
+bash_mask_case() { # NAME LOGIN IN WANT
+  local out
+  out=$(blm "$2" "$3")
+  if [ "$out" = "$4" ]; then echo "ok   mask_login (bash): $1"
+  else echo "FAIL mask_login (bash): $1: got '$out', want '$4'"; fail=1; fi
+}
+bash_mask_case 'numbers holding the login stay intact' 12345678 \
+  'time_msc=1712345678901 bid=2312345678.5 ask=0.123456789 vol=123456789 id=912345678' \
+  'time_msc=1712345678901 bid=2312345678.5 ask=0.123456789 vol=123456789 id=912345678'
+bash_mask_case 'the login on its own is masked' 12345678 \
+  '12345678 login=12345678 node=12345678 /run/secrets/NATS_EA_PASS_12345678 ea-12345678' \
+  '<login> login=<login> node=<login> /run/secrets/NATS_EA_PASS_<login> ea-<login>'
+bash_mask_case 'window title' 12345678 \
+  '12345678 - Broker-Demo: Demo Account - Read Only - Hedge - Broker 2012345678 Ltd' \
+  '<login> - Broker-Demo: Demo Account - Read Only - Hedge - Broker 2012345678 Ltd'
+bash_mask_case 'leading zeros: with and without, longer runs stay' 0051501230 \
+  'login=51501230 raw=0051501230 t=1751501230123 x=00051501230 id=951501230 v=515012301' \
+  'login=<login> raw=<login> t=1751501230123 x=00051501230 id=951501230 v=515012301'
+bash_mask_case 'leading zeros: a bare form under 3 digits is not used' 0012 \
+  '12 0012 112 00120' '12 <login> 112 00120'
+bash_mask_case 'several lines, the last without its newline' 12345678 \
+  $'a 12345678 b\nts=1712345678901\n12345678' $'a <login> b\nts=1712345678901\n<login>'
+bash_mask_case 'a line that is not valid UTF-8' 12345678 \
+  $'\xff\xfe login=12345678 ts=1712345678901' $'\xff\xfe login=<login> ts=1712345678901'
 # Binary evidence that matches a secret cannot be safely rewritten as text.
 mkdir "$T/binary"
 printf '\000synthetic-binary-secret\000' >"$T/binary/evidence.bin"

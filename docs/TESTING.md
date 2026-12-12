@@ -390,7 +390,9 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
   less than `--timeout` (exit 2), and `--account` refuses `bash -x` (exit 2):
   the trace would print `MT5_PASSWORD`.
 * **Masking:** every line the script and its children print has the login
-  replaced by `<login>`. The evidence files (`container.log`,
+  replaced by `<login>`, as a whole number only (with and without leading
+  zeros, as `session-redact.pl` does): a timestamp, price or volume holding
+  its digits stays as it is. The evidence files (`container.log`,
   `terminal.log`, `live/*.jsonl`) hold it, as `e2e-live`'s do.
 * **Rejected login (D3):** each poll reads the journal (`login_failure`).
   When the broker rejects the login, the run stops at once with exit 23
