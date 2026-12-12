@@ -217,8 +217,9 @@ start_terminal() {
     acct+=(-v "$OUT/state:/gomql5-state" -e GOMQL5_STATE_DIR=/gomql5-state)
   fi
   STAGE=$RUN_LABEL
+  # goldrec listens for the direct link; the image's default transport is nats.
   docker run -d --rm --name "$NAME" --network host --shm-size 512m "${acct[@]}" \
-    -e GOBRIDGE_TOKEN=$TOKEN -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT="$PORT" "$IMAGE" >/dev/null
+    -e GOBRIDGE_TRANSPORT=direct -e GOBRIDGE_TOKEN=$TOKEN -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT="$PORT" "$IMAGE" >/dev/null
   # --rm removes the container once the entrypoint exits, so keep its log as it is written.
   : >"$OUT/container-follow.log" # a reused --out: the previous run's lines do not count
   docker logs -f "$NAME" >>"$OUT/container-follow.log" 2>&1 &

@@ -1,7 +1,9 @@
 #!/bin/bash
 # Tests entrypoint.sh's GOBRIDGE_TRANSPORT handling under set -euo pipefail:
-# the transport switch (required variables, PEER_HOST/PEER_PORTS) and the EA
-# preset it writes (InpTransport=nats ... or the direct-mode inputs).
+# the defaults (nats unless GOBRIDGE_TRANSPORT=direct), the transport switch
+# (required variables, PEER_HOST/PEER_PORTS) and the EA preset it writes
+# (InpTransport=nats ... or InpTransport=direct and the direct-mode inputs:
+# the EA's own InpTransport default is nats, so a direct preset must say so).
 # The real resolution block runs between the two, with getent stubbed to give
 # each name its own address, so a preset that writes the unresolved service
 # name (NATS_HOST/GOBRIDGE_HOST) instead of the resolved EA_HOST fails here:
@@ -10,9 +12,11 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 ep="$here/../entrypoint.sh"
+defaults=$(sed -n '/^GOBRIDGE_TRANSPORT=/,/^GOBRIDGE_PORT=/p' "$ep")
 switch=$(sed -n '/^case "\$GOBRIDGE_TRANSPORT" in/,/^esac$/p' "$ep")
 preset=$(sed -n '/^if \[ "\$GOBRIDGE_TRANSPORT" = nats \]; then/,/^fi$/p' "$ep")
 resolve=$(sed -n '/^EA_HOST="\$PEER_HOST"/,/^fi$/p' "$ep")
+[ "$(wc -l <<<"$defaults")" = 3 ] || { echo "FAIL: transport defaults not found: [$defaults]"; exit 1; }
 [ -n "$switch" ] || { echo "FAIL: transport switch not found"; exit 1; }
 [ -n "$preset" ] || { echo "FAIL: preset block not found"; exit 1; }
 [ -n "$resolve" ] || { echo "FAIL: resolution block not found"; exit 1; }
@@ -31,14 +35,12 @@ run() { # env assignments... -> "exit=<code> PEER=<host> PORTS=<ports>" and the 
         *) return 2 ;;
       esac
     }
-    GOBRIDGE_TRANSPORT="${GOBRIDGE_TRANSPORT:-direct}"
-    GOBRIDGE_HOST="${GOBRIDGE_HOST:-host.docker.internal}"
-    GOBRIDGE_PORT="${GOBRIDGE_PORT:-7788}"
     MT5_DIR=/x
     eval "$1"
+    eval "$2"
     echo "PEER=$PEER_HOST PORTS=$PEER_PORTS"
-    eval "$3"
-    eval "$2"' _ "$switch" "$preset" "$resolve" 2>&1
+    eval "$4"
+    eval "$3"' _ "$defaults" "$switch" "$preset" "$resolve" 2>&1
   echo "exit=$?"
 }
 check() { # name, expected-substring, env assignments...
@@ -47,10 +49,14 @@ check() { # name, expected-substring, env assignments...
   out=$(run "$@" | tr '\n' ' ')
   if [[ "$out" == *"$want"* ]]; then echo "ok   $name"; else echo "FAIL $name: $out"; fail=1; fi
 }
-check "direct is the default"            "PEER=h1 PORTS=7788 log: resolved h1 -> 10.0.0.3 InpHost=10.0.0.3 InpPort=7788 InpToken=t exit=0" \
+check "nats is the default"              "PEER=nats PORTS=8080 4222 log: resolved nats -> 10.0.0.2 InpTransport=nats InpNatsHost=10.0.0.2 InpNatsWsPort=8080 InpNatsPort=4222 InpNatsUser= InpNatsPass=p InpNode= InpHeartbeatMs=2000 exit=0" \
+  NATS_EA_PASS=p
+check "default needs NATS_EA_PASS, names the direct opt-in" "NATS_EA_PASS is required with GOBRIDGE_TRANSPORT=nats (the default; GOBRIDGE_TRANSPORT=direct uses GOBRIDGE_TOKEN instead) exit=1" \
   GOBRIDGE_TOKEN=t GOBRIDGE_HOST=h1
-check "direct needs the token"           "GOBRIDGE_TOKEN is required" GOBRIDGE_TRANSPORT=direct
-check "direct without token exits 1"     "exit=1" GOBRIDGE_TRANSPORT=direct
+check "direct opt-in"                    "PEER=h1 PORTS=7788 log: resolved h1 -> 10.0.0.3 InpTransport=direct InpHost=10.0.0.3 InpPort=7788 InpToken=t exit=0" \
+  GOBRIDGE_TRANSPORT=direct GOBRIDGE_TOKEN=t GOBRIDGE_HOST=h1
+check "direct defaults"                  "PEER=host.docker.internal PORTS=7788 " GOBRIDGE_TRANSPORT=direct GOBRIDGE_TOKEN=t
+check "direct needs the token"           "GOBRIDGE_TOKEN is required with GOBRIDGE_TRANSPORT=direct exit=1" GOBRIDGE_TRANSPORT=direct NATS_EA_PASS=p
 check "nats defaults"                    "PEER=nats PORTS=8080 4222 log: resolved nats -> 10.0.0.2 InpTransport=nats InpNatsHost=10.0.0.2 InpNatsWsPort=8080 InpNatsPort=4222 InpNatsUser= InpNatsPass=p InpNode= InpHeartbeatMs=2000 exit=0" \
   GOBRIDGE_TRANSPORT=nats NATS_EA_PASS=p
 check "nats overrides"                   "PEER=n1 PORTS=0 4223 log: resolved n1 -> 10.0.0.4 InpTransport=nats InpNatsHost=10.0.0.4 InpNatsWsPort=0 InpNatsPort=4223 InpNatsUser=u InpNatsPass=p InpNode=node-1 InpHeartbeatMs=500 exit=0" \
@@ -61,5 +67,9 @@ check "nats unresolvable host exits 1"   "log: cannot resolve no-such-nats exit=
   GOBRIDGE_TRANSPORT=nats NATS_HOST=no-such-nats NATS_EA_PASS=p
 check "nats needs no token"              "exit=0" GOBRIDGE_TRANSPORT=nats NATS_EA_PASS=p
 check "nats needs NATS_EA_PASS"          "NATS_EA_PASS is required" GOBRIDGE_TRANSPORT=nats GOBRIDGE_TOKEN=t
+# The EA's own default (a chart without a preset): nats, as the image's.
+mq5="$here/../../../mql5/Experts/GoBridge/GoBridge.mq5"
+eadef=$(sed -n 's/^input string InpTransport *= *"\([^"]*\)";.*/\1/p' "$mq5")
+if [ "$eadef" = nats ]; then echo "ok   EA InpTransport default is nats"; else echo "FAIL EA InpTransport default: got [$eadef] want [nats]"; fail=1; fi
 check "unknown transport exits 1"        "must be 'direct' or 'nats' (got 'grpc') exit=1" GOBRIDGE_TRANSPORT=grpc GOBRIDGE_TOKEN=t
 exit $fail

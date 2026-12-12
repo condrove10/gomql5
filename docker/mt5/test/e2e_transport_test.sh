@@ -2,10 +2,15 @@
 # Tests scripts/e2e.sh --transport (direct, nats-ws, nats-tcp, comma lists),
 # --id and --compose without a terminal: a fake `docker` and a fake `go` on
 # PATH record every call. The fake terminal (docker run of the mt5 image)
-# decides the EA's transport the way the real EA does (GOBRIDGE_TRANSPORT=nats:
-# NATS_WS_PORT = the websocket port docker/nats/nats.conf opens -> nats-ws,
-# any other port -> nats-tcp) and hands it to the fake Go app through a FIFO,
-# which then prints the hello, the NATS line and a tick like examples/basic.
+# decides the EA's transport the way the real EA does (GOBRIDGE_TRANSPORT, else
+# the entrypoint's default; nats: NATS_WS_PORT = the websocket port
+# docker/nats/nats.conf opens -> nats-ws, any other port -> nats-tcp) and hands
+# it to the fake Go app through a FIFO, which then prints the hello, the NATS
+# line and a tick like examples/basic. The fake app and probe take -transport,
+# else the default of examples/basic / tools/e2eprobe, and exit 1 (no tick)
+# when that is not the EA's transport, as the real ones never meet that EA.
+# Fake compose reads the -f files: GOBRIDGE_TRANSPORT, the NATS_WS_PORT default
+# and the app's -transport; a mismatch leaves the terminal stopped.
 # The fake daemon knows which containers exist (docker logs/inspect/port of
 # anything else fail, as for real) and only answers `docker port` for a port
 # published with -p 127.0.0.1::4222. Failure modes:
@@ -51,11 +56,14 @@ cat >"$3" <<'PROBE'
 #!/bin/bash
 echo "probe $* NATS_GO_USER=${NATS_GO_USER:-} NATS_GO_PASS=${NATS_GO_PASS:-} GOBRIDGE_TOKEN=${GOBRIDGE_TOKEN:-}" >>"$FAKE_DIR/calls"
 checks="" disrupt="" setlogin=""
+at=$(sed -n 's/.*fs.String("transport", "\([a-z]*\)".*/\1/p' "$ROOT/tools/e2eprobe/main.go")
 while [ $# -gt 0 ]; do
-  case $1 in -checks) checks=$2; shift ;; -disrupt) disrupt=$2; shift ;; -set-login) setlogin=$2; shift ;; esac
+  case $1 in -checks) checks=$2; shift ;; -disrupt) disrupt=$2; shift ;; -set-login) setlogin=$2; shift ;; -transport) at=$2; shift ;; esac
   shift
 done
 IFS= read -r ea <"$FAKE_DIR/feed"
+case $ea in direct) [ "$at" = direct ] ;; *) [ "$at" = nats ] ;; esac ||
+  { echo "probe: FAIL fake probe on -transport $at never meets the EA ($ea)"; exit 1; }
 echo "2026/12/10 10:00:01 EA 0.1.0 connected: login=0 server=\"Fake\" build=1"
 [ "$ea" = direct ] || echo "2026/12/10 10:00:01 NATS node=default session=s1 transport=$ea"
 echo "tick EURUSD 10:00:02.000 bid=1.1 ask=1.2"
@@ -88,8 +96,12 @@ fi
 cat >"$3" <<'APP'
 #!/bin/bash
 echo "app $* NATS_GO_USER=${NATS_GO_USER:-} NATS_GO_PASS=${NATS_GO_PASS:-} GOBRIDGE_TOKEN=${GOBRIDGE_TOKEN:-}" >>"$FAKE_DIR/calls"
+at=$(sed -n 's/.*"transport", "\([a-z]*\)".*/\1/p' "$ROOT/examples/basic/main.go")
+for ((i = 1; i < $#; i++)); do [ "${!i}" != -transport ] || { j=$((i + 1)); at=${!j}; }; done
 echo "2026/12/10 10:00:00 waiting"
 IFS= read -r ea <"$FAKE_DIR/feed" # blocks until the fake terminal starts
+case $ea in direct) [ "$at" = direct ] ;; *) [ "$at" = nats ] ;; esac ||
+  { echo "2026/12/10 10:00:01 fake app on -transport $at never meets the EA ($ea)"; exit 1; }
 echo "2026/12/10 10:00:01 EA 0.1.0 connected: login=0 server=\"Fake\" build=1"
 [ "$ea" = direct ] || echo "2026/12/10 10:00:01 NATS node=default session=s1 transport=$ea"
 if [ -n "${FAKE_EXIT:-}" ] && [ "$ea" = "$FAKE_EXIT" ]; then echo "2026/12/10 10:00:01 fake app error"; exit 1; fi
@@ -105,10 +117,12 @@ cat >"$tmp/bin/docker" <<'FAKE'
 calls=$FAKE_DIR/calls live=$FAKE_DIR/live
 # The port nats.conf's websocket block opens; the EA's WebSocket works only there.
 wsopen=$(sed -n '/^websocket {/,/^}/s/^ *port: *//p' "$ROOT/docker/nats/nats.conf")
+# The image's transport when GOBRIDGE_TRANSPORT is not set.
+epdef=$(sed -n 's/^GOBRIDGE_TRANSPORT="\${GOBRIDGE_TRANSPORT:-\([a-z]*\)}"$/\1/p' "$ROOT/docker/mt5/entrypoint.sh")
 ea_transport() { # GOBRIDGE_TRANSPORT NATS_WS_PORT -> what the EA would report
   if [ "${FAKE_FORCE_TRANSPORT:-}" = none ]; then echo ""
   elif [ -n "${FAKE_FORCE_TRANSPORT:-}" ]; then echo "$FAKE_FORCE_TRANSPORT"
-  elif [ "$1" != nats ]; then echo direct
+  elif [ "${1:-$epdef}" != nats ]; then echo direct
   elif [ -n "$wsopen" ] && [ "$2" = "$wsopen" ]; then echo nats-ws
   else echo nats-tcp; fi
 }
@@ -169,7 +183,7 @@ case $1 in
     if [ -p "$FAKE_DIR/down-$4" ]; then # being restarted: wake the restart
       echo false; timeout 10 bash -c 'echo seen >"$1"' _ "$FAKE_DIR/down-$4"; exit 0
     fi
-    case " ${FAKE_DEAD:-} " in *" $4 "*) echo false ;; *) echo true ;; esac ;;
+    case " ${FAKE_DEAD:-} $(cat "$FAKE_DIR/dead" 2>/dev/null) " in *" $4 "*) echo false ;; *) echo true ;; esac ;;
   restart) # restart -t N NAME: stopped until e2e.sh has inspected it once
     n=${!#}
     exists "$n" || nosuch "$n"
@@ -185,23 +199,31 @@ case $1 in
   network) echo "$*" >>"$calls" ;;
   compose)
     echo "$*" >>"$calls"
-    envf="" proj="" ; args=("$@")
+    envf="" proj="" files=() ; args=("$@")
     for ((i = 0; i < ${#args[@]}; i++)); do
-      case ${args[i]} in --env-file) envf=${args[i + 1]} ;; -p) proj=${args[i + 1]} ;; esac
+      case ${args[i]} in --env-file) envf=${args[i + 1]} ;; -p) proj=${args[i + 1]} ;; -f) files+=("$ROOT/${args[i + 1]}") ;; esac
     done
     case " $* " in
       *" up "*)
         sed 's/^/envfile /' "$envf" >>"$calls"
-        # Unset: the overlay's default.
+        cat "${files[@]}" >/dev/null || exit 1 # a file that does not exist: compose fails
+        # Unset: the compose files' default (the last file wins, as in a merge).
         ws=$(sed -n 's/^NATS_WS_PORT=//p' "$envf")
-        [ -n "$ws" ] || ws=$(sed -n 's/.*\${NATS_WS_PORT:-\([0-9]*\)}.*/\1/p' "$ROOT/docker-compose.nats.yml")
-        gt=direct; case " $* " in *" -f docker-compose.nats.yml "*) gt=nats ;; esac
+        [ -n "$ws" ] || ws=$(sed -n 's/.*\${NATS_WS_PORT:-\([0-9]*\)}.*/\1/p' "${files[@]}" | tail -1)
+        gt=$(sed -n 's/^ *GOBRIDGE_TRANSPORT: *\([a-z]*\).*/\1/p' "${files[@]}" | tail -1)
+        at=$(sed -n 's/.*"-transport", "\([a-z]*\)".*/\1/p' "${files[@]}" | tail -1)
+        [ -n "$at" ] || at=$(sed -n 's/.*"transport", "\([a-z]*\)".*/\1/p' "$ROOT/examples/basic/main.go")
         printf '%s\n' "$proj-mt5-1" "$proj-app-1" >>"$live"
-        [ $gt = direct ] || echo "$proj-nats-1" >>"$live"
+        ! grep -q '^  nats:' "${files[@]}" || echo "$proj-nats-1" >>"$live"
         ea=$(ea_transport "$gt" "$ws")
-        { echo "2026/12/10 10:00:01 EA 0.1.0 connected: login=0 server=\"Fake\" build=1"
-          [ "$ea" = direct ] || echo "2026/12/10 10:00:01 NATS node=default session=s1 transport=$ea"
-          echo "tick EURUSD 10:00:02.000 bid=1.1 ask=1.2"; } >"$FAKE_DIR/compose-app.log" ;;
+        if case $ea in direct) [ "$at" = direct ] ;; *) [ "$at" = nats ] ;; esac; then
+          { echo "2026/12/10 10:00:01 EA 0.1.0 connected: login=0 server=\"Fake\" build=1"
+            [ "$ea" = direct ] || echo "2026/12/10 10:00:01 NATS node=default session=s1 transport=$ea"
+            echo "tick EURUSD 10:00:02.000 bid=1.1 ask=1.2"; } >"$FAKE_DIR/compose-app.log"
+        else # the two never meet: the terminal gives up
+          echo "2026/12/10 10:00:00 app on -transport $at, EA on $ea" >"$FAKE_DIR/compose-app.log"
+          echo "$proj-mt5-1" >>"$FAKE_DIR/dead"
+        fi ;;
       *" logs "*) cat "$FAKE_DIR/compose-app.log" ;;
       *" down "*) grep -v -- "^$proj-[a-z0-9]*-1\$" "$live" >"$live.new"; mv "$live.new" "$live" ;;
     esac ;;
@@ -285,15 +307,17 @@ elif [ "$(wc -w <<<"$open_ports")" != 2 ]; then bad "$name" "want nats.conf's cl
 elif has " $open_ports" " $closed "; then bad "$name" "$closed is open in nats.conf (ports: $open_ports)"
 else ok "$name"; fi
 
-# --- default: direct only ----------------------------------------------------
+# --- e2e.sh default: direct only ----------------------------------------------
+# The image, examples/basic and tools/e2eprobe default to nats: direct is asked
+# for explicitly on every side.
 name="default is direct"
 e2e -- --id t4stub
 if expect_rc "$name" 0; then
   runs=$(calls | grep '^run ')
   if [ "$(grep -c '^\[e2e\] PASS' <<<"$OUTPUT")" != 1 ]; then bad "$name" "want exactly one PASS line"
   elif ! has "$OUTPUT" '[e2e] PASS direct: EA 0.1.0 connected: login=0 server="Fake" build=1; tick EURUSD 10:00:02.000 bid=1.1 ask=1.2'; then bad "$name" "PASS line"
-  elif [ "$(wc -l <<<"$runs")" != 1 ] || ! has "$runs" "run name=t4stub-direct-mt5 net=host image=fake/mt5:t env: GOBRIDGE_TOKEN=e2e-token GOBRIDGE_HOST=127.0.0.1 GOBRIDGE_PORT=7788"; then bad "$name" "terminal run: $runs"
-  elif ! calls | grep -q '^app -listen 127.0.0.1:7788 -ticks 1 .*GOBRIDGE_TOKEN=e2e-token'; then bad "$name" "app args: $(calls | grep '^app')"
+  elif [ "$(wc -l <<<"$runs")" != 1 ] || ! has "$runs" "run name=t4stub-direct-mt5 net=host image=fake/mt5:t env: GOBRIDGE_TRANSPORT=direct GOBRIDGE_TOKEN=e2e-token GOBRIDGE_HOST=127.0.0.1 GOBRIDGE_PORT=7788"; then bad "$name" "terminal run: $runs"
+  elif ! calls | grep -q '^app -transport direct -listen 127.0.0.1:7788 -ticks 1 .*GOBRIDGE_TOKEN=e2e-token'; then bad "$name" "app args: $(calls | grep '^app')"
   else ok "$name"; fi
 fi
 
@@ -360,11 +384,12 @@ e2e -- --compose --transport nats-tcp --id t4c
 if expect_rc "$name" 0; then
   c=$(calls)
   if ! has "$OUTPUT" '[e2e] PASS nats-tcp: EA 0.1.0 connected: login=0 server="Fake" build=1 [node=default session=s1 transport=nats-tcp]; tick'; then bad "$name" "PASS line"
-  elif ! grep -q '^compose -p t4c-nats-tcp -f docker-compose.yml -f docker-compose.nats.yml --env-file .* up -d --no-build' <<<"$c"; then bad "$name" "compose up: $(grep '^compose' <<<"$c")"
+  elif ! grep -q '^compose -p t4c-nats-tcp -f docker-compose.yml --env-file .* up -d --no-build' <<<"$c"; then bad "$name" "compose up: $(grep '^compose' <<<"$c")"
+  elif grep -q '^envfile GOBRIDGE_TOKEN' <<<"$c"; then bad "$name" "a token in the NATS env file"
   elif ! grep -qx 'envfile NATS_WS_PORT=8081' <<<"$c" || ! grep -qx 'envfile MT5_IMAGE=fake/mt5:t' <<<"$c" || ! grep -qx 'envfile APP_IMAGE=gomql5e2e-app' <<<"$c" || ! grep -q '^envfile NATS_EA_PASS=.' <<<"$c" || ! grep -q '^envfile NATS_GO_PASS=.' <<<"$c"; then bad "$name" "env file: $(grep '^envfile' <<<"$c" | tr '\n' ' ')"
   elif [ "$(cat "$tmp/out/nats-tcp/container.log")" != "fake terminal" ]; then bad "$name" "container.log (terminal t4c-nats-tcp-mt5-1): $(cat "$tmp/out/nats-tcp/container.log")"
   elif ! grep -q 'Server is ready' "$tmp/out/nats-tcp/nats.log"; then bad "$name" "nats.log (t4c-nats-tcp-nats-1): $(cat "$tmp/out/nats-tcp/nats.log")"
-  elif ! grep -q '^compose -p t4c-nats-tcp -f docker-compose.yml -f docker-compose.nats.yml --env-file .* down -v' <<<"$c"; then bad "$name" "no compose down"
+  elif ! grep -q '^compose -p t4c-nats-tcp -f docker-compose.yml --env-file .* down -v' <<<"$c"; then bad "$name" "no compose down"
   elif [ -e "$tmp/out/nats-tcp/compose.env" ]; then bad "$name" "compose.env (passwords) left in the evidence"
   else ok "$name"; fi
 fi
@@ -373,8 +398,9 @@ e2e -- --compose --id t4c
 if expect_rc "$name" 0; then
   c=$(calls)
   if ! has "$OUTPUT" '[e2e] PASS direct: EA 0.1.0 connected'; then bad "$name" "PASS line"
-  elif ! grep -q '^compose -p t4c-direct -f docker-compose.yml --env-file .* up -d --no-build' <<<"$c"; then bad "$name" "compose up: $(grep '^compose' <<<"$c")"
+  elif ! grep -q '^compose -p t4c-direct -f docker-compose.direct.yml --env-file .* up -d --no-build' <<<"$c"; then bad "$name" "compose up: $(grep '^compose' <<<"$c")"
   elif grep -q '^envfile NATS_' <<<"$c"; then bad "$name" "NATS settings in a direct env file"
+  elif ! grep -q '^envfile GOBRIDGE_TOKEN=e2e-token$' <<<"$c"; then bad "$name" "no token in the direct env file"
   elif ! grep -qx 'envfile APP_IMAGE=gomql5e2e-app' <<<"$c" || ! grep -qx 'envfile MT5_IMAGE=fake/mt5:t' <<<"$c"; then bad "$name" "env file: $(grep '^envfile' <<<"$c" | tr '\n' ' ')"
   elif [ "$(cat "$tmp/out/direct/container.log")" != "fake terminal" ]; then bad "$name" "container.log (terminal t4c-direct-mt5-1): $(cat "$tmp/out/direct/container.log")"
   else ok "$name"; fi
@@ -451,7 +477,7 @@ if expect_rc "$name" 0; then
   # e2e.sh looked at the nats container while it was down (the fake restart
   # waits for that) and did not fail the run.
   if ! grep -qx 'go build -o .*/e2eprobe ./tools/e2eprobe' <<<"$c" || grep -q 'examples/basic' <<<"$c"; then bad "$name" "builds: $(grep '^go ' <<<"$c")"
-  elif ! has "$pdirect" "-listen 127.0.0.1:7788 -tick-wait 60s -checks large NATS_GO_USER= NATS_GO_PASS= GOBRIDGE_TOKEN=e2e-token"; then bad "$name" "direct probe: $pdirect"
+  elif ! has "$pdirect" "-transport direct -listen 127.0.0.1:7788 -tick-wait 60s -checks large NATS_GO_USER= NATS_GO_PASS= GOBRIDGE_TOKEN=e2e-token"; then bad "$name" "direct probe: $pdirect"
   elif ! has "$OUTPUT" "[e2e] direct: --check reconnect is for nats-*"; then bad "$name" "no note that direct skips reconnect"
   elif ! grep -qx '[0-9][0-9]*' <<<"$hp"; then bad "$name" "nats port not fixed: $(cat "$tmp/fake/pub-t4stub-nats-ws-nats")"
   elif ! has "$pnats" "-transport nats -nats-url nats://127.0.0.1:$hp -tick-wait 60s -checks large,reconnect -disrupt docker restart -t 10 t4stub-nats-ws-nats NATS_GO_USER=go "; then bad "$name" "nats probe: $pnats"
@@ -504,7 +530,7 @@ done
 name="--check clients,restart,node over direct,nats-tcp"
 e2e E2E_MQL5=mql5 -- --transport direct,nats-tcp --check large,clients,restart,node --id t4stub
 c=$(calls)
-pdirect=$(grep '^probe -listen' <<<"$c")
+pdirect=$(grep '^probe -transport direct -listen' <<<"$c")
 pnats=$(grep '^probe -transport nats' <<<"$c")
 nt="$tmp/out/node-mql5/Experts/GoBridge/GoBridge.mq5"
 lf="file name=t4stub-nats-tcp-mt5 MQL5/Files/gobridge-e2e-login.txt"

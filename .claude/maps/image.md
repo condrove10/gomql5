@@ -2,9 +2,9 @@
 
 ## Purpose
 - Builds the MetaTrader 5 container image (Wine staging on Debian trixie, headless Xvfb) with the GoBridge EA sources copied in and compiled at start-up.
-- `entrypoint.sh` picks the transport (`GOBRIDGE_TRANSPORT`: `direct` or `nats`), writes the EA preset and start-up config, and keeps `servers.dat` in sync with a state directory.
+- `entrypoint.sh` picks the transport (`GOBRIDGE_TRANSPORT`: `nats`, the default, or `direct`, opt-in), writes the EA preset and start-up config, and keeps `servers.dat` in sync with a state directory.
 - `lib.sh` holds UI coordinates, the UI lock, `servers.dat` helpers and the chart timeframe helper. `allow-host.sh` adds the peer host (Go host, or NATS host) to the allowed-URL list.
-- `docker/nats/` is the nats-server 2.15.3 config: `nats.conf` (ports, limits, WebSocket) and `users.conf` (one user per node). `docker-compose.nats.yml` overlays a `nats` service on `docker-compose.yml`.
+- `docker/nats/` is the nats-server 2.15.3 config: `nats.conf` (ports, limits, WebSocket) and `users.conf` (one user per node). `docker-compose.yml` is the NATS setup (a `nats` service); `docker-compose.direct.yml` replaces it for the direct link (used alone, not as an overlay).
 - No Go source lives here, so gopls has no symbols to report; Go-side users are in the client map.
 
 ## Flows
@@ -38,11 +38,11 @@ flowchart TD
   H --> I["bridge_connected PORT: ESTABLISHED connection in /proc/net/tcp"]
 ```
 
-Compose overlay (`docker-compose.nats.yml`):
+Compose (`docker-compose.yml`, NATS, the default; `docker-compose.direct.yml` is the direct opt-in, used alone):
 
 ```mermaid
 flowchart LR
-  A["docker-compose.yml"] --> B["overlay docker-compose.nats.yml"]
+  B["docker-compose.yml"]
   B --> C["nats service: nats:2.15.3"]
   B --> D["mt5: GOBRIDGE_TRANSPORT nats, NATS_HOST nats, GOBRIDGE_NODE default"]
   B --> E["app: -transport nats, -nats-url nats://nats:4222"]
@@ -105,10 +105,11 @@ flowchart LR
 | nats.conf users | config block | docker/nats/nats.conf | `include "users.conf"` | Includes the per-node users inside the authorization block |
 | users.conf go user | config entry | docker/nats/users.conf | `{user: go, password: $NATS_GO_PASS` | Go side: publish rpc and discover, subscribe hello, bye, evt and _INBOX |
 | users.conf EA user | config entry | docker/nats/users.conf | `{user: ea-default, password: $NATS_EA_PASS_default` | Node `default`'s EA: own hello, bye, evt; rpc and discover in; allow_responses |
-| nats service | compose service | docker-compose.nats.yml | `image: nats:2.15.3` | nats-server with the two config files mounted read-only |
-| mt5 NATS env | compose key | docker-compose.nats.yml | `GOBRIDGE_NODE: default` | Pins the EA node to the one users.conf names |
+| nats service | compose service | docker-compose.yml | `image: nats:2.15.3` | nats-server with the two config files mounted read-only |
+| mt5 NATS env | compose key | docker-compose.yml | `GOBRIDGE_NODE: default` | Pins the EA node to the one users.conf names |
 | mt5 service image | compose key | docker-compose.yml | `image: ${MT5_IMAGE:-gomql5/mt5:local}` | Image tag, overridable for tests |
 | app service image | compose key | docker-compose.yml | `image: ${APP_IMAGE:-gomql5/basic:local}` | Image tag of examples/basic |
+| direct compose | compose file | docker-compose.direct.yml | `GOBRIDGE_TRANSPORT: direct # the image's default is nats` | Direct link, opt-in: GOBRIDGE_TOKEN guard, app `-transport direct -listen :7788` |
 | BASE_IMAGE | build arg | docker/mt5/Dockerfile | `FROM ${BASE_IMAGE}` | Base image selection (overridable for Docker Hub rate limits) |
 
 ## Contract
@@ -128,7 +129,7 @@ flowchart LR
 | ea -> image | ea | EA dials GOBRIDGE_HOST:GOBRIDGE_PORT (direct) or NATS_HOST at NATS_WS_PORT and NATS_PORT (nats); `bridge_connected` in lib.sh detects it |
 | image -> protocol | protocol | entrypoint writes the direct inputs or the `InpNats*` and `InpNode` inputs into GoBridge.set |
 | image -> client | client | GOBRIDGE_TOKEN equals mt5.Config.Token (direct); NATS_EA_PASS and NATS_GO_PASS are the passwords mt5/natsbridge's users log in with |
-| image -> nats | nats (docker/nats) | docker-compose.nats.yml `nats` service and its config; the users and subjects are in the Contract table |
-| image -> apps | apps | docker-compose.yml `app` built from examples/basic/Dockerfile; the overlay runs it with `-transport nats` |
+| image -> nats | nats (docker/nats) | docker-compose.yml `nats` service and its config; the users and subjects are in the Contract table |
+| image -> apps | apps | docker-compose.yml `app` built from examples/basic/Dockerfile, run with `-transport nats` (docker-compose.direct.yml: `-transport direct`) |
 | tooling -> image | tooling | scripts/e2e.sh builds the image and runs `nats:2.15.3` with docker/nats/nats.conf; scripts/fakenats-ea.sh bind-mounts mql5; scripts/mt5ctl.sh sources lib.sh |
-| tests -> image | tooling | docker/mt5/test/compose_nats_test.sh runs `docker compose config` on both files; transport_test.sh runs the entrypoint's transport switch |
+| tests -> image | tooling | docker/mt5/test/compose_test.sh runs `docker compose config` on both files; transport_test.sh runs the entrypoint's transport switch |

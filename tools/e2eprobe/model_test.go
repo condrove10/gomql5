@@ -516,9 +516,9 @@ func TestAllNATSChecks(t *testing.T) {
 
 func TestNodeUsage(t *testing.T) {
 	for _, args := range [][]string{
-		{"-checks", "node", "-transport", "nats"},      // no -set-login
-		{"-checks", "clients"},                         // direct
-		{"-checks", "restart", "-transport", "direct"}, // direct
+		{"-checks", "node", "-transport", "nats"},                                                // no -set-login
+		{"-checks", "clients", "-transport", "direct"},                                           // direct
+		{"-checks", "restart", "-transport", "direct"},                                           // direct
 		{"-checks", "node", "-transport", "nats", "-set-login", "true", "-node-logins", "0"},     // no change
 		{"-checks", "node", "-transport", "nats", "-set-login", "true", "-node-logins", "5,005"}, // 5 -> 5
 		{"-checks", "node", "-transport", "nats", "-set-login", "true", "-node-logins", "12,x"},  // not a login
