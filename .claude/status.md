@@ -123,7 +123,7 @@ gitGraph
 | 2026-12-12 | Write the NATS block into .env.example (permission rule blocked it before) | Answer 3 ("write") | User |
 | 2026-12-12 | Keep mt5-state/servers.dat and .verified modified; no discard | Answer 4 rule ("discard only if passwords"); 0 hits for login, MT5/VNC/Myfxbook passwords and token, latin and UTF-16 | User rule, check by agent |
 | 2026-12-12 | Ultracode dynamic workflow on | Phrase in the user reply | User |
-| 2026-12-12 | Gate accepted as 9/11 with the two live steps recorded as market_closed, not as a code fault; no code change and no retry loop | `make session` at 22:54: e2e-live exit 75 `reason=market_closed`, quote age 3445s on the broker clock (limit 300s), trade server connected; e2e-live-nats exit 1 with the same classifier on a quote 57 min old. Only .env.example and status.md differ from the last all-PASS tree (15d06c8) | Agent |
+| 2026-12-12 | Gate accepted as 9/11 with the two live steps recorded as market_closed, not as a code fault; no code change and no retry loop | `make session` at 22:54: e2e-live exit 75 `reason=market_closed`, quote age 3445s on the broker clock (limit 300s), trade server connected; e2e-live-nats exit 1 with the same classifier on a quote 57 min old. One retry `make e2e-live` at 22:55: same exit 75, quote age 3635s, so the feed is frozen and not transient. Only .env.example and status.md differ from the last all-PASS tree (15d06c8) | Agent |
 
 ## Assumptions
 
