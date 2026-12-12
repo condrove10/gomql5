@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Finish: gate all PASS, .env.example NATS vars, branch pushed, PR into main, merged worktrees removed | ATTENDED | On | 2026-12-12 |
+| NATS bridge (EA ws/tcp + Go nats.go) | Finish: PR #9 open into main; `make session` 9/11 PASS, e2e-live + e2e-live-nats blocked by a stale broker quote (`market_closed`, quote age 3445s) | ATTENDED | On | 2026-12-12 |
 | CODEX session-6 review: diff + claim parity | Done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
@@ -21,7 +21,7 @@ gitGraph
 
 | Worktree path | Branch | Task | Stage | Last commit | Next step | Tier |
 |---|---|---|---|---|---|---|
-| /home/condrove10/github/gomql5 | feat/nats-bridge (pushed, PR into main) | NATS bridge | Finish (done) | 5da0014 tooling: add the NATS variables to .env.example | user: review and merge the PR | top |
+| /home/condrove10/github/gomql5 | feat/nats-bridge (pushed, PR #9) | NATS bridge | Finish (gate: live steps blocked by a stale weekend quote) | 5da0014 tooling: add the NATS variables to .env.example | user: review/merge PR; rerun `make session` when BTCUSD quotes are fresh | top |
 
 ## Tasks
 
@@ -123,6 +123,7 @@ gitGraph
 | 2026-12-12 | Write the NATS block into .env.example (permission rule blocked it before) | Answer 3 ("write") | User |
 | 2026-12-12 | Keep mt5-state/servers.dat and .verified modified; no discard | Answer 4 rule ("discard only if passwords"); 0 hits for login, MT5/VNC/Myfxbook passwords and token, latin and UTF-16 | User rule, check by agent |
 | 2026-12-12 | Ultracode dynamic workflow on | Phrase in the user reply | User |
+| 2026-12-12 | Gate accepted as 9/11 with the two live steps recorded as market_closed, not as a code fault; no code change and no retry loop | `make session` at 22:54: e2e-live exit 75 `reason=market_closed`, quote age 3445s on the broker clock (limit 300s), trade server connected; e2e-live-nats exit 1 with the same classifier on a quote 57 min old. Only .env.example and status.md differ from the last all-PASS tree (15d06c8) | Agent |
 
 ## Assumptions
 
