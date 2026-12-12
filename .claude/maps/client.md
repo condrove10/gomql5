@@ -1,13 +1,15 @@
 # client
 
 ## Purpose
-- Go side of the MT5 bridge: the `mt5` package and its test double `mt5/mt5test`.
-- `Server` accepts TCP connections from the EA and runs the hello handshake.
-- Each accepted connection is a `Terminal`: `Call` sends flat JSON requests, and typed wrappers in `api.go` sit on top of it.
-- Tick events arrive on a channel from `Terminal.Ticks()`.
-- `mt5test.FakeEA` replaces the EA in tests.
+- Go side of the bridge in three packages: `mt5` (direct TCP `Server`, `Terminal`, typed API, and the `Link` seam), `mt5/natsbridge` (NATS transport over `nats.go`) and `mt5/mt5test` (FakeEA, NATSFakeEA and WireEA test doubles).
+- Both transports yield the same `*mt5.Terminal`: `Call`, the typed wrappers, `Ticks()`, `Done`, `Err` and `Close` behave alike.
+- Direct: the EA dials `mt5.Server`, and the hello handshake gates each connection.
+- NATS: `natsbridge.Server` watches hello, bye and event subjects on a `*nats.Conn`. Each new (node, session) becomes a Terminal; requests go to `gomql5.<node>.rpc`.
+- Unit tests use an embedded nats-server (`mt5/natsbridge`) and the doubles, so `go test` needs no terminal.
 
 ## Flows
+
+Direct handshake (`mt5.Server`):
 
 ```mermaid
 sequenceDiagram
@@ -16,7 +18,7 @@ sequenceDiagram
     participant T as Terminal
     EA->>S: TCP connect
     EA->>S: hello frame (type, proto, token, ea_version, build, login, server, company)
-    S->>S: check proto and token (constant time)
+    S->>S: check type, proto and token (constant time)
     alt accepted
         S->>T: newTerminal starts readLoop and pingLoop
         T-->>S: Accept returns Terminal
@@ -25,78 +27,134 @@ sequenceDiagram
     end
 ```
 
+NATS admission (`natsbridge.Server.onHello`):
+
 ```mermaid
-flowchart LR
-    A["Caller: Terminal.OrderSend or Call"] --> B["Call: wrap context deadline"]
-    B --> C["register id in pending map"]
-    C --> D["json.Marshal protocol.Request"]
-    D --> E["WriteFrame under writeMu"]
-    E --> F["EA Dispatch and reply"]
-    F --> G["readLoop reads TypeResponse"]
-    G --> H["pending[id] channel"]
-    H --> I["Call returns result or protocol.Error"]
+sequenceDiagram
+    participant EA as GoBridge EA or NATSFakeEA
+    participant N as NATS server
+    participant NS as natsbridge.Server
+    participant T as Terminal
+    EA->>N: PUB gomql5.hello.node (hello with node, session, transport, heartbeat_ms)
+    N->>NS: deliver on gomql5.hello.*
+    NS->>NS: check type, proto, node valid and reserved, session set, node equals subject token
+    NS->>NS: newPeer, subscribe gomql5.node.evt.>, arm heartbeat timer
+    NS->>T: Terminal queued for Accept (an older session closes with ErrClosed)
+    NS->>N: beats from the same session re-arm the timer
 ```
+
+Discover on start (`NewServer` sends it):
 
 ```mermaid
 flowchart LR
-    A["EA OnTick or timer sends event"] --> B["readLoop reads TypeEvent"]
-    B --> C["handleEvent switch on event name"]
-    C -->|tick| D["select send to ticks channel"]
-    C -->|log| E["Logger.Info"]
-    D -->|channel full| F["dropped++"]
-    D -->|space| G["Terminal.Ticks consumer"]
+    A["natsbridge.NewServer"] --> B["Server.Discover publishes gomql5.discover"]
+    B --> C["EA NatsDiscover clears tick subscriptions"]
+    C --> D["EA PublishHello at once"]
+    D --> E["onHello creates a new session"]
+    E --> F["Accept returns Terminal, caller resubscribes"]
 ```
+
+Request over the Link (`Terminal.Call`):
 
 ```mermaid
 flowchart TD
-    A["mt5_test and example_test"] --> B["mt5"]
-    A --> C["mt5test"]
-    C --> D["protocol"]
-    B --> D
-    E["apps/goldrec"] --> B
-    F["apps/goldrec tests"] --> C
+    A["Caller: Terminal.OrderSend or Call"] --> B["callLink wraps the deadline"]
+    B --> C["peer.RoundTrip"]
+    C --> D["nc.RequestWithContext gomql5.node.rpc"]
+    D --> E["EA NatsRpc answers on the reply subject"]
+    E --> F["peer returns the response bytes"]
+    F --> G["Call decodes result or protocol.Error"]
+```
+
+Events, heartbeat and bye:
+
+```mermaid
+flowchart TD
+    A["EA NatsEvent publishes gomql5.node.evt.tick"] --> B["peer.subscribeEvents handler"]
+    B --> C["LinkFeed.Event"]
+    C --> D["Terminal.handleEvent into ticks channel"]
+    E["EA hello on the open session"] --> F["peer.beat re-arms the heartbeat timer"]
+    F --> G["timeout: feed.Close with ErrClosed"]
+    P["pingLoop Call fails: error wraps ErrClosed"] --> G
+    H["EA bye on gomql5.bye.node"] --> I["onBye closes the peer with ErrClosed"]
+```
+
+Package dependencies:
+
+```mermaid
+flowchart LR
+    MT5["mt5 Terminal and Server"] --> PROTO["protocol"]
+    LINK["mt5 link.go Link seam"] --> MT5
+    NB["mt5/natsbridge"] --> LINK
+    NB --> NATSGO["nats.go client"]
+    TEST["mt5/mt5test doubles"] --> PROTO
+    TEST --> NATSGO
+    APPS["apps/goldrec and examples/basic"] --> MT5
+    APPS --> NB
+    TOOLS["tools/e2eprobe and natsusers"] --> NB
 ```
 
 ## Key symbols
 
 | Symbol | Kind | Path | Grep anchor | Role |
 |---|---|---|---|---|
-| Listen | func | mt5/server.go | `func Listen(addr string` | Opens a plain TCP listener and wraps NewServer |
-| NewServer | func | mt5/server.go | `func NewServer(ln net.Listener` | Starts accept loop on an existing listener; requires Token unless AllowNoToken |
-| AllowNoToken | field | mt5/server.go | `AllowNoToken bool` | Config switch that permits an empty token |
-| Server | type | mt5/server.go | `type Server struct` | Holds listener and the accepted terminals channel |
-| Server.Accept | method | mt5/server.go | `func (s *Server) Accept(ctx context.Context` | Waits for the next handshaked Terminal |
-| Server.handshake | method | mt5/server.go | `func (s *Server) handshake(c net.Conn` | Checks hello type, proto and token |
-| Terminal | type | mt5/server.go | `type Terminal struct` | One EA connection with pending map and tick channel |
-| Terminal.Call | method | mt5/server.go | `func (t *Terminal) Call(ctx context.Context, method string` | Generic request/response over one frame each way |
+| Listen | func | mt5/server.go | `func Listen(addr string` | Opens a TCP listener for direct mode and wraps NewServer |
+| NewServer | func | mt5/server.go | `func NewServer(ln net.Listener` | Starts the accept loop; requires Token unless AllowNoToken |
+| Server.handshake | method | mt5/server.go | `func (s *Server) handshake(c net.Conn` | Reads the hello and checks type, proto and token |
+| Terminal | type | mt5/server.go | `type Terminal struct` | One EA session: pending calls, tick channel, close state |
+| Terminal.Call | method | mt5/server.go | `func (t *Terminal) Call(ctx context.Context, method string` | Generic request and response; routes to the link path when set |
 | Terminal.readLoop | method | mt5/server.go | `func (t *Terminal) readLoop()` | Routes responses to pending channels and events to handleEvent |
-| Terminal.handleEvent | method | mt5/server.go | `func (t *Terminal) handleEvent(` | Pushes tick events to channel; counts drops when full |
-| Terminal.Ticks | method | mt5/server.go | `func (t *Terminal) Ticks(` | Returns the receive-only tick channel |
+| Terminal.handleEvent | method | mt5/server.go | `func (t *Terminal) handleEvent(` | Pushes tick events to the channel and counts drops when full |
+| Terminal.pingLoop | method | mt5/server.go | `func (t *Terminal) pingLoop()` | Heartbeat ping as a normal Call |
+| heartbeat ErrClosed wrap | statement | mt5/server.go | `mt5: heartbeat failed: %w: %w` | A failed ping closes the Terminal with an error matching ErrClosed |
+| Link | interface | mt5/link.go | `type Link interface {` | Message transport seam: RoundTrip, RemoteAddr, Close |
+| NewLinkTerminal | func | mt5/link.go | `func NewLinkTerminal(link Link` | Builds a Terminal over a Link and returns its LinkFeed |
+| LinkFeed | type | mt5/link.go | `type LinkFeed struct` | The transport's way to push events and close the Terminal |
+| Terminal.callLink | method | mt5/link.go | `func (t *Terminal) callLink(` | Call body on the link path |
 | Terminal.OrderSend | method | mt5/api.go | `func (t *Terminal) OrderSend(` | Typed order_send wrapper |
-| Terminal.SubscribeTicks | method | mt5/api.go | `func (t *Terminal) SubscribeTicks(` | Typed subscribe_ticks wrapper |
-| MethodOrderSend | const | mt5/api.go | `MethodOrderSend ` | Wire method name for order_send |
-| TerminalInfo | type | mt5/types.go | `type TerminalInfo struct` | Decoded terminal_info result |
-| Handler | type | mt5/mt5test/fakeea.go | `type Handler func` | Test handler signature for one method |
-| mt5test.New | func | mt5/mt5test/fakeea.go | `func New(token string)` | Builds a FakeEA with default hello and ping handler |
-| FakeEA.Dial | method | mt5/mt5test/fakeea.go | `func (f *FakeEA) Dial(addr string)` | Connects to a Server, sends hello, serves requests |
-| FakeEA.SendEvent | method | mt5/mt5test/fakeea.go | `func (f *FakeEA) SendEvent(` | Emits an unsolicited event to the Go side |
+| Terminal.SubscribeTicks | method | mt5/api.go | `func (t *Terminal) SubscribeTicks(` | Typed subscribe_ticks wrapper; over NATS the subscriptions are the EA's and reset on discover |
+| natsbridge.NewServer | func | mt5/natsbridge/natsbridge.go | `func NewServer(nc *nats.Conn, cfg Config)` | Subscribes hello and bye, then sends discover |
+| natsbridge.Config | type | mt5/natsbridge/natsbridge.go | `HeartbeatTimeout time.Duration` | Applied to every Terminal (RequestTimeout, PingInterval, MaxFrame, TickBuffer, Logger) plus HeartbeatTimeout |
+| natsbridge.Server.Discover | method | mt5/natsbridge/natsbridge.go | `func (s *Server) Discover() error {` | Publishes gomql5.discover |
+| natsbridge.Server.Accept | method | mt5/natsbridge/natsbridge.go | `func (s *Server) Accept(ctx context.Context) (*mt5.Terminal, error) {` | Returns the next new (node, session) Terminal |
+| natsbridge.Server.onHello | method | mt5/natsbridge/natsbridge.go | `func (s *Server) onHello(m *nats.Msg) {` | Admits a session after the hello checks |
+| natsbridge.Server.onBye | method | mt5/natsbridge/natsbridge.go | `func (s *Server) onBye(m *nats.Msg) {` | Closes the peer for a bye whose node matches its subject |
+| natsbridge.peer.RoundTrip | method | mt5/natsbridge/natsbridge.go | `func (p *peer) RoundTrip(ctx context.Context, req []byte)` | One NATS request to gomql5.node.rpc |
+| natsbridge.peer.subscribeEvents | method | mt5/natsbridge/natsbridge.go | `func (p *peer) subscribeEvents() error {` | Subscribes gomql5.node.evt.> for the peer |
+| natsbridge.HelloSubject | func | mt5/natsbridge/natsbridge.go | `func HelloSubject(node string) string { return "gomql5.hello." + node }` | Returns gomql5.hello.node |
+| natsbridge.RPCSubject | func | mt5/natsbridge/natsbridge.go | `// RPCSubject is the subject requests for node are sent to.` | Returns gomql5.node.rpc |
+| natsbridge.EventSubject | func | mt5/natsbridge/natsbridge.go | `func EventSubject(node, event string) string` | Returns gomql5.node.evt.event |
+| natsbridge.DefaultHeartbeatTimeout | const | mt5/natsbridge/natsbridge.go | `const DefaultHeartbeatTimeout = 6 * time.Second` | Fallback peer timeout (3 x 2000 ms) |
+| natsbridge.UsersConf | func | mt5/natsbridge/users.go | `func UsersConf(nodes []string) (string, error) {` | Renders the per-node users block for nats.conf |
+| mt5test.New | func | mt5/mt5test/fakeea.go | `func New(token string) *FakeEA {` | Direct-mode FakeEA with default hello and ping handler |
+| mt5test.FakeEA.Dial | method | mt5/mt5test/fakeea.go | `func (f *FakeEA) Dial(addr string) error {` | Connects to mt5.Server, sends hello, serves requests |
+| mt5test.NewNATS | func | mt5/mt5test/natsea.go | `func NewNATS(node string) *NATSFakeEA {` | NATS-mode FakeEA for one node |
+| mt5test.NATSFakeEA.PublishHello | method | mt5/mt5test/natsea.go | `func (f *NATSFakeEA) PublishHello() error {` | Publishes the hello on gomql5.hello.node |
+| mt5test.NewWire | func | mt5/mt5test/wireea.go | `func NewWire(node, user, pass string) *WireEA {` | Raw RFC 6455 and NATS client that sends the EA's bytes |
+| mt5test.WireEA.Connect | method | mt5/mt5test/wireea.go | `func (w *WireEA) Connect(host string, wsPort, tcpPort int) error {` | Tries the WebSocket, then falls back to TCP |
 
 ## Contract
 
 | Endpoint or message | Server | Client | Payload |
 |---|---|---|---|
-| hello (first frame) | Server.handshake | GoBridge EA; mt5test.FakeEA.Dial | `{"type":"hello","proto","token","ea_version","build","login","server","company"}` |
-| request (any method) | Terminal.Call writes it | GoBridge EA Dispatch; FakeEA handlers | flat `{"id","method", scalar params}` |
-| response | Terminal.readLoop matches id | GoBridge EA; FakeEA | `{"type":"res","id","ok","result"}` or `{"ok":false,"error":{code,message}}` |
-| event tick | Terminal.handleEvent | GoBridge EA timer and OnTick; FakeEA.SendEvent | `{"type":"event","event":"tick","data":{symbol,time,bid,ask,last,volume,time_msc,flags,volume_real}}` |
-| order_send | Terminal.OrderSend | GoBridge EA | flat MqlTradeRequest fields; result MqlTradeResult |
-| subscribe_ticks | Terminal.SubscribeTicks | GoBridge EA | `symbol`; result `true` |
+| hello, direct (first frame) | `mt5.Server` handshake | GoBridge TryConnect; `mt5test.FakeEA.Dial` | `{"type":"hello","proto","token","ea_version","build","login","server","company"}` |
+| request, direct | `Terminal.Call` writes the frame | GoBridge Dispatch; FakeEA handlers | flat `{"id","method", scalar params}` |
+| response, direct | `Terminal.readLoop` matches the id | GoBridge HandleMessage and SendError; FakeEA | `{"type":"res","id","ok","result"}` or `ok` false with `error` |
+| event tick, direct | `Terminal.handleEvent` | GoBridge PollTicks; `FakeEA.SendEvent` | `{"type":"event","event":"tick","data":{...}}` |
+| hello, NATS `gomql5.hello.<node>` | `natsbridge.Server.onHello` | GoBridge PublishHello; `NATSFakeEA.PublishHello`, `WireEA.PublishHello` | hello without token, plus `node`, `session`, `transport`, `heartbeat_ms` |
+| discover, NATS `gomql5.discover` | `natsbridge.Server.Discover` (sent by NewServer) | GoBridge NatsDiscover; NATSFakeEA on discover | `{}` |
+| rpc, NATS `gomql5.<node>.rpc` | `peer.RoundTrip` as a NATS request | GoBridge NatsRpc; NATSFakeEA serveRPC | request object; the reply subject carries the response |
+| evt, NATS `gomql5.<node>.evt.<kind>` | `peer.subscribeEvents` (`gomql5.<node>.evt.>`) into `LinkFeed.Event` | GoBridge NatsEvent; `NATSFakeEA.SendEvent` | event object, e.g. kind `tick` |
+| bye, NATS `gomql5.bye.<node>` | `natsbridge.Server.onBye` | GoBridge NatsShutdown and ByeOnFreshConnection; `NATSFakeEA.Bye` | `{"node","session"}` |
+| order_send, subscribe_ticks | `Terminal.OrderSend`, `Terminal.SubscribeTicks` | GoBridge M_OrderSend, M_Subscribe | flat params; result object or `true` |
 
 ## Dependencies
 
 | Direction | Area | Through |
 |---|---|---|
-| out | protocol | import of `github.com/condrove10/gomql5/protocol` (ReadFrame, WriteFrame, Hello, Request, Envelope, Error) |
-| out | ea | wire contract in `docs/protocol.md`, EA side in `mql5/Experts/GoBridge/GoBridge.mq5` (`Dispatch`) |
-| in | apps | `apps/goldrec/main.go` calls `mt5.Listen`; `apps/goldrec/record` tests use `mt5test.New` |
-| in | tooling | `mt5/constants_gen.go` is generated from the MetaTrader5 Python package via `tools/genconst/genconst.py`; `go test` runs through `make session` |
+| out | protocol | `github.com/condrove10/gomql5/protocol` in mt5 and mt5test: Hello, Request, Envelope, Error, ReadFrame, WriteFrame |
+| out | nats.go | `github.com/nats-io/nats.go` in mt5/natsbridge and mt5/mt5test (NATS client) |
+| out | ea | `docs/protocol.md` and the EA side in GoBridge.mq5 (Dispatch, NatsRpc, PublishHello, NatsEvent) |
+| in | apps | `apps/goldrec/main.go` calls mt5.Listen; `examples/basic/main.go` calls natsbridge.NewServer; `apps/goldrec/record/health_test.go` uses mt5test |
+| in | tooling | `tools/e2eprobe` imports mt5, natsbridge and mt5test; `tools/natsusers` calls natsbridge.UsersConf; `tools/fakenats` has its own `natsfake` package |
+| test | nats-server | `mt5/natsbridge` tests start an embedded `github.com/nats-io/nats-server/v2/server` |

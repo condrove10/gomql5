@@ -22,6 +22,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # app_dockerfile_test.sh replays examples/basic/Dockerfile's build stage with go.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
       - name: shell syntax
         run: for f in docker/mt5/*.sh scripts/*.sh docker/mt5/test/*.sh; do bash -n "$f" || exit 1; done
       - name: container helper tests

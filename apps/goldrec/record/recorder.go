@@ -35,6 +35,13 @@ type Source interface {
 	Fetch(ctx context.Context) ([]myfxbook.Attempt, *myfxbook.Response)
 }
 
+// Acceptor yields the next connected terminal. *natsbridge.Server (NATS, the
+// default transport) and *mt5.Server (direct) satisfy it. The recorder only
+// accepts: the caller closes the Acceptor after Run returns.
+type Acceptor interface {
+	Accept(ctx context.Context) (*mt5.Terminal, error)
+}
+
 // Config for a Recorder.
 type Config struct {
 	Store *Store
@@ -47,8 +54,10 @@ type Config struct {
 	ProviderSymbol string // default "XAUUSD"
 	Interval       time.Duration
 
-	// Prices. Nil Server disables price collection.
-	Server       *mt5.Server
+	// Prices. Nil Server disables price collection. A Terminal it yields is
+	// served until it closes, then the next one is accepted; ticks are
+	// (re)subscribed on every Terminal, as NATS requires after Accept.
+	Server       Acceptor
 	BrokerSymbol string // default "XAUUSD"; "GOLD", "XAUUSD.r" etc. map here
 	Instrument   string // canonical instrument of the positioning records, default "XAUUSD"
 	// PriceInstrument is the canonical instrument of the price records.

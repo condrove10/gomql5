@@ -1,9 +1,21 @@
 #!/bin/bash
 # Starts MetaTrader 5 headless with the GoBridge EA attached.
 #
-# Required:  GOBRIDGE_TOKEN          shared secret (= mt5.Config.Token on the Go side)
-# Optional:  GOBRIDGE_HOST           Go server host            (default host.docker.internal)
+# Transport: GOBRIDGE_TRANSPORT      nats (default: the EA and Go meet on a NATS server,
+#                                    docs/protocol.md, "NATS transport") or direct (opt-in:
+#                                    the EA dials Go)
+# nats:      NATS_HOST               NATS server host          (default nats)
+#            NATS_WS_PORT            its WebSocket port, tried first (default 8080; 0 = TCP only)
+#            NATS_PORT               its TCP port, the fallback (default 4222)
+#            NATS_EA_USER            NATS user                 (default empty: the EA logs in
+#                                    as ea-<node>, docker/nats/nats.conf has one user per node)
+#            NATS_EA_PASS            NATS password of that user (required; NATS_EA_PASS_<node> on the server)
+#            GOBRIDGE_NODE           node id, one subject token (default: account login, else "default")
+#            GOBRIDGE_HEARTBEAT_MS   hello heartbeat period    (default 2000)
+# direct:    GOBRIDGE_TOKEN          shared secret (= mt5.Config.Token on the Go side; required)
+#            GOBRIDGE_HOST           Go server host            (default host.docker.internal)
 #            GOBRIDGE_PORT           Go server port            (default 7788)
+# Optional:
 #            MT5_LOGIN/MT5_PASSWORD/MT5_SERVER  broker account (else: accounts saved in the volume).
 #                                    MT5_SERVER is a name listed in config/servers.dat
 #                                    (see MT5_SERVERS_DAT) or "address:port".
@@ -13,11 +25,12 @@
 #                                    present and saved back to it while running and at stop
 #            MT5_SYMBOL/MT5_PERIOD   chart the EA is attached to (default EURUSD / M1)
 #            VNC_PASSWORD            if set, x11vnc serves the virtual screen on :5900
-#            GOBRIDGE_AUTO_ALLOW     1 (default) = add GOBRIDGE_HOST to the terminal's allowed-URL
-#                                    list via UI automation (allow-host.sh) on every start; 0 = manage it over VNC
+#            GOBRIDGE_AUTO_ALLOW     1 (default) = add the peer host (GOBRIDGE_HOST, or NATS_HOST with
+#                                    nats) to the terminal's allowed-URL list via UI automation
+#                                    (allow-host.sh) on every start; 0 = manage it over VNC
 set -euo pipefail
 
-: "${GOBRIDGE_TOKEN:?GOBRIDGE_TOKEN is required}"
+GOBRIDGE_TRANSPORT="${GOBRIDGE_TRANSPORT:-nats}"
 GOBRIDGE_HOST="${GOBRIDGE_HOST:-host.docker.internal}"
 GOBRIDGE_PORT="${GOBRIDGE_PORT:-7788}"
 MT5_SYMBOL="${MT5_SYMBOL:-EURUSD}"
@@ -27,22 +40,45 @@ log() { echo "[gomql5-mt5] $*"; }
 # shellcheck source=lib.sh
 source "${GOMQL5_LIB:-/usr/local/lib/gomql5/lib.sh}" # UI helpers, bridge_connected
 
+# PEER_HOST is the host the EA connects to (allow-listed below), PEER_PORTS the
+# ports a connection to it shows up on.
+case "$GOBRIDGE_TRANSPORT" in
+  direct)
+    : "${GOBRIDGE_TOKEN:?GOBRIDGE_TOKEN is required with GOBRIDGE_TRANSPORT=direct}"
+    PEER_HOST=$GOBRIDGE_HOST
+    PEER_PORTS=$GOBRIDGE_PORT
+    ;;
+  nats)
+    NATS_HOST="${NATS_HOST:-nats}"
+    NATS_WS_PORT="${NATS_WS_PORT:-8080}"
+    NATS_PORT="${NATS_PORT:-4222}"
+    NATS_EA_USER="${NATS_EA_USER:-}"
+    : "${NATS_EA_PASS:?NATS_EA_PASS is required with GOBRIDGE_TRANSPORT=nats (the default; GOBRIDGE_TRANSPORT=direct uses GOBRIDGE_TOKEN instead)}"
+    PEER_HOST=$NATS_HOST
+    PEER_PORTS="$NATS_WS_PORT $NATS_PORT"
+    ;;
+  *)
+    log "GOBRIDGE_TRANSPORT must be 'direct' or 'nats' (got '$GOBRIDGE_TRANSPORT')"
+    exit 1
+    ;;
+esac
+
 # The terminal's allowed-URL list silently rejects single-label names such as
 # "app" (also as "http://app"); IPv4 addresses and "localhost" are accepted.
 # So resolve service names to an IP here, on every start.
-EA_HOST="$GOBRIDGE_HOST"
-if [[ ! "$GOBRIDGE_HOST" =~ ^[0-9.]+$ ]] && [ "$GOBRIDGE_HOST" != "localhost" ]; then
+EA_HOST="$PEER_HOST"
+if [[ ! "$PEER_HOST" =~ ^[0-9.]+$ ]] && [ "$PEER_HOST" != "localhost" ]; then
   for _ in $(seq 1 30); do
     # "|| true": under set -e/pipefail a failed lookup would end the script here.
-    EA_HOST=$(getent ahostsv4 "$GOBRIDGE_HOST" | awk 'NR==1 {print $1}') || true
+    EA_HOST=$(getent ahostsv4 "$PEER_HOST" | awk 'NR==1 {print $1}') || true
     [ -n "$EA_HOST" ] && break
     sleep 1
   done
   if [ -z "$EA_HOST" ]; then
-    log "cannot resolve $GOBRIDGE_HOST"
+    log "cannot resolve $PEER_HOST"
     exit 1
   fi
-  log "resolved $GOBRIDGE_HOST -> $EA_HOST"
+  log "resolved $PEER_HOST -> $EA_HOST"
 fi
 
 # Write $2 to file $1 as UTF-16LE with BOM and CRLF line endings (MT5's native ini/set encoding).
@@ -75,10 +111,23 @@ if [ ! -f "$EX5" ]; then
   exit 1
 fi
 
-# 2. EA inputs (MQL5/Presets/GoBridge.set).
-write_utf16 "$MT5_DIR/MQL5/Presets/GoBridge.set" "InpHost=$EA_HOST
+# 2. EA inputs (MQL5/Presets/GoBridge.set). Both name InpTransport: inputs a
+# preset leaves out keep the EA's defaults.
+if [ "$GOBRIDGE_TRANSPORT" = nats ]; then
+  write_utf16 "$MT5_DIR/MQL5/Presets/GoBridge.set" "InpTransport=nats
+InpNatsHost=$EA_HOST
+InpNatsWsPort=$NATS_WS_PORT
+InpNatsPort=$NATS_PORT
+InpNatsUser=$NATS_EA_USER
+InpNatsPass=$NATS_EA_PASS
+InpNode=${GOBRIDGE_NODE:-}
+InpHeartbeatMs=${GOBRIDGE_HEARTBEAT_MS:-2000}"
+else
+  write_utf16 "$MT5_DIR/MQL5/Presets/GoBridge.set" "InpTransport=direct
+InpHost=$EA_HOST
 InpPort=$GOBRIDGE_PORT
 InpToken=$GOBRIDGE_TOKEN"
+fi
 
 # 3. Start-up config: account, EA permissions, auto-attach.
 common="[Common]
@@ -111,6 +160,15 @@ Symbol=$MT5_SYMBOL
 Period=$MT5_PERIOD"
 
 
+# True when the EA holds a connection to one of PEER_PORTS.
+peer_connected() {
+  local p
+  for p in $PEER_PORTS; do bridge_connected "$p" && return 0; done
+  return 1
+}
+PEER_DESC="$PEER_HOST:${PEER_PORTS// //}"
+[ "$GOBRIDGE_TRANSPORT" = nats ] && PEER_DESC="NATS $PEER_DESC"
+
 # UI automation is timing-sensitive (start-up dialogs, LiveUpdate prompts), so
 # verify by watching for the EA's connection and retry until it appears.
 auto_allow() {
@@ -119,13 +177,13 @@ auto_allow() {
     ALLOW_HOST_DELAY=$delay allow-host.sh "$EA_HOST" || true
     delay=5
     for _ in $(seq 1 30); do
-      if bridge_connected; then
-        log "EA connected to $GOBRIDGE_HOST:$GOBRIDGE_PORT (allow-host attempt $attempt)"
+      if peer_connected; then
+        log "EA connected to $PEER_DESC (allow-host attempt $attempt)"
         return 0
       fi
       sleep 2
     done
-    log "no connection to $GOBRIDGE_HOST:$GOBRIDGE_PORT yet (attempt $attempt); is the Go server up?"
+    log "no connection to $PEER_DESC yet (attempt $attempt); is the server up?"
   done
   log "giving up on allow-host; add $EA_HOST over VNC"
 }
@@ -151,7 +209,7 @@ if [ -n "${GOMQL5_STATE_DIR:-}" ]; then
   ( while sleep 30; do servers_dat_save "$SERVERS_DAT" "$GOMQL5_STATE_DIR" | sed 's/^/[gomql5-mt5] /'; done ) &
 fi
 
-log "starting terminal; EA connects to $EA_HOST:$GOBRIDGE_PORT"
+log "starting terminal; EA connects to $EA_HOST (${PEER_DESC#*:} $GOBRIDGE_TRANSPORT)"
 cd "$MT5_DIR"
 wine terminal64.exe /portable '/config:C:\gobridge\gobridge.ini' &
 TERM_PID=$!

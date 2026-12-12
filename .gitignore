@@ -14,3 +14,4 @@ mt5-state/*
 !mt5-state/servers.dat.verified
 .claude/sweeps/
 .claude/outputs/
+/e2eprobe

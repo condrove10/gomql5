@@ -25,12 +25,13 @@ Contents:
 
 1. [Why not port the Python package?](#why-not-port-the-python-package)
 2. [Quick start](#quick-start)
-3. [Using the package](#using-the-package)
-4. [goldrec](#goldrec-gold-positioning-recorder)
-5. [Make targets and verification sessions](#make-targets-and-verification-sessions)
-6. [Testing](#testing)
-7. [Without Docker](#without-docker)
-8. [Layout](#layout)
+3. [NATS transport](#nats-transport)
+4. [Using the package](#using-the-package)
+5. [goldrec](#goldrec-gold-positioning-recorder)
+6. [Make targets and verification sessions](#make-targets-and-verification-sessions)
+7. [Testing](#testing)
+8. [Without Docker](#without-docker)
+9. [Layout](#layout)
 
 ## Why not port the Python package?
 
@@ -54,22 +55,24 @@ listen, so the Go side is the server. For how MT5 runs on Linux/Docker in
 cp .env.example .env
 ```
 
-Edit `.env`: set `GOBRIDGE_TOKEN` (`openssl rand -hex 24`) and a **demo**
-account (`MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER`), and optionally
-`VNC_PASSWORD`.
+Edit `.env`: set `NATS_EA_PASS` and `NATS_GO_PASS` (each
+`openssl rand -hex 24`) and a **demo** account (`MT5_LOGIN`, `MT5_PASSWORD`,
+`MT5_SERVER`), and optionally `VNC_PASSWORD`.
 
 ```bash
 docker compose up --build
 ```
 
-The `app` service runs [`examples/basic`](examples/basic/main.go). It prints
-account info, symbol info and the last H1 bars, then streams ticks.
+The EA and the Go app meet on the `nats` service: NATS is the default
+transport (see [NATS transport](#nats-transport)). The `app` service runs
+[`examples/basic`](examples/basic/main.go). It prints account info, symbol
+info and the last H1 bars, then streams ticks.
 
 On start, the `mt5` container:
 
 1. Compiles the EA (the log shows `Result: 0 errors, 0 warnings`).
 2. Logs in with `MT5_*`.
-3. Resolves `app` to an IP.
+3. Resolves `nats` (the EA's peer) to an IP.
 4. Adds that IP to the terminal's allowed-host list by driving the Options
    dialog with `xdotool`.
 5. Checks that the EA connected, and retries if it didn't.
@@ -77,21 +80,200 @@ On start, the `mt5` container:
 Use `docker stop -t 30` so the terminal can shut down cleanly. Details and
 caveats are in [docs/docker.md](docs/docker.md).
 
+The direct link (the EA dials the app, no NATS server) stays available as an
+opt-in: set `GOBRIDGE_TOKEN` (`openssl rand -hex 24`) in `.env` and run its own
+compose file instead of `docker-compose.yml`:
+
+```bash
+docker compose -f docker-compose.direct.yml up --build
+```
+
 > **No account, no live data.** Without `MT5_*` the terminal shows only its
 > bundled history and cached quotes (`TerminalInfo.Connected == false`). The
 > first "tick" you see is the cached quote, not the market.
 
-### Your own Go app against the container (host networking)
+### Your own Go app against the container (host networking, direct link)
+
+Without a NATS server, the direct link is the shortest path. It is opt-in on
+both sides (`-transport direct`, `GOBRIDGE_TRANSPORT=direct`):
 
 ```bash
-GOBRIDGE_TOKEN=dev go run ./examples/basic -listen 127.0.0.1:7788 -symbol XAUUSD -ticks 0
+GOBRIDGE_TOKEN=dev go run ./examples/basic -transport direct -listen 127.0.0.1:7788 -symbol XAUUSD -ticks 0
 ```
 
 ```bash
-docker run --rm --network host --shm-size 512m -e GOBRIDGE_TOKEN=dev -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT=7788 -e MT5_LOGIN -e MT5_PASSWORD -e MT5_SERVER gomql5/mt5:local
+docker run --rm --network host --shm-size 512m -e GOBRIDGE_TRANSPORT=direct -e GOBRIDGE_TOKEN=dev -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT=7788 -e MT5_LOGIN -e MT5_PASSWORD -e MT5_SERVER gomql5/mt5:local
 ```
 
 Build the image first with `make image` (or `scripts/e2e.sh --build`).
+
+## NATS transport
+
+NATS is the default and preferred transport: the EA and the Go app meet on a
+NATS server instead of the EA dialling the app. It is the default of the image
+(`GOBRIDGE_TRANSPORT`), the EA (`InpTransport`), `examples/basic` and
+`tools/e2eprobe` (`-transport`); the direct link is the opt-in alternative.
+The wire contract is in [docs/protocol.md](docs/protocol.md), "NATS
+transport"; the compose setup is `docker-compose.yml`, the server config
+`docker/nats/`.
+
+### Run it with compose
+
+Set `NATS_EA_PASS` and `NATS_GO_PASS` in `.env` (the other values as in the
+quick start; `GOBRIDGE_TOKEN` is not needed), then:
+
+```bash
+docker compose up --build
+```
+
+* The `nats` service is `nats:2.15.3`, with `docker/nats/nats.conf` and
+  `docker/nats/users.conf` mounted read-only. It publishes no ports to the host.
+* `docker-compose.yml` refuses to start without `NATS_EA_PASS` and
+  `NATS_GO_PASS`. `docker-compose.direct.yml` (the direct link) does not ask
+  for them; it needs `GOBRIDGE_TOKEN` instead.
+* The EA tries the WebSocket port (`NATS_WS_PORT`, default 8080) first and
+  falls back to TCP 4222. The app runs with `-transport nats`.
+
+To check the transports from the host (a real terminal, one run per transport):
+
+```bash
+scripts/e2e.sh --build --transport direct,nats-ws,nats-tcp --check large,reconnect
+```
+
+`--check` also takes `clients`, `restart` and `node`, which need `nats-*`.
+
+With a broker account (`MT5_LOGIN`, `MT5_PASSWORD`, `MT5_SERVER` in the
+environment or in `.env`, `E2E_ENV` to pick another file), the same run logs
+the terminal in and needs a live tick:
+
+```bash
+scripts/e2e.sh --account --transport nats-ws,nats-tcp
+```
+
+Each transport passes only when the EA ends on the login's node, its hello and
+`account_info` name your login on the expected server, and a live tick (not
+the cached quote) arrives within `LIVE_BUDGET` seconds (default 60). The login
+is printed as `<login>`. A login the broker rejects stops the run at once
+(exit 23) without trying the next transport, and so does a window title
+without `Read Only` (exit 31): use the investor password. `make e2e-live-nats` runs it
+with a session log (`make session` too, when `MT5_*` is set). Details: `docs/TESTING.md` §3, "With a broker account".
+
+### Several nodes
+
+Each terminal has a node id: `GOBRIDGE_NODE` (the EA's `InpNode`), else the
+account login, else `default`. The NATS server holds one user per node, and
+that user may only use the node's own subjects. The shipped
+`docker/nats/users.conf` has node `default` only. For other nodes, generate
+the users file:
+
+```bash
+NATS_EA_NODES="default 424242" go run ./tools/natsusers -o users.local.conf
+```
+
+`tools/natsusers` writes no secret. Each node's password is read by the
+server from its own variable, `NATS_EA_PASS_<node>` (`-` written as `_`). It
+refuses the reserved ids `hello` and `bye`, ids that are not one subject token
+(letters, digits, `-`, `_`), and two nodes that map to the same variable.
+
+Mount the file in an override file, give the `nats` service a password
+variable per node, and set the terminal's node. For one terminal on node
+`424242`:
+
+```yaml
+# docker-compose.nodes.yml
+services:
+  nats:
+    environment:
+      NATS_EA_PASS_424242: ${NATS_EA_PASS:?set NATS_EA_PASS in .env}
+    volumes:
+      - ./users.local.conf:/etc/nats/users.conf:ro
+  mt5:
+    environment:
+      GOBRIDGE_NODE: "424242"
+```
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.nodes.yml up --build
+```
+
+A terminal with no `GOBRIDGE_NODE` that follows its account login needs a
+user for every node it may take. It sends one password (`InpNatsPass`) for all
+of them, so each such node's `NATS_EA_PASS_<node>` must hold that same value.
+List those nodes in `NATS_EA_NODES`.
+
+### The Go side
+
+```go
+nc, err := nats.Connect("nats://nats:4222", nats.UserInfo("go", os.Getenv("NATS_GO_PASS")))
+srv, err := natsbridge.NewServer(nc, natsbridge.Config{}) // publishes gomql5.discover
+term, err := srv.Accept(ctx)                              // one *mt5.Terminal per (node, session)
+```
+
+`examples/basic -nats-url nats://nats:4222` does the same (NATS is its default
+transport), with the user from `NATS_GO_USER` (default `go`) and the password
+from `NATS_GO_PASS`.
+
+Rules that differ from direct mode:
+
+* **One Go process per NATS server.** Tick subscriptions belong to the EA.
+  Every `gomql5.discover`, which a starting Go process sends, clears them on
+  every node, and the EA does not tell the process that was already running.
+  Subscribe again after each `Accept`.
+* A new session for a node closes that node's previous `Terminal` with
+  `mt5.ErrClosed`.
+* A terminal closes with `ErrClosed` when the EA says `bye`, when its hellos
+  stop for three times the `heartbeat_ms` it announces (6 s by default), or
+  when a ping fails.
+* When the `*nats.Conn` closes for good, `Accept` returns an error that
+  matches both `mt5.ErrServerClosed` and `nats.ErrConnectionClosed`.
+
+### Migration: older NATS EAs do not work
+
+An EA or Go side built before the per-node change (the `984abc5` base of this
+branch) cannot talk to the current server or the current Go side. Compared
+with that base, the protocol changed in these ways:
+
+* The EA publishes its hello and bye on `gomql5.hello.<node>` and
+  `gomql5.bye.<node>`, not `gomql5.hello` and `gomql5.bye`. The base Go side
+  subscribed to the bare subjects, and the current one to the wildcards.
+* The NATS users are `ea-<node>` and `go`, not `ea` and `go`. The current
+  `nats.conf` has no user `ea`, so a CONNECT as `ea` is refused.
+* The hello carries `heartbeat_ms`, and the Go side times out from it. The base
+  hello has no such key.
+* `EA_VERSION` is `0.1.0` in both, so the hello cannot tell the versions
+  apart.
+
+Rebuild the image, or copy `mql5/` into the terminal's MQL5 folder, and build
+the app from the same commit. Then use the current `docker/nats` files and set
+`NATS_EA_PASS` and `NATS_GO_PASS`. Direct mode needs no change, but an oversized
+direct response now gets an error reply instead of no reply.
+
+### Migrating from the direct default
+
+NATS is now the default everywhere. A setup written for the direct link needs
+one of these changes:
+
+* **`docker run gomql5/mt5:local`** without `GOBRIDGE_TRANSPORT` is NATS. The
+  entrypoint stops at start-up unless `NATS_EA_PASS` is set. For the direct
+  link, pass `-e GOBRIDGE_TRANSPORT=direct -e GOBRIDGE_TOKEN=…` (the command
+  in "Your own Go app" above).
+* **`docker compose up`** (`docker-compose.yml`) needs `NATS_EA_PASS` and
+  `NATS_GO_PASS` in `.env`. Without them Compose stops with `required variable
+  NATS_EA_PASS is missing a value`. For the direct link, keep `GOBRIDGE_TOKEN`
+  in `.env` and run `docker compose -f docker-compose.direct.yml up --build`.
+  That file needs no NATS variable.
+* **`docker-compose.nats.yml` is gone.** `docker-compose.yml` is the NATS setup
+  itself, so `-f docker-compose.yml -f docker-compose.nats.yml` becomes plain
+  `docker compose up`.
+* **`GOBRIDGE_TOKEN` is not read by the NATS setup.** It is only needed for the
+  direct link.
+* **`examples/basic`, `tools/e2eprobe` and `goldrec` default to `-transport
+  nats`.** For the old link, pass `-transport direct` and the address the EA
+  dials (`-listen`, default `:7788`), with `GOBRIDGE_TOKEN` set.
+* **`scripts/e2e.sh` and `scripts/goldrec-e2e.sh` default to `nats-ws`.** Pass
+  `--transport direct` for the direct link.
+* **An EA built before the node-scoped subjects does not work** with the
+  current server or Go side. See "Migration: older NATS EAs do not work" above.
 
 ## Using the package
 
@@ -171,7 +353,9 @@ as the record, on reconnect and periodically.
 ### Reconnects
 
 A reconnecting EA is a **new** `Terminal` from `Accept`, and subscriptions do
-not carry over. Loop:
+not carry over. Over NATS the same holds for a running EA that a (re)started
+Go process finds through `gomql5.discover`: the discover clears its tick
+subscriptions, and one Go process controls them. Loop:
 
 ```go
 for {
@@ -322,16 +506,24 @@ make build
 ```
 
 No vendor access needed (labelled synthetic replay plus broker ticks from an
-EA on :7788):
+EA over NATS at `nats://127.0.0.1:4222`, the default transport):
 
 ```bash
-GOBRIDGE_TOKEN=dev bin/goldrec -source replay -interval 15s
+NATS_GO_PASS=… bin/goldrec -source replay -interval 15s
 ```
 
 Paid API pilot, 60 s:
 
 ```bash
-MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… GOBRIDGE_TOKEN=… bin/goldrec -source api -entitlement paid -interval 60s -budget 2880 -broker-symbol XAUUSD
+MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… NATS_GO_PASS=… bin/goldrec -source api -entitlement paid -interval 60s -budget 2880 -broker-symbol XAUUSD
+```
+
+Direct link, opt-in: the EA dials goldrec on `:7788` and presents
+`GOBRIDGE_TOKEN`. The container must run with `GOBRIDGE_TRANSPORT=direct`
+(see [docs/goldrec.md](docs/goldrec.md) §1):
+
+```bash
+GOBRIDGE_TOKEN=… bin/goldrec -transport direct -listen :7788 -source replay -interval 15s
 ```
 
 One authenticated probe (login and one outlook request, then exit):
@@ -397,11 +589,13 @@ make help
 | `make fuzz` | every fuzz target for `FUZZTIME` (default 20s) |
 | `make image` | build `gomql5/mt5:local` |
 | `make probe` | network probes + one Myfxbook API round (if credentials are set) |
-| `make e2e` | bridge smoke test against the real terminal |
-| `make e2e-goldrec` | recorder pipeline against the real terminal, with a restart (no account needed) |
-| `make e2e-live` | recorder with your broker account: passes only when the account (login and server, from the `account` event), the trade-server connection, the window title and fresh ticks all hold (rules L1 to L7 in `docs/TESTING.md`), **within 1 minute** of the terminal starting (`LIVE_BUDGET`). A named run never skips |
+| `make e2e` | bridge smoke test against the real terminal, over `nats-ws` (the default) and then `direct` |
+| `make fakenats-ea` | the compiled EA against a scripted fake NATS server, default scenarios (`ONLY=…`, `MQL5=…`, `E2E_IMAGE=…`). Scenarios `w`, `n` and `v` need flags this target does not pass: use `scripts/fakenats-ea.sh` (`docs/TESTING.md` §3a) |
+| `make e2e-goldrec` | recorder pipeline against the real terminal, with a restart, over `nats-ws` and then `direct` (no account needed) |
+| `make e2e-live` | recorder with your broker account, over `nats-ws` and then `direct` (a failure stops before the next): passes only when the account (login and server, from the `account` event), the trade-server connection, the window title and fresh ticks all hold (rules L1 to L7 in `docs/TESTING.md`), **within 1 minute** of the terminal starting (`LIVE_BUDGET`). A named run never skips |
 | `make session` | **everything above, in order, into one log** |
-| `make session-live` | env, image, probes, e2e-live (account-focused) |
+| `make session-live` | env, image, probes, e2e-live, e2e-live-nats (account-focused) |
+| `make e2e-live-nats` | the NATS transports (`nats-ws,nats-tcp`) with your broker account: the EA on the login's node, a live tick within `LIVE_BUDGET` seconds per transport (`scripts/e2e.sh --account`). Part of `make session`, which skips it without `MT5_*` |
 | `make clean`, `make clean-docker` | local outputs; leftover containers and Docker build cache |
 
 ### Running a session and handing it back
@@ -479,7 +673,8 @@ shown able to fail: inject the bug, watch the test go red, revert.
 | Unit + mock | `protocol/`, `mt5/` (`FakeEA`), `apps/goldrec/…` (`httptest` fake vendor) | framing, request flattening, ID multiplexing, timeouts, heartbeat, back-pressure, decoding; **the wire contract of every typed wrapper** (`TestWireContract`: method name + exact params); vendor statuses, session/re-login, budget, redaction; recorder labelling, quarantine, reconnect |
 | Runnable examples | `mt5/example_test.go`, `apps/goldrec/myfxbook/example_test.go` | the README's usage, executed with checked output |
 | Fuzz | `FuzzReadFrame`, `FuzzRequestFlat` (`protocol`); `FuzzTickRateDecode`, `FuzzServerFrames` (`mt5`); `FuzzParseNormalize`, `FuzzLedgerFile` (`myfxbook`) | no panics or hangs on hostile input, plus invariants: frames within limits round-trip, requests stay flat, supplied values are never invented |
-| Shell | `docker/mt5/test/*_test.sh` | container helpers (`/proc` parsing, name resolution, UI lock) |
+| Shell | `docker/mt5/test/*_test.sh` | container helpers (`/proc` parsing, name resolution, UI lock); the compose files and their `:?` guards (`compose_test.sh`, through `docker compose config`) |
+| NATS | `mt5/natsbridge/`, `mt5/mt5test/` (`WireEA`: the EA's bytes without nats.go, against the real server config), `tools/fakenats/` | per-node users and subjects, hello/bye/discover, heartbeat timeouts, server shutdown; the EA's client against scripted faults (`make fakenats-ea`) |
 | End to end | `scripts/e2e.sh`, `scripts/goldrec-e2e.sh` | the real terminal under Wine: compile, allow-list, connect, ticks, reconnect |
 
 Run them:
@@ -519,11 +714,14 @@ scripts/mt5ctl.sh goto journal
 
 1. Copy `mql5/Experts/GoBridge/` and `mql5/Include/GoBridge/` into your
    terminal's `MQL5` folder and compile `GoBridge.mq5` in MetaEditor.
-2. Add your Go host under Tools → Options → Expert Advisors → *Allow
-   WebRequest for listed URL*, and enable Algo Trading. Use an **IP address**
-   or `localhost`: the terminal silently rejects single-label names like
-   `app`.
-3. Attach GoBridge to any chart. Set `InpHost`, `InpPort` and `InpToken`.
+2. Add your NATS server's host (or, for the direct link, your Go host) under
+   Tools → Options → Expert Advisors → *Allow WebRequest for listed URL*, and
+   enable Algo Trading. Use an **IP address** or `localhost`: the terminal
+   silently rejects single-label names like `app`.
+3. Attach GoBridge to any chart. NATS is the default (`InpTransport=nats`): set
+   `InpNatsHost`, `InpNatsWsPort`/`InpNatsPort`, `InpNatsPass` (and `InpNode`
+   if needed). For the direct link set `InpTransport=direct`, `InpHost`,
+   `InpPort` and `InpToken`.
 
 ## Layout
 
@@ -534,9 +732,12 @@ mt5/mt5test/           fake EA (mock) for tests
 mql5/                  GoBridge EA + JSON helper (MQL5)
 apps/goldrec/          Myfxbook positioning + gold tick recorder (myfxbook/, record/)
 docker/mt5/            Wine + MT5 image, entrypoint, lib.sh (UI helpers), shell tests
+docker/nats/            nats-server config for docker-compose.yml (nats.conf, users.conf)
 scripts/               e2e.sh, goldrec-e2e.sh, session.sh (full verification log), mt5ctl.sh
 examples/basic/        demo app (also the compose "app" service)
 tools/genconst/        regenerates mt5/constants_gen.go from the Python package
+tools/natsusers/       writes the NATS users file for a set of nodes (docker/nats/users.conf)
+tools/fakenats/        fake NATS server for the EA's client tests (make fakenats-ea)
 docs/                  protocol, Docker/Linux notes, testing playbook, goldrec, roadmap
 Makefile               build, test, fuzz, image, e2e, session targets
 ```

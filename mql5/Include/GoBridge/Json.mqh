@@ -10,6 +10,7 @@
 #define GOBRIDGE_JSON_MQH
 
 #define JSON_MAX_DEPTH 32
+#define JSON_CHUNK     2048 // characters per CJsonWriter chunk
 
 //+------------------------------------------------------------------+
 //| Streaming JSON writer                                            |
@@ -17,10 +18,32 @@
 class CJsonWriter
   {
 private:
-   string            m_buf;
+   string            m_buf;      // current chunk
+   int               m_len;      // StringLen(m_buf)
+   string            m_parts[];  // full chunks, in order
+   int               m_nparts;
+   long              m_total;    // characters in m_parts
    bool              m_comma[JSON_MAX_DEPTH];
    int               m_depth;
    bool              m_after_key;
+
+   // Appends s. StringAdd copies the whole string on every call, so one
+   // growing string made a 1.5 MB response (30000 bars) take 50 s and larger
+   // ones minutes. Text is kept in short chunks instead and joined once.
+   void              Add(const string s)
+     {
+      StringAdd(m_buf,s);
+      m_len+=StringLen(s);
+      if(m_len>=JSON_CHUNK)
+        {
+         if(m_nparts>=ArraySize(m_parts))
+            ArrayResize(m_parts,m_nparts+1,1024);
+         m_parts[m_nparts++]=m_buf;
+         m_total+=m_len;
+         m_buf="";
+         m_len=0;
+        }
+     }
 
    void              Sep(void)
      {
@@ -32,42 +55,67 @@ private:
       if(m_depth>0)
         {
          if(m_comma[m_depth-1])
-            StringAdd(m_buf,",");
+            Add(",");
          m_comma[m_depth-1]=true;
         }
      }
 
 public:
-                     CJsonWriter(void) : m_buf(""), m_depth(0), m_after_key(false) {}
+                     CJsonWriter(void) : m_buf(""), m_len(0), m_nparts(0), m_total(0), m_depth(0), m_after_key(false) {}
 
-   void              Reset(void) { m_buf=""; m_depth=0; m_after_key=false; }
-   string            Text(void) const { return m_buf; }
+   void              Reset(void) { m_buf=""; m_len=0; ArrayResize(m_parts,0); m_nparts=0; m_total=0; m_depth=0; m_after_key=false; }
+
+   // The text so far: the chunks joined through one UTF-16 array (linear).
+   string            Text(void) const
+     {
+      if(m_nparts==0)
+         return m_buf;
+      ushort all[];
+      ArrayResize(all,(int)m_total+m_len);
+      int pos=0;
+      for(int i=0; i<m_nparts; i++)
+        {
+         int n=StringLen(m_parts[i]);
+         ushort t[];
+         StringToShortArray(m_parts[i],t,0,n);
+         ArrayCopy(all,t,pos,0,n);
+         pos+=n;
+        }
+      if(m_len>0)
+        {
+         ushort t[];
+         StringToShortArray(m_buf,t,0,m_len);
+         ArrayCopy(all,t,pos,0,m_len);
+         pos+=m_len;
+        }
+      return ShortArrayToString(all,0,pos);
+     }
 
    void              BeginObject(void)
      {
       Sep();
-      StringAdd(m_buf,"{");
+      Add("{");
       if(m_depth<JSON_MAX_DEPTH)
          m_comma[m_depth]=false;
       m_depth++;
      }
-   void              EndObject(void) { m_depth--; StringAdd(m_buf,"}"); }
+   void              EndObject(void) { m_depth--; Add("}"); }
    void              BeginArray(void)
      {
       Sep();
-      StringAdd(m_buf,"[");
+      Add("[");
       if(m_depth<JSON_MAX_DEPTH)
          m_comma[m_depth]=false;
       m_depth++;
      }
-   void              EndArray(void) { m_depth--; StringAdd(m_buf,"]"); }
+   void              EndArray(void) { m_depth--; Add("]"); }
 
-   void              Key(const string k) { Sep(); StringAdd(m_buf,Quote(k)); StringAdd(m_buf,":"); m_after_key=true; }
-   void              Str(const string v) { Sep(); StringAdd(m_buf,Quote(v)); }
-   void              Long(const long v) { Sep(); StringAdd(m_buf,IntegerToString(v)); }
-   void              Bool(const bool v) { Sep(); StringAdd(m_buf,v ? "true" : "false"); }
-   void              Null(void) { Sep(); StringAdd(m_buf,"null"); }
-   void              Dbl(const double v,const int digits=8) { Sep(); StringAdd(m_buf,FormatDouble(v,digits)); }
+   void              Key(const string k) { Sep(); Add(Quote(k)); Add(":"); m_after_key=true; }
+   void              Str(const string v) { Sep(); Add(Quote(v)); }
+   void              Long(const long v) { Sep(); Add(IntegerToString(v)); }
+   void              Bool(const bool v) { Sep(); Add(v ? "true" : "false"); }
+   void              Null(void) { Sep(); Add("null"); }
+   void              Dbl(const double v,const int digits=8) { Sep(); Add(FormatDouble(v,digits)); }
 
    // key/value shorthands
    void              KStr(const string k,const string v) { Key(k); Str(v); }

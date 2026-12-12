@@ -11,10 +11,12 @@
 # reason's rc and leaves OUT/result.txt, even when set -e ends the script.
 # Run: bash docker/mt5/test/goldrec_e2e_budget_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../../../scripts/goldrec-e2e.sh"
 wizard="$here/testdata/journal-ftmo-wizard.txt"
-defs=$(sed -n '/^# Live-login phase timings/,/^# collect:/p; /^# wait_until DEADLINE/,/^wait_for()/p; /^# login_failure SERVER/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
+lib="$(dirname "$script")/lib/live.sh" # sourced by the script: SERVERS_DAT_HINT, login_failure
+defs=$(cat "$lib"; sed -n '/^# Live-login phase timings/,/^# collect:/p; /^# wait_until DEADLINE/,/^wait_for()/p; /^# run_events:/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
 for f in wait_until mark_started phase record_timings live_fail login_failure ensure_live live_note; do
   [[ "$defs" == *"$f()"* ]] || { echo "FAIL: $f not found in $script"; exit 1; }
 done
@@ -63,7 +65,7 @@ run() {
     scripts/mt5ctl.sh() { # -c NAME logs terminal N | -c NAME exec CMD
       case $3 in
         exec)
-          printf '%s\n' "$4" >>"$OUT/title-cmd"
+          echo "$4" >>"$OUT/title-cmd"
           if [ -n "${TITLE_AT:-}" ] && ! at "$TITLE_AT"; then echo "12345678 - $EXPECT_SERVER - Netting"
           else echo "${TITLE-$GOOD_TITLE}"; fi ;;
         *) cat "$J" ;;
@@ -201,7 +203,7 @@ has "server rejects the login: at once" "$out" "(0s since the container started;
 out=$(SERVER=FTMO-Server4 run 10 -1 -1 "$T/rejected.txt")
 has "rejected with the account named but no trade server: not 24" "$out" "exit=23"
 
-out=$(PASS= run -1 -1 -1)
+out=$(PASS='' run -1 -1 -1)
 failed "no password" "$out" env_missing 10
 has "no password: reason names the variable" "$out" "FAIL reason=env_missing: --require-live needs MT5_LOGIN/MT5_PASSWORD/MT5_SERVER"
 hasnt "no password: no login in the output" "$out" "12345678"
@@ -459,6 +461,8 @@ fi
 
 # whole [ARGS]: the real script against the stubs below. No real container, no
 # recorder, no account: MT5_* are always overwritten, from STUB_LOGIN and friends.
+# The classifier does not depend on the transport: these runs take the direct
+# link (--transport direct; NATS, the default, is in goldrec_e2e_transport_test.sh).
 # Prints the output, exit=N, docker_runs=N and result.txt.
 real_sleep=$(command -v sleep)
 mkdir -p "$T/bin"
@@ -558,7 +562,7 @@ whole() {
   [ -z "${STUB_OLD_RESULT:-}" ] || echo "$STUB_OLD_RESULT" >"$o/result.txt"
   PATH="$T/bin:$PATH" REAL_SLEEP="$real_sleep" STUB_OUT="$o" STUB_RECORDER_BIN="$T/recorder" E2E_IMAGE=stub/image \
     STUB_TREE="$here/../../.." MT5_LOGIN="${STUB_LOGIN:-}" MT5_PASSWORD="${STUB_PASSWORD:-}" MT5_SERVER="${STUB_SERVER:-}" MT5_EXPECT_SERVER="" \
-    timeout 60 bash "$script" --out "$o" --min-ticks 1 "$@" 2>&1
+    timeout 60 bash "$script" --transport direct --out "$o" --min-ticks 1 "$@" 2>&1
   echo "exit=$?"
   echo "docker_runs=$(cat "$o/docker-runs" 2>/dev/null | wc -l)"
   sed 's/^/result.txt: /' "$o/result.txt" 2>/dev/null
@@ -600,7 +604,7 @@ out=$(STUB_OUT_DIR=$reused whole)
 reason "reused --out: the first run passes" "$out" ok 0 start
 out=$(STUB_OUT_DIR=$reused STUB_FEED=none whole --timeout 0)
 reason "reused --out with old data, no EA: not ok" "$out" ea_timeout 21 start
-hasnt "reused --out with old data, no EA: no PASS line" "$out" "PASS:"
+hasnt "reused --out with old data, no EA: no PASS line" "$out" "] PASS"
 if compgen -G "$reused/data.old-*" >/dev/null; then echo "ok   reused --out: old data moved aside"; else echo "FAIL reused --out: no data.old-* directory in $reused"; fail=1; fi
 
 out=$(STUB_FEED=none STUB_RECORDER=die whole)
@@ -641,7 +645,7 @@ has "no reconnect: both containers ran" "$out" "docker_runs=2"
 
 out=$(whole)
 reason "pass, no account" "$out" ok 0 start
-has "pass, no account: PASS line" "$out" "[goldrec-e2e] PASS: 1 ticks"
+has "pass, no account: PASS line names the transport" "$out" "[goldrec-e2e] PASS direct: 1 ticks"
 hasnt "pass, no account: not a live pass" "$out" "LIVE PASS"
 
 echo 'servers bytes' >"$T/servers.dat" # the route preflight_live asks for
@@ -650,14 +654,14 @@ live() { STUB_LOGIN=12345678 STUB_PASSWORD=x STUB_SERVER=FTMO-Demo whole --requi
 
 out=$(live)
 reason "live pass" "$out" ok 0 start
-if [[ "$out" =~ \[goldrec-e2e\]\ LIVE\ PASS:\ server=FTMO-Demo\ symbol=XAUUSD\ fresh=3\ first_live=[0-9]+s\ max_lag=0\.2s\ image=abcdef012345\ build=6300\ company=FTMO\ S\.R\.O\. ]]; then
+if [[ "$out" =~ \[goldrec-e2e\]\ LIVE\ PASS\ direct:\ server=FTMO-Demo\ symbol=XAUUSD\ fresh=3\ first_live=[0-9]+s\ max_lag=0\.2s\ image=abcdef012345\ build=6300\ company=FTMO\ S\.R\.O\. ]]; then
   echo "ok   live pass: LIVE PASS line, identity from the account event"
 else echo "FAIL live pass: LIVE PASS line in: $(echo "$out" | tr '\n' '|')"; fail=1; fi
 hasnt "live pass: no login in the LIVE PASS line" "$(echo "$out" | grep 'LIVE PASS')" "12345678"
 
 out=$(live --restart)
 reason "live pass with a restart" "$out" ok 0 restart
-if [[ "$out" =~ LIVE\ PASS:\ server=FTMO-Demo\ symbol=XAUUSD\ fresh=3/3\ first_live=[0-9]+s/[0-9]+s\ max_lag=0\.2s/1\.2s\ image=abcdef012345\ build=6300\ company=FTMO ]]; then
+if [[ "$out" =~ LIVE\ PASS\ direct:\ server=FTMO-Demo\ symbol=XAUUSD\ fresh=3/3\ first_live=[0-9]+s/[0-9]+s\ max_lag=0\.2s/1\.2s\ image=abcdef012345\ build=6300\ company=FTMO ]]; then
   echo "ok   live pass with a restart: per-container counts"
 else echo "FAIL live pass with a restart: LIVE PASS line in: $(echo "$out" | tr '\n' '|')"; fail=1; fi
 
@@ -692,7 +696,7 @@ hasnt "no LIVE PASS on a stale restart" "$out" "LIVE PASS"
 refused='broker symbol unavailable; set -broker-symbol'
 out=$(STUB_FEED=no-obs STUB_RUN_LOG="$refused" STUB_LATE_OBS=1 live)
 reason "symbol refused, then selected: the wait after identity goes on" "$out" ok 0 start
-has "symbol refused, then selected: LIVE PASS" "$out" "LIVE PASS: server=FTMO-Demo"
+has "symbol refused, then selected: LIVE PASS" "$out" "LIVE PASS direct: server=FTMO-Demo"
 hasnt "symbol refused, then selected: never the symbol" "$out" "symbol_missing"
 out=$(STUB_FEED=symbol-refused STUB_RUN_LOG="$refused" STUB_CHECK=pending-ticks live --live-budget 1)
 reason "symbol refused to the end: at the budget" "$out" symbol_missing 27 start

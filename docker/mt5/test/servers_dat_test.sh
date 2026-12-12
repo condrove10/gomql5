@@ -2,6 +2,7 @@
 # Tests lib.sh's servers_dat_install / servers_dat_save with temp files.
 # Run: bash docker/mt5/test/servers_dat_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 fns=$(sed -n '/^servers_dat_install() {/,/^}/p; /^servers_dat_save() {/,/^}/p; /^mt5_config_dir() {/,/^}/p' "$here/../lib.sh")
 [[ "$fns" == *"servers_dat_install()"* && "$fns" == *"servers_dat_save()"* ]] || { echo "FAIL: functions not found in lib.sh"; exit 1; }

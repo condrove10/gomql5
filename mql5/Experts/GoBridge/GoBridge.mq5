@@ -1,20 +1,25 @@
 //+------------------------------------------------------------------+
 //| GoBridge.mq5 - MetaTrader 5 side of the gomql5 bridge            |
 //|                                                                  |
-//| Connects OUT to a Go mt5.Server (MQL5 sockets cannot listen),    |
-//| sends a hello with the shared token, then answers requests.      |
-//| Wire format: 4-byte big-endian length + UTF-8 JSON. See          |
-//| docs/protocol.md. The Go host must be in Tools > Options >       |
-//| Expert Advisors > "Allow WebRequest for listed URL".             |
+//| InpTransport=nats (default): connects to a NATS server           |
+//| (WebSocket, else TCP) and serves JSON requests over NATS         |
+//| subjects (docs/protocol.md, "NATS transport").                   |
+//| InpTransport=direct (opt-in): connects OUT to a Go mt5.Server    |
+//| (MQL5 sockets cannot listen), sends a hello with the shared      |
+//| token, then answers requests. Wire format: 4-byte big-endian     |
+//| length + UTF-8 JSON. See docs/protocol.md.                       |
+//| The NATS or Go host must be in Tools > Options > Expert          |
+//| Advisors > "Allow WebRequest for listed URL".                    |
 //| MIT License - https://github.com/condrove10/gomql5               |
 //+------------------------------------------------------------------+
 #property copyright "gomql5 contributors"
 #property link      "https://github.com/condrove10/gomql5"
 #property version   "1.00"
-#property description "gomql5 bridge: serves the Go mt5 package over TCP."
-#property description "Add the Go host to the allowed WebRequest URL list (Tools > Options > Expert Advisors)."
+#property description "gomql5 bridge: serves the Go mt5 package over NATS (default) or direct TCP."
+#property description "Add the NATS or Go host to the allowed WebRequest URL list (Tools > Options > Expert Advisors)."
 
 #include <GoBridge/Json.mqh>
+#include <GoBridge/Nats.mqh>
 
 input string InpHost        = "127.0.0.1"; // Go server host
 input uint   InpPort        = 7788;        // Go server port
@@ -22,6 +27,14 @@ input string InpToken       = "";          // Shared token (must match mt5.Confi
 input int    InpTimerMs     = 10;          // Poll period, ms
 input int    InpReconnectMs = 2000;        // Delay between connect attempts, ms
 input int    InpMaxItems    = 200000;      // Max bars/ticks/rows per response
+input string InpTransport   = "nats";      // Transport: nats (default) or direct (EA dials Go)
+input string InpNatsHost    = "127.0.0.1"; // NATS server host (nats transport)
+input uint   InpNatsWsPort  = 8080;        // NATS WebSocket port, tried first (0 = TCP only)
+input uint   InpNatsPort    = 4222;        // NATS TCP port, fallback
+input string InpNatsUser    = "";          // NATS user (empty: ea-<node> when InpNatsPass is set)
+input string InpNatsPass    = "";          // NATS password
+input string InpNode        = "";          // Node id (empty = account login, else "default")
+input int    InpHeartbeatMs = 2000;        // Hello heartbeat period, ms (nats transport)
 
 #define EA_VERSION    "0.1.0"
 #define PROTO_VERSION 1
@@ -39,36 +52,80 @@ ulong  g_next_connect = 0;
 string g_subs[];
 long   g_sub_last[];
 
+// NATS transport (InpTransport=nats)
+#define SUBJ_HELLO    "gomql5.hello" // + "." + node
+#define SUBJ_BYE      "gomql5.bye"   // + "." + node
+#define SUBJ_DISCOVER "gomql5.discover"
+CNatsClient g_nats;
+bool   g_nats_online  = false; // subscribed and hello sent on this connection
+string g_node         = "";
+string g_session      = "";
+int    g_sid_rpc      = 0;
+int    g_sid_discover = 0;
+ulong  g_next_hello   = 0;
+bool   g_bye_due      = false; // g_session was announced and has not said bye
+
 //+------------------------------------------------------------------+
 string g_token="";
+bool   g_nats_mode=false;
 
 int OnInit()
   {
-   g_token=InpToken;
-   StringTrimLeft(g_token);
-   StringTrimRight(g_token);
-   if(g_token=="")
+   string transport=InpTransport;
+   StringTrimLeft(transport);
+   StringTrimRight(transport);
+   StringToLower(transport);
+   if(transport=="nats" || transport=="")
      {
-      Print("GoBridge: InpToken is empty; set it to the Go server's Config.Token");
-      return(INIT_PARAMETERS_INCORRECT);
+      g_nats_mode=true;
+      if(!NatsInit())
+         return(INIT_PARAMETERS_INCORRECT);
+     }
+   else
+      if(transport!="direct")
+        {
+         PrintFormat("GoBridge: InpTransport '%s' is not 'nats' or 'direct'",InpTransport);
+         return(INIT_PARAMETERS_INCORRECT);
+        }
+   if(!g_nats_mode)
+     {
+      g_token=InpToken;
+      StringTrimLeft(g_token);
+      StringTrimRight(g_token);
+      if(g_token=="")
+        {
+         Print("GoBridge: InpToken is empty; set it to the Go server's Config.Token");
+         return(INIT_PARAMETERS_INCORRECT);
+        }
      }
    if(!EventSetMillisecondTimer(MathMax(InpTimerMs,1)))
      {
       PrintFormat("GoBridge: EventSetMillisecondTimer failed: %d",GetLastError());
       return(INIT_FAILED);
      }
-   PrintFormat("GoBridge %s: will connect to %s:%u",EA_VERSION,InpHost,InpPort);
+   if(g_nats_mode)
+      PrintFormat("GoBridge %s: will connect to NATS at %s (ws port %u, tcp port %u)",EA_VERSION,InpNatsHost,InpNatsWsPort,InpNatsPort);
+   else
+      PrintFormat("GoBridge %s: will connect to %s:%u",EA_VERSION,InpHost,InpPort);
    return(INIT_SUCCEEDED);
   }
 
 void OnDeinit(const int reason)
   {
    EventKillTimer();
-   Disconnect("deinit");
+   if(g_nats_mode)
+      NatsShutdown();
+   else
+      Disconnect("deinit");
   }
 
 void OnTimer()
   {
+   if(g_nats_mode)
+     {
+      NatsTimer();
+      return;
+     }
    if(g_sock==INVALID_HANDLE)
      {
       TryConnect();
@@ -86,8 +143,16 @@ void OnTimer()
 
 void OnTick()
   {
-   if(g_sock!=INVALID_HANDLE)
+   if(Online())
       PollTicks();
+  }
+
+// True when requests and events can flow on the active transport.
+bool Online()
+  {
+   if(g_nats_mode)
+      return g_nats.Ready();
+   return g_sock!=INVALID_HANDLE;
   }
 
 //+------------------------------------------------------------------+
@@ -153,10 +218,19 @@ void Disconnect(const string why)
 
 bool SendFrame(const string json)
   {
+   int n=0;
+   return SendFrameN(json,n);
+  }
+
+// SendFrame that also gives the frame's size in bytes: n>MAX_FRAME when the
+// frame was refused for its size (0 when there is no connection).
+bool SendFrameN(const string json,int &n)
+  {
+   n=0;
    if(g_sock==INVALID_HANDLE)
       return false;
    uchar body[];
-   int n=StringToCharArray(json,body,0,WHOLE_ARRAY,CP_UTF8);
+   n=StringToCharArray(json,body,0,WHOLE_ARRAY,CP_UTF8);
    if(n>0 && body[n-1]==0)
       n--; // drop the terminating zero StringToCharArray appends
    if(n<=0 || n>MAX_FRAME)
@@ -233,13 +307,23 @@ bool Pump()
 //+------------------------------------------------------------------+
 void HandleMessage(const string msg)
   {
-   CFlatJson req;
-   if(!req.Parse(msg))
-     {
-      SendError(0,E_INVALID_PARAMS,"bad request: "+req.Error());
+   long id=0;
+   int n=0;
+   if(SendFrameN(Respond(msg,id),n) || n<=MAX_FRAME)
       return;
-     }
-   long id=req.GetLong("id");
+   // Too large for MAX_FRAME: answer with an error instead of leaving the
+   // call to time out (as NatsRpc does for max_payload).
+   SendFrame(ErrorJson(id,E_FAIL,StringFormat("response too large: %d bytes",n)));
+  }
+
+// Runs one request and returns the response object (same for every transport).
+string Respond(const string msg,long &id)
+  {
+   CFlatJson req;
+   id=0;
+   if(!req.Parse(msg))
+      return ErrorJson(0,E_INVALID_PARAMS,"bad request: "+req.Error());
+   id=req.GetLong("id");
    string method=req.GetString("method");
    CJsonWriter w;
    int code=0;
@@ -253,13 +337,12 @@ void HandleMessage(const string msg)
          body="null";
       StringAdd(res,body);
       StringAdd(res,"}");
-      SendFrame(res);
+      return res;
      }
-   else
-      SendError(id,code,err);
+   return ErrorJson(id,code,err);
   }
 
-void SendError(const long id,const int code,const string message)
+string ErrorJson(const long id,const int code,const string message)
   {
    CJsonWriter w;
    w.BeginObject();
@@ -272,7 +355,7 @@ void SendError(const long id,const int code,const string message)
    w.KStr("message",message);
    w.EndObject();
    w.EndObject();
-   SendFrame(w.Text());
+   return w.Text();
   }
 
 bool Fail(int &code,string &err,const int c,const string m)
@@ -1031,7 +1114,7 @@ bool M_Unsubscribe(CFlatJson &p,CJsonWriter &w)
 
 void PollTicks()
   {
-   for(int i=0; i<ArraySize(g_subs) && g_sock!=INVALID_HANDLE; i++)
+   for(int i=0; i<ArraySize(g_subs) && Online(); i++)
      {
       MqlTick t;
       if(!SymbolInfoTick(g_subs[i],t))
@@ -1046,7 +1129,354 @@ void PollTicks()
       w.Key("data");
       WriteTickObject(w,g_subs[i],t,(int)SymbolInfoInteger(g_subs[i],SYMBOL_DIGITS));
       w.EndObject();
-      SendFrame(w.Text());
+      if(g_nats_mode)
+         NatsEvent("tick",w.Text());
+      else
+         SendFrame(w.Text());
      }
+  }
+//+------------------------------------------------------------------+
+
+//+------------------------------------------------------------------+
+//| NATS transport (docs/protocol.md, "NATS transport")              |
+//+------------------------------------------------------------------+
+// A node id is one subject token: letters, digits, '-' and '_'.
+bool ValidNode(const string n)
+  {
+   int len=StringLen(n);
+   if(len==0)
+      return false;
+   for(int i=0; i<len; i++)
+     {
+      ushort c=StringGetCharacter(n,i);
+      if(!((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='-' || c=='_'))
+         return false;
+     }
+   return true;
+  }
+
+// Node ids the hello and bye subjects use as their second token: node
+// hello's rpc subject gomql5.hello.rpc would be node rpc's hello subject
+// (bye likewise), so node rpc could send requests to node hello
+// (docs/protocol.md, "Node"; natsbridge.ReservedNodes).
+bool ReservedNode(const string n)
+  {
+   return n=="hello" || n=="bye";
+  }
+
+string TrimmedNode()
+  {
+   string n=InpNode;
+   StringTrimLeft(n);
+   StringTrimRight(n);
+   return n;
+  }
+
+// The account login the node id follows. Test builds only: with
+// GOBRIDGE_E2E_LOGIN_FILE defined (scripts/e2e.sh --check node prepends the
+// #define to a copy of this file), a login written to that file in MQL5\Files
+// stands in for ACCOUNT_LOGIN, so a terminal without an account can change
+// its node id while it runs. The shipped EA has no such define.
+long NodeLogin()
+  {
+#ifdef GOBRIDGE_E2E_LOGIN_FILE
+   int h=FileOpen(GOBRIDGE_E2E_LOGIN_FILE,FILE_READ|FILE_TXT|FILE_ANSI|FILE_SHARE_READ|FILE_SHARE_WRITE);
+   if(h!=INVALID_HANDLE)
+     {
+      long v=StringToInteger(FileReadString(h));
+      FileClose(h);
+      return v;
+     }
+   ResetLastError();
+#endif
+   return AccountInfoInteger(ACCOUNT_LOGIN);
+  }
+
+// InpNode, else the account login when there is one, else "default".
+string ResolveNode()
+  {
+   string n=TrimmedNode();
+   if(n!="")
+      return n;
+   long login=NodeLogin();
+   if(login>0)
+      return IntegerToString(login);
+   return "default";
+  }
+
+// 32 hex digits, new for every connection.
+string NewSession()
+  {
+   string seed=StringFormat("%I64d|%I64d|%I64d|%d|%d|%d|%s",(long)GetMicrosecondCount(),(long)GetTickCount64(),
+                            (long)TimeLocal(),MathRand(),MathRand(),MathRand(),TerminalInfoString(TERMINAL_DATA_PATH));
+   uchar src[], none[], h[];
+   StrToBytes(seed,src);
+   ArrayResize(none,0);
+   string s="";
+   if(CryptEncode(CRYPT_HASH_SHA256,src,none,h)>=16)
+     {
+      for(int i=0; i<16; i++)
+         s+=StringFormat("%02x",h[i]);
+      return s;
+     }
+   for(int i=0; i<16; i++)
+      s+=StringFormat("%02x",MathRand()&0xFF);
+   return s;
+  }
+
+bool NatsInit()
+  {
+   string n=TrimmedNode();
+   if(n!="" && !ValidNode(n))
+     {
+      PrintFormat("GoBridge: InpNode '%s' is not a single subject token (letters, digits, '-', '_')",n);
+      return false;
+     }
+   if(ReservedNode(n))
+     {
+      PrintFormat("GoBridge: InpNode '%s' is reserved (hello and bye are subject names)",n);
+      return false;
+     }
+   if(InpNatsHost=="")
+     {
+      Print("GoBridge: InpNatsHost is empty");
+      return false;
+     }
+   if(InpHeartbeatMs<100)
+     {
+      PrintFormat("GoBridge: InpHeartbeatMs %d is below 100",InpHeartbeatMs);
+      return false;
+     }
+   if(InpHeartbeatMs>600000)
+     {
+      PrintFormat("GoBridge: InpHeartbeatMs %d is above 600000",InpHeartbeatMs);
+      return false;
+     }
+   MathSrand((int)(GetMicrosecondCount()^(ulong)TimeLocal()));
+   return true;
+  }
+
+// The NATS user: InpNatsUser, else "ea-"+node when a password is set (the
+// server has one user per node, limited to that node's subjects: a node id
+// that follows the login changes the user with it), else none.
+string NatsUser()
+  {
+   if(InpNatsUser!="")
+      return InpNatsUser;
+   if(InpNatsPass!="")
+      return "ea-"+g_node;
+   return "";
+  }
+
+void NatsConnect()
+  {
+   g_node=ResolveNode();
+   g_session=NewSession();
+   g_nats_online=false;
+   g_bye_due=false; // a session lost earlier is left to Go's heartbeat timeout
+   g_sid_rpc=0;
+   g_sid_discover=0;
+   ArrayResize(g_subs,0);
+   ArrayResize(g_sub_last,0);
+   if(!g_nats.Open(InpNatsHost,InpNatsWsPort,InpNatsPort,NatsUser(),InpNatsPass,"gomql5-ea-"+g_node,EA_VERSION))
+      NatsLost();
+  }
+
+// Connection gone (or never made): log once, clear tick subscriptions (Go
+// renews them for the next session), retry after InpReconnectMs.
+void NatsLost()
+  {
+   string why=g_nats.Error();
+   g_nats.Close(false);
+   if(g_nats_online)
+      PrintFormat("GoBridge: disconnected from NATS (%s)",why);
+   else
+      PrintFormat("GoBridge: NATS connect to %s failed: %s",InpNatsHost,why);
+   g_nats_online=false;
+   ArrayResize(g_subs,0);
+   ArrayResize(g_sub_last,0);
+   g_next_connect=GetTickCount64()+(ulong)MathMax(InpReconnectMs,100);
+  }
+
+// gomql5.discover: a Go process started. One Go process controls the tick
+// subscriptions (docs/protocol.md), so the ones made before are dropped
+// first; the hello that answers the discover then finds none, and the new
+// process subscribes after Accept.
+void NatsDiscover()
+  {
+   int n=ArraySize(g_subs);
+   ArrayResize(g_subs,0);
+   ArrayResize(g_sub_last,0);
+   if(n>0)
+      PrintFormat("GoBridge: discover cleared %d tick subscription(s)",n);
+   PublishHello();
+  }
+
+void NatsOnReady()
+  {
+   g_sid_rpc=g_nats.Subscribe("gomql5."+g_node+".rpc");
+   g_sid_discover=g_nats.Subscribe(SUBJ_DISCOVER);
+   if(g_sid_rpc==0 || g_sid_discover==0)
+      return; // the client is closed; NatsTimer notices
+   g_nats_online=true;
+   g_bye_due=true;
+   PrintFormat("GoBridge: connected to NATS %s via %s as node '%s' (session %s, max_payload %I64d)",
+               InpNatsHost,g_nats.Transport(),g_node,g_session,g_nats.MaxPayload());
+   PublishHello();
+  }
+
+void PublishHello()
+  {
+   CJsonWriter w;
+   w.BeginObject();
+   w.KStr("type","hello");
+   w.KLong("proto",PROTO_VERSION);
+   w.KStr("ea_version",EA_VERSION);
+   w.KLong("build",TerminalInfoInteger(TERMINAL_BUILD));
+   w.KLong("login",AccountInfoInteger(ACCOUNT_LOGIN));
+   w.KStr("server",AccountInfoString(ACCOUNT_SERVER));
+   w.KStr("company",AccountInfoString(ACCOUNT_COMPANY));
+   w.KStr("node",g_node);
+   w.KStr("session",g_session);
+   w.KStr("transport",g_nats.Transport());
+   w.KLong("heartbeat_ms",InpHeartbeatMs);   // Go: timeout 3 x this
+   w.EndObject();
+   g_nats.Publish(SUBJ_HELLO+"."+g_node,"",w.Text());
+   g_next_hello=GetTickCount64()+(ulong)InpHeartbeatMs;
+  }
+
+void NatsRpc(const string reply,const string data)
+  {
+   long id=0;
+   string res=Respond(data,id);
+   if(reply=="")
+      return; // a request without a reply subject: nobody to answer
+   if(!g_nats.Publish(reply,"",res) && g_nats.Ready())
+     {
+      // Too large for the server's max_payload: answer with an error
+      // instead of leaving the request to time out.
+      string why=g_nats.Error();
+      PrintFormat("GoBridge: response to request %I64d not sent: %s",id,why);
+      g_nats.Publish(reply,"",ErrorJson(id,E_FAIL,"response too large: "+why));
+     }
+  }
+
+void NatsEvent(const string event,const string json)
+  {
+   if(!g_nats.Publish("gomql5."+g_node+".evt."+event,"",json) && g_nats.Ready())
+      PrintFormat("GoBridge: %s event not sent: %s",event,g_nats.Error());
+  }
+
+void NatsTimer()
+  {
+   ulong now=GetTickCount64();
+   if(!g_nats.Active())
+     {
+      if(now<g_next_connect)
+         return;
+      g_next_connect=now+(ulong)MathMax(InpReconnectMs,100);
+      NatsConnect();
+      return;
+     }
+   if(!g_nats.Pump())
+     {
+      NatsLost();
+      return;
+     }
+   if(g_nats.TakeReady())
+      NatsOnReady();
+   if(!g_nats.Ready())
+     {
+      if(!g_nats.Active())
+         NatsLost();
+      return;
+     }
+   string subject, reply, data;
+   int sid=0;
+   while(g_nats.Ready() && g_nats.Next(subject,sid,reply,data))
+     {
+      if(sid==g_sid_rpc)
+         NatsRpc(reply,data);
+      else
+         if(sid==g_sid_discover)
+            NatsDiscover();
+     }
+   if(g_nats.Ready() && now>=g_next_hello)
+     {
+      // A login that appears after start changes the default node id:
+      // say bye for the old one and reconnect as the new one.
+      if(TrimmedNode()=="" && ResolveNode()!=g_node)
+        {
+         PrintFormat("GoBridge: node id changes from '%s' to '%s'; reconnecting",g_node,ResolveNode());
+         NatsShutdown();
+         g_nats_online=false;
+         g_next_connect=0;
+         return;
+        }
+      PublishHello();
+     }
+   if(g_nats.Ready())
+      PollTicks();
+   if(!g_nats.Active())
+      NatsLost();
+  }
+
+string ByeJson()
+  {
+   CJsonWriter w;
+   w.BeginObject();
+   w.KStr("node",g_node);
+   w.KStr("session",g_session);
+   w.EndObject();
+   return w.Text();
+  }
+
+// Sends the bye on a new connection, within about budget_ms. Used when the
+// terminal is closing: it invalidates the EA's sockets (error 5270) before
+// OnDeinit runs, so the bye cannot go out on the session's own connection.
+bool ByeOnFreshConnection(const uint budget_ms)
+  {
+   ulong until=GetTickCount64()+budget_ms;
+   CNatsClient c;
+   if(!c.Open(InpNatsHost,InpNatsWsPort,InpNatsPort,NatsUser(),InpNatsPass,"gomql5-ea-"+g_node+"-bye",EA_VERSION,500))
+     {
+      PrintFormat("GoBridge: bye connection failed: %s",c.Error());
+      return false;
+     }
+   while(!c.Ready() && GetTickCount64()<until)
+     {
+      if(!c.Pump())
+        {
+         PrintFormat("GoBridge: bye connection failed: %s",c.Error());
+         return false;
+        }
+      Sleep(5);
+     }
+   bool ok=c.Ready() && c.Publish(SUBJ_BYE+"."+g_node,"",ByeJson());
+   if(ok)
+     {
+      ulong now=GetTickCount64();
+      ok=c.Flush(now<until ? (uint)MathMax(until-now,100) : 100);
+     }
+   c.Close(ok);
+   return ok;
+  }
+
+// Clean shutdown: bye, wait for the server to have it, close handshake.
+void NatsShutdown()
+  {
+   bool sent=false;
+   if(g_nats.Ready())
+      sent=g_nats.Publish(SUBJ_BYE+"."+g_node,"",ByeJson()) && g_nats.Flush(1000);
+   g_nats.Close(true);
+   string how="";
+   if(!sent && g_bye_due)
+     {
+      sent=ByeOnFreshConnection(1500);
+      how=" on a new connection";
+     }
+   if(g_bye_due)
+      PrintFormat("GoBridge: bye %s%s (node '%s', session %s)",sent ? "sent" : "not confirmed",sent ? how : "",g_node,g_session);
+   g_bye_due=false;
   }
 //+------------------------------------------------------------------+

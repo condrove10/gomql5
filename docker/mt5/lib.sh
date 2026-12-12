@@ -16,12 +16,26 @@ UI_MENU_TOOLS_OPTIONS="240 274"   # Tools > Options...
 UI_OPTIONS_TAB_EXPERTS="515 410"  # Options dialog: "Experts" tab
 UI_OPTIONS_URL_ADD_ROW="500 631"  # Experts tab: "+ add new URL" row
 UI_OPTIONS_OK="759 765"           # Options dialog: OK
-UI_TOOLBOX_TAB_EXPERTS="402 993"  # bottom Toolbox: "Experts" tab (EA Print output)
-UI_TOOLBOX_TAB_JOURNAL="472 993"  # bottom Toolbox: "Journal" tab (terminal log)
+# Bottom Toolbox tabs, measured on build 6368 (2026-12-12): History, News,
+# Mailbox, Calendar, Alerts, Articles, Code Base, Experts, Journal. History
+# shows up a little after start (absent at +1 min, there at +2 min); until then
+# the tabs sit one tab width (about 60 px) further left and these points hit
+# Journal / nothing. Build 6295 had Experts at
+# 402 and Journal at 472 (on 6368 those are Code Base and Experts).
+# The text logs (scripts/mt5ctl.sh logs experts|terminal) do not depend on this.
+UI_TOOLBOX_TAB_EXPERTS="487 993"  # bottom Toolbox: "Experts" tab (EA Print output)
+UI_TOOLBOX_TAB_JOURNAL="548 993"  # bottom Toolbox: "Journal" tab (terminal log)
 # Logged in to an account the Toolbox gains Trade/Exposure/History/Company tabs
-# and Experts/Journal move right (measured on a user's FTMO-Demo screenshot, build 6300).
+# and Experts/Journal move right (measured on a user's FTMO-Demo screenshot,
+# build 6300; not re-measured on 6368, whose plain layout gained tabs).
 UI_TOOLBOX_TAB_EXPERTS_ACCOUNT="656 993"
 UI_TOOLBOX_TAB_JOURNAL_ACCOUNT="712 993"
+# The chart the start-up config attaches GoBridge to (EURUSD,M1 by default) is
+# the bottom-right tile of the default layout; the toolbar's timeframe buttons
+# act on the active chart. Measured on build 6368 (scripts/fakenats-ea.sh, y).
+UI_EA_CHART="1000 600"            # inside the EA's chart window
+UI_TF_M1="1098 62"                # toolbar: M1
+UI_TF_M5="1127 62"                # toolbar: M5
 
 # --- crop regions for screenshots (ImageMagick geometry WxH+X+Y) ---------------
 UI_CROP_OPTIONS="620x380+350+395"  # whole Options dialog
@@ -92,6 +106,21 @@ ui_options_add_url() {
 }
 
 ui_options_ok() { ui_click $UI_OPTIONS_OK; sleep 1; }
+
+# ui_ea_chart_timeframe M1|M5: activate the EA's chart and switch its
+# timeframe. The terminal then re-initialises the EA in place (OnDeinit, then
+# OnInit, reason REASON_CHARTCHANGE) without touching its sockets.
+ui_ea_chart_timeframe() {
+  local tf
+  case "$1" in
+    M1) tf=$UI_TF_M1 ;;
+    M5) tf=$UI_TF_M5 ;;
+    *) return 2 ;;
+  esac
+  ui_dismiss
+  ui_click $UI_EA_CHART; sleep 1
+  ui_click $tf; sleep 1
+}
 
 # True when an account is authorized: the main window title then reads
 # "<login> - <server>: Demo Account - Read Only - …" (or "Real Account");

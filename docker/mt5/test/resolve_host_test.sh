@@ -1,16 +1,16 @@
 #!/bin/bash
-# Tests entrypoint.sh's GOBRIDGE_HOST -> IP resolution block under set -euo pipefail.
+# Tests entrypoint.sh's PEER_HOST (GOBRIDGE_HOST or NATS_HOST) -> IP resolution block under set -euo pipefail.
 # Run: bash docker/mt5/test/resolve_host_test.sh
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
-block=$(sed -n '/^EA_HOST="\$GOBRIDGE_HOST"/,/^fi$/p' "$here/../entrypoint.sh")
+block=$(sed -n '/^EA_HOST="\$PEER_HOST"/,/^fi$/p' "$here/../entrypoint.sh")
 [ -n "$block" ] || { echo "FAIL: resolution block not found"; exit 1; }
 fail=0
 run() { # host -> prints "exit=<code> EA_HOST=<value>"
   bash -c '
     set -euo pipefail
     log() { :; }; seq() { command seq 1 2; }; sleep() { :; }
-    GOBRIDGE_HOST="$1"
+    PEER_HOST="$1"
     eval "$2"
     echo "EA_HOST=$EA_HOST"' _ "$1" "$block"
   echo "exit=$?"

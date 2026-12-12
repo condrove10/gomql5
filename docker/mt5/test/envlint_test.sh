@@ -6,6 +6,7 @@
 # a stub docker, so no session-out/ appears in the repo and no container starts.
 # Run: bash docker/mt5/test/envlint_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../../.."
 fail=0

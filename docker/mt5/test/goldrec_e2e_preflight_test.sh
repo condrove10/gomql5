@@ -9,6 +9,7 @@
 # container means preflight let the run through.
 # Run: bash docker/mt5/test/goldrec_e2e_preflight_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 root="$here/../../.."
 script="$root/scripts/goldrec-e2e.sh"
@@ -28,6 +29,7 @@ LOGIN=LOGIN-VALUE-77 PW=PASSWORD-VALUE-77 SRV=SERVERNAME-VALUE-77
 
 mkdir -p "$T/bin" "$T/bin-timeout" "$tree/scripts" "$tree/docker/mt5" "$tree/mql5/Experts/GoBridge"
 cp "$script" "$tree/scripts/goldrec-e2e.sh"
+mkdir -p "$tree/scripts/lib" && cp "$root/scripts/lib/live.sh" "$root/scripts/lib/nats.sh" "$tree/scripts/lib/" # the script sources them
 echo 'ea source' >"$tree/mql5/Experts/GoBridge/GoBridge.mq5"
 echo 'lib' >"$tree/docker/mt5/lib.sh"
 echo 'entrypoint' >"$tree/docker/mt5/entrypoint.sh"
@@ -227,23 +229,27 @@ fi
 out=$(S=127.0.0.1:1 X=FTMO-Demo pf --state "$(state)")
 refused "address: an unverified state does not matter, the probe does" "$out" broker_unreachable 16
 
-# Row 17: terminal_running. Only host networking reaches 127.0.0.1:PORT, so only a
-# running container with host networking and this port is refused; the other
-# container's env never prints.
+# Row 17: terminal_running, direct only. Only host networking reaches 127.0.0.1:PORT,
+# so only a running container with host networking and this port is refused; the
+# other container's env never prints. Over NATS (the default) goldrec listens on no
+# port and the EA reaches the run's own nats server: no conflict.
 ct_reset
 ct ctr-host-7789 host "GOBRIDGE_PORT=7789" "OTHER_SECRET=CT-ENV-VALUE-77"
-out=$(pf --state "$good")
+out=$(pf --state "$good" --transport direct)
 refused "host container, same port" "$out" terminal_running 17
 has "host container, same port: container named" "$out" "ctr-host-7789"
 hasnt "host container, same port: its env not printed" "$out" "CT-ENV-VALUE-77"
+out=$(pf --state "$good")
+passed "host container, same port, nats-ws (default): no conflict" "$out"
+hasnt "host container, same port, nats-ws: its env not printed" "$out" "CT-ENV-VALUE-77"
 ct_reset
 ct ctr-bridge-7789 bridge "GOBRIDGE_PORT=7789" "OTHER_SECRET=CT-ENV-VALUE-77"
-out=$(pf --state "$good")
+out=$(pf --state "$good" --transport direct)
 passed "bridged container, same port" "$out"
 hasnt "bridged container, same port: its env not printed" "$out" "CT-ENV-VALUE-77"
 ct_reset
 ct ctr-host-7790 host "GOBRIDGE_PORT=7790"
-out=$(pf --state "$good")
+out=$(pf --state "$good" --transport direct)
 passed "host container, other port" "$out"
 ct_reset
 
@@ -269,6 +275,6 @@ for pair in 'COPY mql5/ /opt/gobridge/mql5/|/opt/gobridge/mql5' \
   'COPY docker/mt5/lib.sh /usr/local/lib/gomql5/lib.sh|/usr/local/lib/gomql5/lib.sh' \
   'COPY docker/mt5/entrypoint.sh docker/mt5/allow-host.sh /usr/local/bin/|/usr/local/bin/entrypoint.sh'; do
   has "Dockerfile: ${pair%%|*}" "$(cat "$root/docker/mt5/Dockerfile")" "${pair%%|*}"
-  has "script reads: ${pair##*|}" "$(grep -F 'docker run --rm --entrypoint sh' "$script")" "${pair##*|}"
+  has "script reads: ${pair##*|}" "$(grep -F 'docker run --rm --entrypoint sh' "$script" "$root/scripts/lib/live.sh")" "${pair##*|}"
 done
 exit $fail

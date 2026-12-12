@@ -5,6 +5,7 @@
 # (seen with a live FTMO login, 2026-11-04: "allow-host: terminal window not found").
 # Run: bash docker/mt5/test/ui_main_window_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -64,6 +65,8 @@ clicks() { # windows, function -> the clicked "X Y"
 }
 check "authorized: Experts tab in the account layout" "656 993" "$(clicks "$authorized" ui_toolbox_experts)"
 check "authorized: Journal tab in the account layout" "712 993" "$(clicks "$authorized" ui_toolbox_journal)"
-check "login not authorized: plain layout" "402 993" "$(clicks "$not_authorized" ui_toolbox_experts)"
-check "logged out: plain layout" "472 993" "$(clicks "$no_account" ui_toolbox_journal)"
+# Plain layout re-measured on build 6368 (History .. Code Base, Experts, Journal):
+# the build 6295 values (402, 472) land on Code Base and Experts.
+check "login not authorized: plain layout" "487 993" "$(clicks "$not_authorized" ui_toolbox_experts)"
+check "logged out: plain layout" "548 993" "$(clicks "$no_account" ui_toolbox_journal)"
 exit $fail

@@ -2,6 +2,7 @@
 # Tests lib.sh's ui_lock: two actors must not interleave their UI sequences.
 # Run: bash docker/mt5/test/ui_lock_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 d=$(mktemp -d)
 actor() { # name: take the lock, log a 3-step "sequence" with pauses

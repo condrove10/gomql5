@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The Go recorder in `apps/goldrec` polls Myfxbook XAUUSD positioning and records broker ticks from a GoBridge EA side by side, as append-only JSON Lines, with no order code path.
+The Go recorder in `apps/goldrec` polls Myfxbook XAUUSD positioning and records broker ticks from a GoBridge EA side by side, as append-only JSON Lines, with no order code path. The EA reaches it over NATS by default (`-transport nats`, `-nats-url`, user `NATS_GO_USER` default `go`, password `NATS_GO_PASS`); `-transport direct` is the opt-in, where the EA dials `-listen` with `GOBRIDGE_TOKEN`.
 Health poll, symbol retry and resync live in `apps/goldrec/record/recorder.go`; `-check-live` verdicts live in `apps/goldrec/record/livecheck.go`.
 The Myfxbook adapter (`apps/goldrec/myfxbook/`) spends a 24h request budget through `ledger.go` before each vendor send.
 `examples/basic` is a separate demo that uses the `mt5` package directly.
@@ -23,7 +23,7 @@ flowchart TD
   F --> I["record.New validates and sets defaults"]
   G --> I
   H --> I
-  I --> J["mustServer: mt5.Listen unless -listen empty or -once"]
+  I --> J["openPrices: natsbridge.NewServer (nats, default) or mt5.Listen (direct); no listener when the address is empty or -once"]
   J --> K{"-once"}
   K -- yes --> L["Recorder.PollOnce, print probe line"]
   K -- no --> M["Recorder.Run until signal or -duration"]
@@ -129,7 +129,10 @@ flowchart LR
 | Client.Fetch | Method | apps/goldrec/myfxbook/client.go | `func (c *Client) Fetch(ctx` | Login if needed, outlook fetch, one re-login per call on invalid session |
 | Ledger.Reserve | Method | apps/goldrec/myfxbook/ledger.go | `func (l *Ledger) Reserve(` | Records a request before send, or returns ErrBudget |
 | Normalize | Function | apps/goldrec/myfxbook/parse.go | `func Normalize(` | Derives values per symbol; sets Quarantined when a needed field is unreadable |
-| Listen | Function | mt5/server.go | `func Listen(` | Opens the listener the GoBridge EA dials into |
+| main transport flag | Flag | apps/goldrec/main.go | `transport := flag.String("transport", "nats"` | `nats` (default, both connect to -nats-url) or `direct` (opt-in); `-listen` with nats is a usage error |
+| openPrices | Function | apps/goldrec/main.go | `func openPrices(transport, addr string` | Builds the EA side for the chosen transport: NATS connection plus natsbridge.NewServer, or mt5.Listen for direct; an empty address returns no Acceptor |
+| record.Acceptor | Interface | apps/goldrec/record/recorder.go | `type Acceptor interface {` | `Accept(ctx) (*mt5.Terminal, error)`; satisfied by *natsbridge.Server (NATS) and *mt5.Server (direct) |
+| Listen | Function | mt5/server.go | `func Listen(addr string, cfg Config)` | Direct transport: opens the listener the GoBridge EA dials into (opt-in) |
 | ErrLedger | Variable | apps/goldrec/myfxbook/ledger.go | `var ErrLedger = ` | Sentinel for an unusable request ledger; a reservation that fails with it sends nothing |
 | ledgerFault | Struct | apps/goldrec/myfxbook/ledger.go | `type ledgerFault struct` | Keeps the cause's text; Unwrap matches both ErrLedger and the cause |
 | Ledger.reopen | Method | apps/goldrec/myfxbook/ledger.go | `func (l *Ledger) reopen(` | Reloads the ledger file after a failed write; never creates a missing file |
@@ -152,7 +155,8 @@ flowchart LR
 | Myfxbook login.json | Myfxbook vendor API | myfxbook.Client.loginOnce | Query: email, password (from MYFXBOOK_EMAIL, MYFXBOOK_PASSWORD; never recorded) |
 | Myfxbook get-community-outlook.json | Myfxbook vendor API | myfxbook.Client.Fetch via get | Query: session |
 | Myfxbook logout.json | Myfxbook vendor API | myfxbook.Client.Logout via get | Query: session |
-| EA Hello (sent on connect) | apps/goldrec (mt5.Listen) | GoBridge EA | protocol.Hello: Login, Server, Company, Build, EAVersion |
+| EA Hello (sent on connect) | apps/goldrec (openPrices: natsbridge.Server over NATS, default; mt5.Server for direct) | GoBridge EA | protocol.Hello: Login, Server, Company, Build, EAVersion; over NATS, the node-scoped hello on gomql5.hello.<node> |
+| NATS connection (default) | NATS server, users.conf user `go` (NATS_GO_PASS) | apps/goldrec openPrices (nats.Connect, name `goldrec`, reconnects forever 1 s apart) | subscribe the EA's node-scoped hello, bye and evt; discover and rpc requests through natsbridge |
 | Terminal Ping | GoBridge EA | record.pollHealth | No arguments; reply is the trade server clock in seconds |
 | Terminal TerminalInfo | GoBridge EA | record.pollHealth | No arguments; reply carries Connected and Build |
 | Terminal AccountInfo | GoBridge EA | record.pollHealth | No arguments; recorder keeps only login, server, company, trade_allowed |
@@ -164,8 +168,9 @@ flowchart LR
 
 | Direction | Area | Through |
 |---|---|---|
-| apps -> client | client | `mt5` package imported by apps/goldrec and examples/basic: Listen, Terminal methods, Tick, ServerTimeMsc |
-| apps -> ea | ea | `mt5.Listen` accepts the GoBridge EA connection; the EA token comes from GOBRIDGE_TOKEN |
+| apps -> client | client | `mt5` package imported by apps/goldrec and examples/basic: Listen (direct), Terminal methods, Tick, ServerTimeMsc; `mt5/natsbridge` (NewServer, Accept) for NATS |
+| apps -> ea | ea | the EA reaches goldrec over NATS (`natsbridge.NewServer`, default) or, opt-in, `mt5.Listen` with GOBRIDGE_TOKEN |
+| apps -> nats | client (natsbridge) | `openPrices` connects as NATS user `go`; password NATS_GO_PASS, never logged |
 | apps -> protocol | protocol | Terminal.Hello() returns protocol.Hello; apps reads its fields without importing protocol |
 | examples -> client | client | examples/basic imports `mt5` for Listen and Config (part of the apps area) |
 | tooling -> apps | tooling | scripts/goldrec-e2e.sh, scripts/session.sh and the Makefile run apps/goldrec |

@@ -9,10 +9,12 @@
 #   * a synthetic successful login ("authorized on FTMO-Demo through ...").
 # Run: bash docker/mt5/test/goldrec_e2e_login_test.sh
 set -u
+source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 script="$here/../../../scripts/goldrec-e2e.sh"
 wizard="$here/testdata/journal-ftmo-wizard.txt"
-defs=$(sed -n '/^SERVERS_DAT_HINT=/p; /^login_failure() {/,/^}/p' "$script")
+lib="$(dirname "$script")/lib/live.sh" # login_failure lives there (shared with e2e.sh --account)
+defs=$(sed -n '/^SERVERS_DAT_HINT=/p; /^login_failure() {/,/^}/p' "$lib")
 [[ "$defs" == *"login_failure()"* ]] || { echo "FAIL: functions not found"; exit 1; }
 fail=0
 T=$(mktemp -d)

@@ -31,7 +31,7 @@ endif
 
 .DEFAULT_GOAL := help
 .PHONY: help session session-live check test shell fuzz image probe probe-net probe-api \
-	e2e e2e-goldrec e2e-live build goldrec clean clean-docker
+	e2e e2e-goldrec e2e-live e2e-live-nats build goldrec fakenats-ea clean clean-docker
 
 help: ## list targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-14s %s\n", $$1, $$2}'
@@ -40,12 +40,12 @@ help: ## list targets
 	@echo "            POSITIONING_SOURCE=$(POSITIONING_SOURCE) E2E_TIMEOUT=$(E2E_TIMEOUT) LIVE_BUDGET=$(LIVE_BUDGET) E2E_ENV=.env"
 
 ## --- full sessions -----------------------------------------------------------
-session: ## ALL steps: env, check, shell, fuzz, image, probes, e2e, e2e-goldrec, e2e-live -> one log + bundle
+session: ## ALL steps: env, check, shell, fuzz, image, probes, e2e, e2e-goldrec, e2e-live, e2e-live-nats (NATS default, direct kept) -> one log + bundle
 	$(SESSION)
 
-session-live: ## the steps that matter for a live account: env, image, probes, e2e-live
+session-live: ## the steps that matter for a live account: env, image, probes, e2e-live, e2e-live-nats
 	@bash scripts/envlint.sh "$${E2E_ENV:-.env}" || exit 11; source "$${E2E_ENV:-.env}" 2>/dev/null; [ -n "$$MT5_LOGIN" ] || { echo "MT5_LOGIN not set (in .env or the environment)"; exit 2; }
-	$(SESSION) env image probe-net probe-api e2e-live
+	$(SESSION) env image probe-net probe-api e2e-live e2e-live-nats
 
 ## --- individual steps (each also writes a session log) ------------------------
 check: ## go vet + go test -race (unit, FakeEA mocks, fuzz seed corpora)
@@ -69,14 +69,17 @@ probe-net: ## host egress probes only
 probe-api: ## one authenticated Myfxbook round (goldrec -source api -once)
 	$(SESSION) probe-api
 
-e2e: ## bridge smoke test against the real terminal (scripts/e2e.sh)
+e2e: ## bridge smoke test against the real terminal over nats-ws (default), then direct (scripts/e2e.sh)
 	$(SESSION) e2e
 
-e2e-goldrec: ## recorder pipeline against the real terminal, with a restart (no account needed)
+e2e-goldrec: ## recorder pipeline against the real terminal over nats-ws (default), then direct, with a restart (no account needed)
 	$(SESSION) e2e-goldrec
 
-e2e-live: ## recorder with a broker account: first live tick within LIVE_BUDGET s of container start (MT5_* set)
+e2e-live: ## recorder with a broker account over nats-ws, then direct: first live tick within LIVE_BUDGET s of container start (MT5_* set)
 	$(SESSION) env e2e-live
+
+e2e-live-nats: ## NATS transports with a broker account: login node + live tick within LIVE_BUDGET s (MT5_* set)
+	$(SESSION) env e2e-live-nats
 
 ## --- plain developer targets (no session log) -----------------------------------
 test: ## fast: go vet + go test -race
@@ -86,8 +89,11 @@ build: ## build the example and the recorder into bin/
 	go build -o bin/basic ./examples/basic
 	go build -o bin/goldrec ./apps/goldrec
 
-goldrec: build ## run the recorder locally (replay positioning, EA on :7788); ARGS=... to override
-	GOBRIDGE_TOKEN=$${GOBRIDGE_TOKEN:-dev-token} bin/goldrec $(or $(ARGS),-source replay -interval 15s -listen :7788)
+goldrec: build ## run the recorder locally (replay positioning, EA over NATS at nats://127.0.0.1:4222, NATS_GO_PASS from env); ARGS=... to override (direct: ARGS='-transport direct -listen :7788 ...' plus GOBRIDGE_TOKEN)
+	bin/goldrec $(or $(ARGS),-source replay -interval 15s)
+
+fakenats-ea: ## the compiled EA against a scripted fake NATS server, scenarios a-k,y,z (ONLY=a,c MQL5=dir E2E_IMAGE=tag)
+	scripts/fakenats-ea.sh $(if $(ONLY),--only $(ONLY)) $(if $(MQL5),--mql5 $(MQL5))
 
 clean: ## remove local outputs (keeps session-out/)
 	rm -rf bin e2e-out mt5ctl-out goldrec-data

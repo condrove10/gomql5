@@ -35,7 +35,8 @@ No broker account was used.
   * In testing it did not reliably survive a restart.
 
   So the entrypoint does three things on every start:
-  1. Resolves `GOBRIDGE_HOST` to an IP.
+  1. Resolves the peer host (`NATS_HOST`, or `GOBRIDGE_HOST` for the direct
+     link) to an IP.
   2. Adds that IP through the Options dialog using `xdotool` (`allow-host.sh`).
   3. Watches `/proc/net/tcp` for the EA's connection and retries if it doesn't
      appear.
@@ -95,6 +96,68 @@ Verified on the slim image: `scripts/e2e.sh` PASS, `scripts/goldrec-e2e.sh
 0 errors, 0 warnings, and screenshots render fonts and charts normally.
 `E2E_IMAGE=<tag>` makes both scripts build/run another tag than
 `gomql5/mt5:local`.
+
+## Compose: NATS (`docker-compose.yml`, the default) and direct (`docker-compose.direct.yml`)
+
+`docker-compose.yml` runs a `nats` service and points `mt5` and `app` at it
+(README, "NATS transport"; protocol in `docs/protocol.md`, "NATS transport").
+NATS is the default transport of the image (`GOBRIDGE_TRANSPORT`), the EA
+(`InpTransport`), `examples/basic`, `tools/e2eprobe` and `apps/goldrec`
+(`-transport`). A setup written for the direct default needs changes: see
+[README, "Migrating from the direct default"](../README.md#migrating-from-the-direct-default).
+
+* **Image and config.** `nats:2.15.3`, pinned. `docker/nats/nats.conf` and
+  `docker/nats/users.conf` are mounted read-only at `/etc/nats/`. The config
+  includes the users file and reads the passwords from the environment, so
+  neither file holds a secret.
+* **Ports.** The service has no `ports:`, so nothing is published to the host.
+  Inside the `bridge` network it serves TCP 4222 and WebSocket 8080
+  (`no_tls`, no compression). `max_payload` is 32 MiB, `max_pending` 64 MiB.
+* **Guards.** `docker-compose.yml` requires `NATS_EA_PASS` (the EA's password,
+  passed to the server as `NATS_EA_PASS_default`) and `NATS_GO_PASS` with
+  `:?`. It does not read `GOBRIDGE_TOKEN`.
+* **EA settings.** `GOBRIDGE_TRANSPORT=nats`, `NATS_HOST=nats`,
+  `NATS_PORT=4222`, `NATS_WS_PORT` (default 8080), `GOBRIDGE_NODE=default`.
+  `docker/mt5/entrypoint.sh` turns them into `GoBridge.set` (`InpTransport`,
+  `InpNatsHost`, `InpNatsWsPort`, `InpNatsPort`, `InpNatsUser` empty so the EA
+  logs in as `ea-<node>`, `InpNatsPass`, `InpNode`, `InpHeartbeatMs` with
+  default 2000). It resolves `nats` to an IP first, because the terminal's
+  allow-list rejects single-label names.
+* **Fallback.** The EA tries WebSocket on `NATS_WS_PORT`, then TCP 4222. Any
+  port other than 8080 is closed on the `nats` service, so the EA falls back to
+  TCP. `scripts/e2e.sh --transport nats-tcp` uses 8081 for this.
+* **App.** `app` runs `-transport nats -nats-url nats://nats:4222` with
+  `NATS_GO_USER=go` and `NATS_GO_PASS`.
+* **Direct, opt-in.** `docker-compose.direct.yml` is the direct link: the EA
+  dials `app:7788` with `GOBRIDGE_TOKEN` (`:?`), `GOBRIDGE_TRANSPORT=direct`,
+  and the app runs `-transport direct -listen :7788`. It is used **instead of**
+  `docker-compose.yml`, not on top of it: Compose v5.8.0 interpolates `:?` in
+  every file it loads before merging (also for a service an overlay resets
+  with `!reset`), so an overlay would still demand the NATS passwords. The two
+  files differ only in the transport settings; `compose_test.sh` fails when
+  anything else (build, image, volumes, ports, account variables) drifts.
+
+Verify the configurations without starting anything:
+
+```bash
+docker compose config
+docker compose -f docker-compose.direct.yml config
+bash docker/mt5/test/compose_test.sh
+```
+
+The shell test checks the guards, the pinned image, the mounts, the EA and app
+settings, the network and that both files run `mt5` and `app` the same way,
+with `--env-file /dev/null`.
+
+| symptom | cause |
+|---|---|
+| `required variable NATS_EA_PASS is missing a value` | `docker-compose.yml` (NATS) without `NATS_EA_PASS` in `.env`; for the direct link use `-f docker-compose.direct.yml` |
+| `required variable GOBRIDGE_TOKEN is missing a value` | `docker-compose.direct.yml` without `GOBRIDGE_TOKEN` in `.env` |
+| `NATS_EA_PASS is required with GOBRIDGE_TRANSPORT=nats (the default; …)` (entrypoint) | the container runs NATS (the default) without its NATS password; a container meant for the direct link needs `GOBRIDGE_TRANSPORT=direct` |
+| `GOBRIDGE_TOKEN is required with GOBRIDGE_TRANSPORT=direct` (entrypoint) | the direct link without its token |
+| `cannot resolve nats` (entrypoint) | the `nats` service is not on the `mt5` container's network |
+| `GoBridge: nats websocket unavailable (…); falling back to nats://…` | expected when `NATS_WS_PORT` is not 8080, the one port the server opens for WebSocket; with 8080 it means the WebSocket upgrade failed (see `docs/TESTING.md` §3a, scenario f) |
+| `GoBridge: InpNode '…' is not a single subject token …` / `… is reserved …` | `GOBRIDGE_NODE` has a character outside letters, digits, `-`, `_`, or is `hello` or `bye` |
 
 ## Community images seen in a 2026 search
 

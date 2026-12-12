@@ -12,16 +12,24 @@
 #   image        build gomql5/mt5:local (proxy/CA/mirror settings from the environment)
 #   probe-net    host egress: Myfxbook API (unauthenticated), MetaQuotes site, the MT5 server name
 #   probe-api    goldrec -source api -once        (needs MYFXBOOK_EMAIL/MYFXBOOK_PASSWORD; else skipped)
-#   e2e          scripts/e2e.sh                   (bridge smoke test)
-#   e2e-goldrec  scripts/goldrec-e2e.sh on EURUSD with a restart (pipeline; works without an account)
-#   e2e-live     scripts/goldrec-e2e.sh --require-live on $BROKER_SYMBOL with a restart
-#                (needs MT5_LOGIN/MT5_PASSWORD/MT5_SERVER; SKIP in the default run,
-#                FAIL rc 10 when named on the command line)
+#   e2e          scripts/e2e.sh --transport nats-ws,direct (bridge smoke test: NATS, the
+#                default and preferred transport, then direct, which stays covered)
+#   e2e-goldrec  scripts/goldrec-e2e.sh --transport nats-ws,direct on EURUSD with a restart
+#                (pipeline; works without an account)
+#   e2e-live     scripts/goldrec-e2e.sh --require-live --transport nats-ws,direct on
+#                $BROKER_SYMBOL with a restart (the recorder live over NATS, then direct;
+#                a failure stops the list)
+#   e2e-live-nats  scripts/e2e.sh --account --transport nats-ws,nats-tcp on $BROKER_SYMBOL:
+#                the EA ends on the login's node and a live tick arrives within
+#                LIVE_BUDGET s, per transport
+#                The two live steps need MT5_LOGIN/MT5_PASSWORD/MT5_SERVER: SKIP in the
+#                default run, FAIL rc 10 when named on the command line.
 #
 # Credentials come from the environment, or from the file $E2E_ENV (default
 # .env, never committed). Use the account's READ-ONLY (investor) password: the
 # recorder only needs quotes. Every secret value is replaced by [REDACTED] in
-# the log, and the bundle is scanned for leftovers before it is written.
+# the log, and the bundle is scanned for leftovers before it is written. The
+# login is printed as <login> (the output and the log only).
 #
 # Output: session-out/<timestamp>/session.log, plus every step's evidence
 # directory, and session-out/<timestamp>.tar.gz. Steps keep going after a
@@ -36,7 +44,7 @@
 # terminal container starting, before and after the restart),
 # plus e2e.sh's E2E_CA_CERT, HTTPS_PROXY, BASE_IMAGE, GO_IMAGE.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 ROOT=$(pwd)
 # The log filter below runs as a pipeline; without it the session dies with rc 141.
 if [ ! -r "$ROOT/scripts/session-redact.pl" ]; then
@@ -75,12 +83,19 @@ LOG="$OUT/session.log"
 # Proxy URLs can embed credentials. The shared redactor also protects their
 # username/password components when a tool prints only decoded/escaped userinfo.
 SECRET_VARS=(MT5_PASSWORD MYFXBOOK_PASSWORD MYFXBOOK_EMAIL GOBRIDGE_TOKEN VNC_PASSWORD
+  NATS_GO_PASS NATS_EA_PASS
   HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy)
+# One NATS password per node (docker/nats/users.conf: NATS_EA_PASS_<node>),
+# from $E2E_ENV or the environment: every such name present after sourcing.
+while IFS= read -r v; do SECRET_VARS+=("$v"); done < <(compgen -v | grep -E '^NATS_EA_PASS_')
 redact() {
   perl "$ROOT/scripts/session-redact.pl"
 }
 export SECRET_VAR_LIST="${SECRET_VARS[*]}"
 for v in "${SECRET_VARS[@]}"; do export "${v}=${!v:-}"; done
+# The broker login is not redacted but masked as <login> in the output and log
+# (recorder JSON and journals print it); evidence files keep it.
+export LOGIN_VAR_LIST=MT5_LOGIN MT5_LOGIN="${MT5_LOGIN:-}"
 exec > >(redact | while IFS= read -r line; do printf '%s %s\n' "$(date -u +%H:%M:%S)" "$line"; done | tee -a "$LOG") 2>&1
 LOGGER_PID=$!
 
@@ -153,7 +168,9 @@ s_fuzz() {
     rm -f "$OUT/fuzz.tmp"
     # A failing input is saved under <pkg>/testdata/fuzz/<fn>/ : copy it into the bundle.
     [ -d "$pkg/testdata/fuzz/$fn" ] && cp -r "$pkg/testdata/fuzz/$fn" "$OUT/fuzz-crashers-$fn"
-  done < <(grep -rl --include='*_test.go' '^func Fuzz' . | while read -r f; do
+  # Tracked files only: a plain grep -r also walks into git-ignored nested
+  # worktrees (.claude/worktrees/*), whose packages are other modules.
+  done < <(git grep -l '^func Fuzz' -- '*_test.go' | while read -r f; do
     grep -o '^func Fuzz[A-Za-z0-9_]*' "$f" | sed 's/^func //' | while read -r fn; do echo "$(dirname "${f#./}") $fn"; done
   done)
   return $rc
@@ -182,48 +199,72 @@ s_probe_api() {
   echo "-- XAUUSD observation:"; cat "$OUT/probe-api/sentiment.jsonl" "$OUT/probe-api/quarantine.jsonl" 2>/dev/null
   return $rc
 }
-s_e2e() { scripts/e2e.sh --timeout "$E2E_TIMEOUT" --out "$OUT/e2e"; }
+# NATS is the default and preferred transport; direct, an explicit opt-in, stays covered.
+SESSION_TRANSPORTS=nats-ws,direct
+s_e2e() { scripts/e2e.sh --transport "$SESSION_TRANSPORTS" --timeout "$E2E_TIMEOUT" --out "$OUT/e2e"; }
 s_e2e_goldrec() {
   # Runs with no account on purpose (the pipeline check works on cached quotes).
   env -u MT5_LOGIN -u MT5_PASSWORD -u MT5_SERVER \
-    scripts/goldrec-e2e.sh --broker-symbol EURUSD --min-ticks 1 --restart --timeout "$E2E_TIMEOUT" --out "$OUT/e2e-goldrec"
+    scripts/goldrec-e2e.sh --transport "$SESSION_TRANSPORTS" --broker-symbol EURUSD --min-ticks 1 --restart \
+    --timeout "$E2E_TIMEOUT" --out "$OUT/e2e-goldrec"
+}
+# need_account STEP: 0 when MT5_LOGIN/MT5_PASSWORD/MT5_SERVER are set. Else a
+# step named on the command line refuses (rc 10, reason=env_missing in
+# OUT/STEP/result.txt), never skips; only the default all-steps run skips (77).
+need_account() {
+  have MT5_LOGIN && have MT5_PASSWORD && have MT5_SERVER && return 0
+  if [ "$EXPLICIT" = 1 ]; then
+    mkdir -p "$OUT/$1"
+    printf 'reason=env_missing\nrc=10\nstage=preflight\nelapsed=0\n' >"$OUT/$1/result.txt"
+    echo "FAIL reason=env_missing: MT5_LOGIN/MT5_PASSWORD/MT5_SERVER not set (in $E2E_ENV or the environment)"
+    return 10
+  fi
+  skip "MT5_LOGIN/MT5_PASSWORD/MT5_SERVER not set"
 }
 s_e2e_live() {
-  if ! { have MT5_LOGIN && have MT5_PASSWORD && have MT5_SERVER; }; then
-    # Named on the command line: refuse, never skip. Only the default all-steps run may skip.
-    if [ "$EXPLICIT" = 1 ]; then
-      mkdir -p "$OUT/e2e-live"
-      printf 'reason=env_missing\nrc=10\nstage=preflight\nelapsed=0\n' >"$OUT/e2e-live/result.txt"
-      echo "FAIL reason=env_missing: MT5_LOGIN/MT5_PASSWORD/MT5_SERVER not set (in $E2E_ENV or the environment)"
-      return 10
-    fi
-    skip "MT5_LOGIN/MT5_PASSWORD/MT5_SERVER not set"; return
-  fi
+  need_account e2e-live || return
   # mt5-state/ keeps the terminal's servers.dat across sessions: after one
   # successful login (or with MT5_SERVERS_DAT = a desktop MT5's
   # <data folder>/config/servers.dat) the config login reaches the broker
   # without any UI step.
-  local args=(--require-live --broker-symbol "$BROKER_SYMBOL" --min-ticks 5 --restart --timeout "$E2E_TIMEOUT"
-    --live-budget "${LIVE_BUDGET:-60}" --source "$POSITIONING_SOURCE" --out "$OUT/e2e-live" --state "$ROOT/mt5-state")
+  local args=(--require-live --transport "$SESSION_TRANSPORTS" --broker-symbol "$BROKER_SYMBOL" --min-ticks 5 --restart
+    --timeout "$E2E_TIMEOUT" --live-budget "${LIVE_BUDGET:-60}" --source "$POSITIONING_SOURCE" --out "$OUT/e2e-live"
+    --state "$ROOT/mt5-state")
   [ -n "${MT5_SERVERS_DAT:-}" ] && args+=(--servers-dat "$MT5_SERVERS_DAT")
   echo "-- servers.dat: ${MT5_SERVERS_DAT:-not given}; state dir mt5-state/ $(servers_state_status "$ROOT/mt5-state")"
   scripts/goldrec-e2e.sh "${args[@]}"
-  local rc=$?
-  echo "-- live-login timings (seconds since the container started; budget ${LIVE_BUDGET:-60}s to the first live tick):"
-  cat "$OUT/e2e-live/timings.txt" 2>/dev/null
-  echo "-- live price sample:"; grep '"trade_server_connected":true' "$OUT/e2e-live/data/prices.jsonl" 2>/dev/null | head -3
-  echo "-- symbol re-subscriptions (selected? quote time = market open? errors = symbol missing?):"
-  grep '"kind":"symbol_resync"' "$OUT/e2e-live/data/events.jsonl" 2>/dev/null | tail -5
-  echo "-- servers.dat handling:"; grep 'servers.dat\|MT5_SERVER' "$OUT/e2e-live/container.log" 2>/dev/null | tail -6
-  echo "-- visible terminal windows (id title):"; cat "$OUT/e2e-live/windows.txt" 2>/dev/null
-  echo "-- container log:"; grep '\[gomql5-mt5\]' "$OUT/e2e-live/container.log" 2>/dev/null | tail -15
-  echo "-- terminal journal, last 40 lines (the on-disk journal lags; screenshots are live):"
-  tail -40 "$OUT/e2e-live/terminal.log" 2>/dev/null
-  echo "-- screenshots:"; ls "$OUT/e2e-live/"*.png 2>/dev/null
+  local rc=$? t d
+  # One evidence directory per transport (a failure stops the list: later ones are absent).
+  for t in ${SESSION_TRANSPORTS//,/ }; do
+    d=$OUT/e2e-live/$t
+    [ -d "$d" ] || { echo "== $t: not run"; continue; }
+    echo "== $t: $(head -1 "$d/result.txt" 2>/dev/null || echo 'no result.txt')"
+    echo "-- live-login timings (seconds since the container started; budget ${LIVE_BUDGET:-60}s to the first live tick):"
+    cat "$d/timings.txt" 2>/dev/null
+    echo "-- live price sample:"; grep '"trade_server_connected":true' "$d/data/prices.jsonl" 2>/dev/null | head -3
+    echo "-- symbol re-subscriptions (selected? quote time = market open? errors = symbol missing?):"
+    grep '"kind":"symbol_resync"' "$d/data/events.jsonl" 2>/dev/null | tail -5
+    echo "-- servers.dat handling:"; grep 'servers.dat\|MT5_SERVER' "$d/container.log" 2>/dev/null | tail -6
+    echo "-- visible terminal windows (id title):"; cat "$d/windows.txt" 2>/dev/null
+    echo "-- container log:"; grep '\[gomql5-mt5\]' "$d/container.log" 2>/dev/null | tail -15
+    echo "-- terminal journal, last 40 lines (the on-disk journal lags; screenshots are live):"
+    tail -40 "$d/terminal.log" 2>/dev/null
+    echo "-- screenshots:"; ls "$d/"*.png 2>/dev/null
+  done
   return $rc
 }
 
-ALL=(env check shell fuzz image probe-net probe-api e2e e2e-goldrec e2e-live)
+# e2e-live-nats: the EA's NATS transports with the account (a second live login per session).
+s_e2e_live_nats() {
+  need_account e2e-live-nats || return
+  local args=(--account --transport "nats-ws,nats-tcp" --symbol "$BROKER_SYMBOL" --live-budget "${LIVE_BUDGET:-60}"
+    --timeout "$E2E_TIMEOUT" --out "$OUT/e2e-live-nats" --state "$ROOT/mt5-state")
+  [ -n "${MT5_SERVERS_DAT:-}" ] && args+=(--servers-dat "$MT5_SERVERS_DAT")
+  echo "-- servers.dat: ${MT5_SERVERS_DAT:-not given}; state dir mt5-state/ $(servers_state_status "$ROOT/mt5-state")"
+  scripts/e2e.sh "${args[@]}"
+}
+
+ALL=(env check shell fuzz image probe-net probe-api e2e e2e-goldrec e2e-live e2e-live-nats)
 EXPLICIT=0; [ $# -gt 0 ] && EXPLICIT=1 # steps named on the command line never skip for missing credentials
 STEPS=("$@")
 [ ${#STEPS[@]} -gt 0 ] || STEPS=("${ALL[@]}")
@@ -241,6 +282,7 @@ for s in "${STEPS[@]}"; do
     e2e) step e2e s_e2e ;;
     e2e-goldrec) step e2e-goldrec s_e2e_goldrec ;;
     e2e-live) step e2e-live s_e2e_live ;;
+    e2e-live-nats) step e2e-live-nats s_e2e_live_nats ;;
     *) echo "unknown step '$s' (have: ${ALL[*]})"; RESULT[$s]="FAIL (unknown step)"; ORDER+=("$s") ;;
   esac
 done

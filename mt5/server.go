@@ -36,7 +36,8 @@ type Config struct {
 	// RequestTimeout is applied to calls whose context has no deadline. Default 30s.
 	RequestTimeout time.Duration
 	// PingInterval is the heartbeat period; a missed heartbeat closes the
-	// Terminal. Default 15s; negative disables.
+	// Terminal with an error that matches ErrClosed (errors.Is) and also
+	// wraps the ping's own error. Default 15s; negative disables.
 	PingInterval time.Duration
 	// MaxFrame is the largest accepted frame in bytes. Default protocol.DefaultMaxFrame.
 	MaxFrame int
@@ -215,7 +216,8 @@ func (s *Server) handshake(c net.Conn) (*Terminal, error) {
 
 // Terminal is one connected MT5 terminal. All methods are safe for concurrent use.
 type Terminal struct {
-	conn      net.Conn
+	conn      net.Conn // nil when the Terminal runs over a Link
+	link      Link     // nil on the direct TCP path
 	hello     protocol.Hello
 	cfg       Config
 	writeGate chan struct{} // serializes frames while allowing callers to cancel waiting
@@ -230,6 +232,14 @@ type Terminal struct {
 
 	done      chan struct{}
 	closeOnce sync.Once
+
+	// Link path only (see link.go): evMu orders event delivery against
+	// closing the Ticks channel; linkDone is cancelled when the Terminal
+	// closes, to abort in-flight round trips.
+	evMu       sync.Mutex
+	evClosed   bool
+	linkDone   context.Context
+	linkCancel context.CancelFunc
 }
 
 func newTerminal(c net.Conn, h protocol.Hello, cfg Config) *Terminal {
@@ -252,8 +262,14 @@ func newTerminal(c net.Conn, h protocol.Hello, cfg Config) *Terminal {
 // Hello returns what the EA announced at connect time (token removed).
 func (t *Terminal) Hello() protocol.Hello { return t.hello }
 
-// RemoteAddr returns the EA's address.
-func (t *Terminal) RemoteAddr() net.Addr { return t.conn.RemoteAddr() }
+// RemoteAddr returns the EA's address. For a Terminal built with NewLinkTerminal
+// it is the Link's RemoteAddr.
+func (t *Terminal) RemoteAddr() net.Addr {
+	if t.link != nil {
+		return t.link.RemoteAddr()
+	}
+	return t.conn.RemoteAddr()
+}
 
 // Ticks delivers tick events for symbols subscribed with SubscribeTicks.
 // The channel is closed when the Terminal closes.
@@ -289,7 +305,16 @@ func (t *Terminal) fail(err error) {
 		pending := t.pending
 		t.pending = nil
 		t.mu.Unlock()
-		t.conn.Close()
+		if t.link != nil {
+			t.linkCancel()
+			_ = t.link.Close()
+			t.evMu.Lock()
+			t.evClosed = true
+			close(t.ticks)
+			t.evMu.Unlock()
+		} else {
+			t.conn.Close()
+		}
 		for _, ch := range pending {
 			close(ch)
 		}
@@ -366,7 +391,7 @@ func (t *Terminal) pingLoop() {
 			err := t.Call(ctx, "ping", nil, nil)
 			cancel()
 			if err != nil && !errors.Is(err, ErrClosed) {
-				t.fail(fmt.Errorf("mt5: heartbeat failed: %w", err))
+				t.fail(fmt.Errorf("mt5: heartbeat failed: %w: %w", ErrClosed, err))
 				return
 			}
 		}
@@ -391,6 +416,9 @@ func (t *Terminal) Call(ctx context.Context, method string, params map[string]an
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, t.cfg.RequestTimeout)
 		defer cancel()
+	}
+	if t.link != nil {
+		return t.callLink(ctx, method, params, out)
 	}
 	ch := make(chan *protocol.Envelope, 1)
 	t.mu.Lock()
@@ -460,21 +488,26 @@ func (t *Terminal) Call(ctx context.Context, method string, params map[string]an
 		if !ok {
 			return t.Err()
 		}
-		if !env.OK {
-			if env.Error == nil {
-				return &protocol.Error{Code: protocol.ErrCodeFail, Message: "request failed without error detail"}
-			}
-			return env.Error
-		}
-		if out == nil {
-			return nil
-		}
-		if err := json.Unmarshal(env.Result, out); err != nil {
-			return fmt.Errorf("mt5: decode %s result: %w", method, err)
-		}
-		return nil
+		return decodeResult(method, env, out)
 	case <-ctx.Done():
 		unregister()
 		return fmt.Errorf("mt5: %s: %w", method, ctx.Err())
 	}
+}
+
+// decodeResult turns a response into Call's return value.
+func decodeResult(method string, env *protocol.Envelope, out any) error {
+	if !env.OK {
+		if env.Error == nil {
+			return &protocol.Error{Code: protocol.ErrCodeFail, Message: "request failed without error detail"}
+		}
+		return env.Error
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(env.Result, out); err != nil {
+		return fmt.Errorf("mt5: decode %s result: %w", method, err)
+	}
+	return nil
 }

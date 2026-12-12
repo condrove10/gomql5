@@ -7,9 +7,11 @@ Lines, so the data can be inspected later. It is not a trading bot: it contains
 no order calls and produces no signals.
 
 Status: the repository records a subsequent FTMO-Demo broker-price test on
-2026-11-05. Authenticated Myfxbook positioning and 15-second sentiment capture
-remain unverified. Broker price connectivity does not verify a sentiment feed.
-See §5 and `docs/ROADMAP.md` for the reported evidence.
+2026-11-05, and an authenticated Myfxbook probe on 2026-12-11 (`make probe-api`
+PASS: login and one XAUUSD outlook request ok, observation clean, quality none,
+`budget_used` 2; §4). 15-second sentiment capture remains unverified. Broker
+price connectivity does not verify a sentiment feed. See §5 and
+`docs/ROADMAP.md` for the reported evidence.
 
 ## 1. Run it
 
@@ -21,13 +23,13 @@ Paid API pilot (60 s, 1,440 outlook requests a day plus logins, under the
 documented 2,880 allowance):
 
 ```bash
-MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… GOBRIDGE_TOKEN=… bin/goldrec -source api -entitlement paid -interval 60s -budget 2880 -listen :7788 -out goldrec-data
+MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… NATS_GO_PASS=… bin/goldrec -source api -entitlement paid -interval 60s -budget 2880 -nats-url nats://127.0.0.1:4222 -out goldrec-data
 ```
 
 Free pilot (100 requests a day per the docs, so about 15 min):
 
 ```bash
-MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… bin/goldrec -source api -entitlement free -interval 15m -budget 100 -listen "" -out goldrec-data
+MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… bin/goldrec -source api -entitlement free -interval 15m -budget 100 -nats-url "" -out goldrec-data
 ```
 
 One authenticated probe (login plus one outlook, then exit):
@@ -47,15 +49,33 @@ count as `quarantined=`.
 No vendor access: synthetic fixtures, labelled `source_mode:"replay"`:
 
 ```bash
-GOBRIDGE_TOKEN=… bin/goldrec -source replay -interval 15s
+NATS_GO_PASS=… bin/goldrec -source replay -interval 15s
 ```
 
-The broker side is the usual container (`docker compose up`, or
-`docker run … gomql5/mt5:local`) with `MT5_LOGIN`/`MT5_PASSWORD`/`MT5_SERVER`
-set and `GOBRIDGE_PORT` pointing at goldrec. Use `-broker-symbol` for brokers
-that call gold `GOLD`, `XAUUSD.r` and so on. If the symbol is missing, goldrec
-logs the `*XAU*,*GOLD*` candidates and records a `broker_symbol_unavailable`
-event.
+The EA reaches goldrec over NATS by default: both connect to `-nats-url`, and
+the EA's hello reaches goldrec through `mt5/natsbridge` (docs/protocol.md,
+"NATS transport"). The broker side is the usual container (`docker compose
+up`, or `docker run … gomql5/mt5:local`) with `MT5_LOGIN`/`MT5_PASSWORD`/
+`MT5_SERVER` set and `GOBRIDGE_TRANSPORT=nats` plus the `NATS_*` settings of
+`docker/mt5/entrypoint.sh`. Run one controlling Go process per NATS server:
+goldrec subscribes to ticks after each `Accept`, and another Go process that
+starts (`natsbridge.NewServer` sends `discover`) clears those subscriptions
+on every node without telling goldrec. goldrec then re-subscribes only
+through its quiet resync, and only while the terminal reaches its trade
+server.
+
+Direct stays supported as an explicit opt-in: the EA dials goldrec, which
+listens on `-listen` and needs `GOBRIDGE_TOKEN`; the container then runs with
+`GOBRIDGE_TRANSPORT=direct` and `GOBRIDGE_HOST`/`GOBRIDGE_PORT` pointing at
+goldrec:
+
+```bash
+GOBRIDGE_TOKEN=… bin/goldrec -transport direct -listen :7788 -source replay -interval 15s
+```
+
+Use `-broker-symbol` for brokers that call gold `GOLD`, `XAUUSD.r` and so on.
+If the symbol is missing, goldrec logs the `*XAU*,*GOLD*` candidates and
+records a `broker_symbol_unavailable` event.
 
 Stop it with SIGINT or SIGTERM. It flushes on the way out. Run it under a
 supervisor (systemd `Restart=always`, or compose `restart: unless-stopped`).
@@ -69,13 +89,16 @@ per process.
 | `-budget` | `100` | vendor requests per rolling 24 h. Every login, outlook and failed request counts. |
 | `-ledger` | `<out>/ledger.log` | persistent request ledger |
 | `-entitlement` | `unknown` | written on every record as declared, never inferred |
-| `-listen` | `:7788` | EA address. Empty disables prices. |
+| `-transport` | `nats` | `nats` (default: EA and goldrec both connect to `-nats-url`) or `direct` (opt-in: the EA dials `-listen`) |
+| `-nats-url` | `nats://127.0.0.1:4222` | NATS server for `-transport nats`. Empty disables prices. Reconnects forever (1 s apart); the first connect must succeed. |
+| `-listen` | `:7788` | `-transport direct` only: the address the EA dials. Empty disables prices. Setting it with `-transport nats` is a usage error (exit 1). |
 | `-broker-symbol` | `XAUUSD` | broker gold symbol |
 | `-provider-symbol` | `XAUUSD` | symbol name in the Myfxbook response |
 | `-out` | `goldrec-data` | data directory |
 | `-once`, `-duration` | | probe, or a bounded run |
 | `MYFXBOOK_EMAIL`, `MYFXBOOK_PASSWORD` | | vendor login. Never logged or archived. |
-| `GOBRIDGE_TOKEN` | | EA shared token |
+| `NATS_GO_USER`, `NATS_GO_PASS` | `go`, empty | NATS login for `-transport nats` (the connection is named `goldrec`). Never logged. |
+| `GOBRIDGE_TOKEN` | | EA shared token, `-transport direct` only (required there) |
 
 ### Judge a live run: `-check-live`
 
@@ -249,10 +272,11 @@ zcat goldrec-data/$(jq -r .raw_ref goldrec-data/sentiment.jsonl | tail -1) | jq 
   price feed is `XAUUSD` only when the broker symbol looks like gold. A
   non-gold feed keeps its own name.
 
-## 4. How it was verified (2026-11-04)
+## 4. How it was verified (2026-11-04, 2026-12-11)
 
 | check | result |
 |---|---|
+| Authenticated Myfxbook probe (2026-12-11, `make probe-api`, `session-out/20261211T204225Z`) | **PASS**: `goldrec -source api -once` logged in and fetched one outlook; `attempts` `ok:2`, one XAUUSD observation with `quarantined=0` and quality `[]`, `budget_used=2`. The 15 s sentiment source was not run. |
 | `go vet ./... && go test -race -count=1 ./...` | all packages `ok` |
 | Adapter tests (`apps/goldrec/myfxbook`) | parsing, quirks (numeric strings, null, NaN/Inf/hex strings, negatives, non-integers, unknown fields, zero denominators, total mismatch), vendor statuses incl. a Cloudflare 403, re-login once then throttle, budget enforcement + restart + torn ledger line + damaged completed ledger lines (merged, corrupt, zeroed; charged, archived, rewritten once) + window expiry, runtime ledger write failures (a real torn append via `RLIMIT_FSIZE` on Linux: `ledger_error`, nothing sent, no append before repair, in-process repair, no re-login wait), secret redaction, no-credentials sends nothing, the captured real error bodies |
 | Recorder tests (`apps/goldrec/record`) | replay labelling, repeats kept, quarantine, `raw_ref` resolves to the exact body, failed attempt gives no observation, FakeEA prices + reconnect re-subscribe, wrong broker symbol with candidates, store failure stops the run, shutdown while idle, instrument labels, `ledger_error`/`ledger_recovered` events and `status.ledger_error`, escalation after 3 polls or 5 min (and goldrec exits 1 under a real persistent ledger fault) |
@@ -269,8 +293,8 @@ path, not live market data.
 | item | status |
 |---|---|
 | 15 s positioning capture | **Unresolved source dependency.** The API allowance (2,880 a day, documented) is below 5,760, and the indicator (the 15 s path) has no verified export. goldrec allows a 15 s interval, but the budget then stops requests when it runs out. |
-| 60 s paid API pilot | Implemented, not run: there are no credentials. |
-| API field names and semantics | Taken from the handoff's record of the docs (the docs page is now Cloudflare-blocked here). Unknown or missing fields are flagged, not guessed. Percentage denominators and the volume units are unverified. |
+| 60 s paid API pilot | Implemented. The authenticated probe ran on 2026-12-11 (§4); the 60 s pilot run itself is not recorded yet. |
+| API field names and semantics | Taken from the handoff's record of the docs (the docs page is now Cloudflare-blocked here). The 2026-12-11 probe parsed one XAUUSD outlook with no quality flags. Unknown or missing fields are flagged, not guessed. Percentage denominators and the volume units are unverified. |
 | Session URL-encoding | Sessions containing `%` are decoded once before reuse (an assumption; check on the first real login). |
 | Quota window | Treated as a rolling 24 h with every request counted (conservative). Fixed-window and burst rules are unverified. |
 | Broker prices | Repository reports an FTMO-Demo live-tick run on 2026-11-05; see the roadmap for its scope. A new XAUUSD live run still requires an available demo account and open market. |
@@ -300,9 +324,9 @@ make session-live
 
 ## 6. What it takes to go live
 
-1. **Myfxbook credentials.** Run `-source api -once`, then read
-   `attempts.jsonl` and the raw body. Confirm the field names and the session
-   format, and record what you find here.
+1. **Myfxbook credentials.** Done on 2026-12-11 (§4): `-source api -once`
+   logged in and recorded one clean XAUUSD observation. Still open: the 60 s
+   pilot run and the 15 s source (§5).
 2. **A broker account.** Even a demo account works, at a broker whose gold
    symbol you choose. Put `MT5_LOGIN`, `MT5_PASSWORD` and `MT5_SERVER` in
    `.env`. The login is config-only (no UI automation), so the terminal must
