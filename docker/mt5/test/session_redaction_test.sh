@@ -43,6 +43,11 @@ for d in session-out/*; do
         print "$part\n";
       }' | tee -a "$d/proxy-evidence.txt"
   done
+  # NATS passwords, as the environment carries them: the fixed names and a
+  # per-node EA password (NATS_EA_PASS_<node>) must not reach output or bundle.
+  for v in NATS_GO_PASS NATS_EA_PASS NATS_EA_PASS_default NATS_EA_PASS_t4node; do
+    printf '%s=%s\n' "$v" "${!v}" | tee -a "$d/nats-evidence.txt"
+  done
   # Build outputs and terminal state that the bundle excludes may contain any
   # byte sequence; they must not block the scan.
   mkdir -p "$d/e2e-goldrec/state"
@@ -72,6 +77,8 @@ env -i PATH="$T/bin:$PATH" HOME="$T/home" SYSTEMROOT="${SYSTEMROOT:-}" \
   http_proxy='http://user%3Ahttp-lower:pass%2Fhttp-lower%3F@proxy.invalid:80' \
   https_proxy='https://user%3Ahttps-lower:pass%2Fhttps-lower%3F@proxy.invalid:443' \
   all_proxy='socks5://user%3Aall-lower:pass%2Fall-lower%3F@proxy.invalid:1080' \
+  NATS_GO_PASS=synthetic-nats-go-pass NATS_EA_PASS=synthetic-nats-ea-pass \
+  NATS_EA_PASS_default=synthetic-nats-ea-default-pass NATS_EA_PASS_t4node=synthetic-nats-ea-t4node-pass \
   bash "$tree/scripts/session.sh" env >"$T/session-output.txt" 2>&1
 rc=$?
 fail=0
@@ -86,6 +93,11 @@ for suffix in http-upper https-upper all-upper http-lower https-lower all-lower;
   done
   if [ "$leaked" = 1 ]; then echo "FAIL proxy credential leaked: $suffix"; fail=1
   else echo "ok   full URL and partial/decoded/escaped userinfo redacted: $suffix"; fi
+done
+# NATS passwords: the output and the bundle carry none of them.
+for value in synthetic-nats-go-pass synthetic-nats-ea-pass synthetic-nats-ea-default-pass synthetic-nats-ea-t4node-pass; do
+  if grep -aFq "$value" "$T/session-output.txt" "$T/bundled.txt"; then echo "FAIL NATS password leaked: $value"; fail=1
+  else echo "ok   NATS password redacted"; fi
 done
 if grep -q 'found and redacted' "$T/session-output.txt" && grep -q 'HTTPS_PROXY=\[REDACTED\]' "$T/bundled.txt"; then
   echo 'ok   artifact scan and streaming filter both exercised'

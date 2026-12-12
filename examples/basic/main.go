@@ -4,12 +4,13 @@
 //
 // By default (-transport nats) it finds the EA through a NATS server
 // (docs/protocol.md, "NATS transport"); the NATS user and password come from
-// NATS_GO_USER and NATS_GO_PASS:
+// NATS_GO_USER (default go, the user docker/nats/nats.conf names) and
+// NATS_GO_PASS:
 //
-//	NATS_GO_USER=go NATS_GO_PASS=secret go run ./examples/basic -nats-url nats://127.0.0.1:4222 -symbol EURUSD
+//	NATS_GO_PASS=secret go run ./examples/basic -nats-url nats://127.0.0.1:4222 -symbol EURUSD
 //
-// -transport direct is the opt-in alternative: the EA dials -listen and
-// presents GOBRIDGE_TOKEN:
+// -transport direct is the opt-in alternative: the EA dials -listen (not set
+// with nats: a usage error) and presents GOBRIDGE_TOKEN:
 //
 //	GOBRIDGE_TOKEN=secret go run ./examples/basic -transport direct -listen :7788 -symbol EURUSD
 package main
@@ -45,14 +46,21 @@ type options struct {
 
 func parseFlags(fs *flag.FlagSet, args []string) (options, error) {
 	var o options
-	fs.StringVar(&o.listen, "listen", ":7788", "address the EA connects to (-transport direct)")
+	fs.StringVar(&o.listen, "listen", ":7788", "with -transport direct only: address the GoBridge EA dials; setting it with -transport nats is a usage error")
 	fs.StringVar(&o.symbol, "symbol", "EURUSD", "symbol to query")
 	fs.BoolVar(&o.trade, "trade", false, "open and close a min-volume position (DEMO only)")
 	fs.IntVar(&o.ticks, "ticks", 10, "ticks to stream before exiting (0 = until Ctrl-C)")
 	fs.StringVar(&o.transport, "transport", "nats", "how the EA reaches Go: nats (both meet on -nats-url) or direct (EA dials -listen)")
-	fs.StringVar(&o.natsURL, "nats-url", nats.DefaultURL, "NATS server for -transport nats (user/pass from NATS_GO_USER/NATS_GO_PASS)")
-	err := fs.Parse(args)
-	return o, err
+	fs.StringVar(&o.natsURL, "nats-url", nats.DefaultURL, "NATS server for -transport nats (user NATS_GO_USER, default go; password NATS_GO_PASS)")
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	listenSet := false
+	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
+	if o.transport == "nats" && listenSet {
+		return o, fmt.Errorf("-listen is for -transport direct; with -transport nats the EA reaches the example through -nats-url")
+	}
+	return o, nil
 }
 
 // open starts the Go side of the transport o names; closeFn releases what
@@ -60,11 +68,11 @@ func parseFlags(fs *flag.FlagSet, args []string) (options, error) {
 func open(o options) (srv acceptor, closeFn func(), err error) {
 	switch o.transport {
 	case "nats":
-		var opts []nats.Option
-		if u := os.Getenv("NATS_GO_USER"); u != "" {
-			opts = append(opts, nats.UserInfo(u, os.Getenv("NATS_GO_PASS")))
+		user := os.Getenv("NATS_GO_USER")
+		if user == "" {
+			user = "go"
 		}
-		nc, err := nats.Connect(o.natsURL, opts...)
+		nc, err := nats.Connect(o.natsURL, nats.UserInfo(user, os.Getenv("NATS_GO_PASS")))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -90,7 +98,8 @@ func open(o options) (srv acceptor, closeFn func(), err error) {
 func main() {
 	o, err := parseFlags(flag.CommandLine, os.Args[1:])
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, "basic:", err)
+		os.Exit(2)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

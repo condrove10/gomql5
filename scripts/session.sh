@@ -83,7 +83,11 @@ LOG="$OUT/session.log"
 # Proxy URLs can embed credentials. The shared redactor also protects their
 # username/password components when a tool prints only decoded/escaped userinfo.
 SECRET_VARS=(MT5_PASSWORD MYFXBOOK_PASSWORD MYFXBOOK_EMAIL GOBRIDGE_TOKEN VNC_PASSWORD
+  NATS_GO_PASS NATS_EA_PASS
   HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy)
+# One NATS password per node (docker/nats/users.conf: NATS_EA_PASS_<node>),
+# from $E2E_ENV or the environment: every such name present after sourcing.
+while IFS= read -r v; do SECRET_VARS+=("$v"); done < <(compgen -v | grep -E '^NATS_EA_PASS_')
 redact() {
   perl "$ROOT/scripts/session-redact.pl"
 }

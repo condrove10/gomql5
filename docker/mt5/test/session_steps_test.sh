@@ -60,7 +60,7 @@ e2e=$(call '^e2e\.sh .*--out [^ ]*/e2e$')
 gold=$(call '^goldrec-e2e\.sh .*--out [^ ]*/e2e-goldrec$')
 live=$(call '^goldrec-e2e\.sh .*--out [^ ]*/e2e-live ')
 lnats=$(call '^e2e\.sh .*--out [^ ]*/e2e-live-nats ')
-if [[ " $e2e " == *" --transport nats-ws,direct "* ]]; then ok "e2e: nats-ws (default), then direct"; else bad "e2e: nats-ws then direct" "${e2e:-not run}"; fi
+if [[ " $e2e " == *" --transport nats-ws,direct "* ]]; then ok "e2e: session passes --transport nats-ws,direct explicitly (e2e.sh's own default: e2e_transport_test.sh)"; else bad "e2e: explicit --transport nats-ws,direct" "${e2e:-not run}"; fi
 if [[ " $gold " == *" --transport nats-ws,direct "* && " $gold " == *" --broker-symbol EURUSD "* ]]; then ok "e2e-goldrec: nats-ws, then direct"
 else bad "e2e-goldrec: nats-ws then direct" "${gold:-not run}"; fi
 if [[ " $live " == *" --require-live "* && " $live " == *" --transport nats-ws,direct "* ]]; then ok "e2e-live: the recorder live over nats-ws, then direct"

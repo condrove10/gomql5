@@ -47,7 +47,7 @@
 // Each passed check prints "<check>: ok ...", then "probe: ok" (exit 0). A
 // failure prints "probe: FAIL <check>: <reason>" (exit 1).
 //
-//	NATS_GO_USER=go NATS_GO_PASS=p e2eprobe -nats-url nats://127.0.0.1:4222 \
+//	NATS_GO_PASS=p e2eprobe -nats-url nats://127.0.0.1:4222 \
 //	    -checks large,reconnect -disrupt 'docker restart -t 10 my-nats'
 //	e2eprobe -checks node,clients,restart \
 //	    -set-login 'docker exec -i my-mt5 sh -c "cat >/path/login.txt"'
@@ -79,9 +79,9 @@ func main() {
 func realMain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("e2eprobe", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	listen := fs.String("listen", ":7788", "address the EA connects to (-transport direct)")
+	listen := fs.String("listen", ":7788", "with -transport direct only: address the GoBridge EA dials; setting it with -transport nats is a usage error")
 	transport := fs.String("transport", "nats", "nats (the default) or direct")
-	natsURL := fs.String("nats-url", nats.DefaultURL, "NATS server (-transport nats; user/pass from NATS_GO_USER/NATS_GO_PASS)")
+	natsURL := fs.String("nats-url", nats.DefaultURL, "NATS server (-transport nats; user NATS_GO_USER, default go; password NATS_GO_PASS)")
 	checks := fs.String("checks", "", "comma list: large, clients, restart, node, reconnect (empty: first tick only)")
 	disrupt := fs.String("disrupt", "", "shell command that drops the EA's NATS connection (reconnect)")
 	setLogin := fs.String("set-login", "", "shell command that makes the EA see the login written to its stdin (node)")
@@ -136,6 +136,11 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	}
 	if cfg.LargeRefused && !cfg.Large {
 		return usage("-large-refused needs -checks large")
+	}
+	listenSet := false
+	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
+	if *transport == "nats" && listenSet {
+		return usage("-listen is for -transport direct; with -transport nats the EA reaches the probe through -nats-url")
 	}
 	if cfg.Reconnect && (*transport != "nats" || *disrupt == "") {
 		return usage("-checks reconnect needs -transport nats and -disrupt")
@@ -225,10 +230,12 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	case "nats":
 		// The reconnect check restarts the server under this connection:
 		// keep trying for as long as the check waits.
-		opts := []nats.Option{nats.MaxReconnects(-1), nats.ReconnectWait(500 * time.Millisecond)}
-		if u := os.Getenv("NATS_GO_USER"); u != "" {
-			opts = append(opts, nats.UserInfo(u, os.Getenv("NATS_GO_PASS")))
+		user := os.Getenv("NATS_GO_USER")
+		if user == "" {
+			user = "go"
 		}
+		opts := []nats.Option{nats.MaxReconnects(-1), nats.ReconnectWait(500 * time.Millisecond),
+			nats.UserInfo(user, os.Getenv("NATS_GO_PASS"))}
 		// clients and restart: another application on the same server.
 		p.cfg.Dial = func() (*nats.Conn, error) { return nats.Connect(*natsURL, opts...) }
 		nc, err := nats.Connect(*natsURL, opts...)
