@@ -121,7 +121,7 @@ flowchart LR
 | SUBJ_HELLO | macro | mql5/Experts/GoBridge/GoBridge.mq5 | `#define SUBJ_HELLO` | Hello subject prefix on the EA side |
 | SendFrame | function | mql5/Experts/GoBridge/GoBridge.mq5 | `bool SendFrame(const string json)` | EA writes the length prefix and body (direct) |
 | Pump | function | mql5/Experts/GoBridge/GoBridge.mq5 | `bool Pump()` | EA splits the receive buffer into frames (direct) |
-| NATS transport section | doc heading | docs/protocol.md | `Instead of dialling Go, the EA can connect to a NATS server` | The authoritative NATS rules: auth, node, payload, lifecycle |
+| NATS transport section | doc heading | docs/protocol.md | `Instead of dialling Go, the EA connects to a NATS server` | The authoritative NATS rules: auth, node, payload, lifecycle |
 
 ## Contract
 
