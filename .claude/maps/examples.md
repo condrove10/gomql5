@@ -18,7 +18,7 @@ flowchart LR
   O -->|direct| D["mt5.Listen with GOBRIDGE_TOKEN"]
   N --> T["*mt5.Terminal via Accept"]
   D --> T
-  T --> API["Terminal methods: SymbolsGet, SubscribeTicks, SymbolInfoTick, Ping"]
+  T --> API["Terminal methods: SymbolsGet, SubscribeTicks, UnsubscribeTicks, SymbolInfo, Ping"]
   T --> K["Terminal.Ticks channel"]
   C["conn.Capabilities"] --> S["stats and tui: allowed and blocked actions"]
   A["terminal flags"] --> C
@@ -27,7 +27,7 @@ flowchart LR
 ```mermaid
 flowchart LR
   subgraph read only
-    SY["symbols: SymbolsGet + SymbolInfoTick"]
+    SY["symbols: SymbolsGet, then SubscribeTicks + Ticks as the quote probe"]
     ST["stats: TerminalInfo, AccountInfo, Ping, SymbolsTotal"]
   end
   subgraph stream
@@ -52,14 +52,14 @@ flowchart LR
 | Options.Validate | method | examples/internal/conn/conn.go | `func (o *Options) Validate(fs *flag.FlagSet) error` | Refuses `-listen` together with `-transport nats` |
 | Options.Open | method | examples/internal/conn/conn.go | `func (o *Options) Open(ctx context.Context) (term *mt5.Terminal, closeAll func(), err error)` | Starts NATS or direct, waits for the EA, returns the terminal and one close function |
 | Capabilities | function | examples/internal/conn/conn.go | `func Capabilities(ti mt5.TerminalInfo, ai mt5.AccountInfo) []Capability` | The allowed and blocked actions, with the flags that decide each |
-| symbols group flag | flag | examples/symbols/main.go | `flag.String("group", "*"` | One symbol line: name, quote, age, fresh flag |
+| symbols probe | flag | examples/symbols/main.go | `flag.Duration("probe", 3*time.Second` | How long the -fresh subscription probe waits for ticks |
 | sub recv time | statement | examples/sub/main.go | `l.RecvMs = tk.ReceivedAt.UnixMilli()` | One tick as JSON: symbol, time_msc, bid, ask, recv_ms |
 | unsub window flag | flag | examples/unsub/main.go | `flag.Duration("window", 3*time.Second` | How long the command watches for a tick after the unsubscribe |
 | stats JSON indent | statement | examples/stats/main.go | `enc.SetIndent("", "  ")` | The whole `-json` output: hello, terminal, account, counts, capabilities |
 | TradeMode | function | examples/internal/conn/conn.go | `func TradeMode(mode int) string` | Names ACCOUNT_TRADE_MODE (demo, contest, real); stats and tui share it |
 | tui model | struct | examples/tui/main.go | `type model struct {` | Screen state: board, subscriptions, tick tail, stats |
 | tui waitTick | method | examples/tui/main.go | `func (m *model) waitTick() tea.Cmd` | Turns one tick from `Terminal.Ticks` into a message and re-arms |
-| tui refreshBoard | method | examples/tui/main.go | `func (m *model) refreshBoard() tea.Cmd` | Reads `SymbolInfoTick` for the board in a command, never in `Update` |
+| tui refreshBoard | method | examples/tui/main.go | `func (m *model) refreshBoard() tea.Cmd` | Reads `SymbolInfo` for the board in a command, never in `Update` |
 | tui setSub | method | examples/tui/main.go | `func (m *model) setSub(name string, on bool) tea.Cmd` | Subscribe or unsubscribe one symbol in the background |
 | tui View | method | examples/tui/main.go | `func (m *model) View() tea.View` | Draws hello, account, capabilities, board and tick tail |
 
