@@ -102,7 +102,9 @@ Verified on the slim image: `scripts/e2e.sh` PASS, `scripts/goldrec-e2e.sh
 `docker-compose.yml` runs a `nats` service and points `mt5` and `app` at it
 (README, "NATS transport"; protocol in `docs/protocol.md`, "NATS transport").
 NATS is the default transport of the image (`GOBRIDGE_TRANSPORT`), the EA
-(`InpTransport`), `examples/basic` and `tools/e2eprobe` (`-transport`).
+(`InpTransport`), `examples/basic`, `tools/e2eprobe` and `apps/goldrec`
+(`-transport`). A setup written for the direct default needs changes: see
+[README, "Migrating from the direct default"](../README.md#migrating-from-the-direct-default).
 
 * **Image and config.** `nats:2.15.3`, pinned. `docker/nats/nats.conf` and
   `docker/nats/users.conf` are mounted read-only at `/etc/nats/`. The config

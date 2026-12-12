@@ -247,6 +247,33 @@ the app from the same commit. Then use the current `docker/nats` files and set
 `NATS_EA_PASS` and `NATS_GO_PASS`. Direct mode needs no change, but an oversized
 direct response now gets an error reply instead of no reply.
 
+### Migrating from the direct default
+
+NATS is now the default everywhere. A setup written for the direct link needs
+one of these changes:
+
+* **`docker run gomql5/mt5:local`** without `GOBRIDGE_TRANSPORT` is NATS. The
+  entrypoint stops at start-up unless `NATS_EA_PASS` is set. For the direct
+  link, pass `-e GOBRIDGE_TRANSPORT=direct -e GOBRIDGE_TOKEN=…` (the command
+  in "Your own Go app" above).
+* **`docker compose up`** (`docker-compose.yml`) needs `NATS_EA_PASS` and
+  `NATS_GO_PASS` in `.env`. Without them Compose stops with `required variable
+  NATS_EA_PASS is missing a value`. For the direct link, keep `GOBRIDGE_TOKEN`
+  in `.env` and run `docker compose -f docker-compose.direct.yml up --build`.
+  That file needs no NATS variable.
+* **`docker-compose.nats.yml` is gone.** `docker-compose.yml` is the NATS setup
+  itself, so `-f docker-compose.yml -f docker-compose.nats.yml` becomes plain
+  `docker compose up`.
+* **`GOBRIDGE_TOKEN` is not read by the NATS setup.** It is only needed for the
+  direct link.
+* **`examples/basic`, `tools/e2eprobe` and `goldrec` default to `-transport
+  nats`.** For the old link, pass `-transport direct` and the address the EA
+  dials (`-listen`, default `:7788`), with `GOBRIDGE_TOKEN` set.
+* **`scripts/e2e.sh` and `scripts/goldrec-e2e.sh` default to `nats-ws`.** Pass
+  `--transport direct` for the direct link.
+* **An EA built before the node-scoped subjects does not work** with the
+  current server or Go side. See "Migration: older NATS EAs do not work" above.
+
 ## Using the package
 
 ```bash
@@ -478,16 +505,24 @@ make build
 ```
 
 No vendor access needed (labelled synthetic replay plus broker ticks from an
-EA on :7788):
+EA over NATS at `nats://127.0.0.1:4222`, the default transport):
 
 ```bash
-GOBRIDGE_TOKEN=dev bin/goldrec -source replay -interval 15s
+NATS_GO_PASS=… bin/goldrec -source replay -interval 15s
 ```
 
 Paid API pilot, 60 s:
 
 ```bash
-MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… GOBRIDGE_TOKEN=… bin/goldrec -source api -entitlement paid -interval 60s -budget 2880 -broker-symbol XAUUSD
+MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… NATS_GO_PASS=… bin/goldrec -source api -entitlement paid -interval 60s -budget 2880 -broker-symbol XAUUSD
+```
+
+Direct link, opt-in: the EA dials goldrec on `:7788` and presents
+`GOBRIDGE_TOKEN`. The container must run with `GOBRIDGE_TRANSPORT=direct`
+(see [docs/goldrec.md](docs/goldrec.md) §1):
+
+```bash
+GOBRIDGE_TOKEN=… bin/goldrec -transport direct -listen :7788 -source replay -interval 15s
 ```
 
 One authenticated probe (login and one outlook request, then exit):

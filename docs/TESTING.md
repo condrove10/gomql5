@@ -179,8 +179,9 @@ for the first tick.
 scripts/e2e.sh --compose
 ```
 
-This runs the same check through `docker-compose.yml`, with the EA reaching the
-app by service name.
+This runs the same check through `docker-compose.yml` (the NATS setup, the
+default transport `nats-ws`), with the EA reaching the `nats` service by name.
+`--transport direct --compose` runs `docker-compose.direct.yml` instead.
 
 ```bash
 scripts/e2e.sh --keep
@@ -195,8 +196,8 @@ scripts/e2e.sh --transport direct,nats-ws,nats-tcp
 This runs the check once per transport, one after the other
 (`docs/protocol.md`, "NATS transport"):
 
-* `direct`: the EA dials the Go app (the default).
-* `nats-ws`: a `nats:2.15.3` server with `docker/nats/nats.conf` sits
+* `direct`: the EA dials the Go app (opt-in: `--transport direct`).
+* `nats-ws` (the default when `--transport` is not given): a `nats:2.15.3` server with `docker/nats/nats.conf` sits
   between them. The Go example runs with `-transport nats`, and the EA must
   connect over WebSocket.
 * `nats-tcp`: the same, but the EA's WebSocket port is 8081, which is closed
@@ -210,6 +211,22 @@ published on `127.0.0.1`. With `--compose` a `nats-*` run uses
 direct runs set `GOBRIDGE_TRANSPORT=direct` and `-transport direct`: the
 image, `examples/basic` and `tools/e2eprobe` default to NATS. The NATS
 passwords are random for every run.
+
+`scripts/goldrec-e2e.sh` takes the same `--transport` list, with the same
+default (`nats-ws`). Each transport gets its own `--out` subdirectory, and a
+failure stops the list. The direct link needs `--transport direct`:
+
+```bash
+scripts/goldrec-e2e.sh --transport nats-ws,direct --broker-symbol EURUSD --min-ticks 1 --restart
+```
+
+`make session` passes its own list, `SESSION_TRANSPORTS` in
+`scripts/session.sh` (`nats-ws,direct`), to `e2e`, `e2e-goldrec` and
+`e2e-live`. The account step `e2e-live-nats` runs
+`scripts/e2e.sh --account --transport nats-ws,nats-tcp` with its own list.
+The script assigns `SESSION_TRANSPORTS` itself and does not read it from the
+environment, so changing the list means editing `scripts/session.sh`; the
+three steps change together.
 The server has one user per node (`docker/nats/users.conf`: node
 `default`); `--check node` writes a users file for the nodes it moves the
 EA through (`tools/natsusers`), all with the run's EA password.
