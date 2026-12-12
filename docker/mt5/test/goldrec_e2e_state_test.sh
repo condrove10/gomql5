@@ -21,6 +21,7 @@ LOGIN=LOGIN-VALUE-88 PW=PASSWORD-VALUE-88 SRV=SERVERNAME-VALUE-88
 
 mkdir -p "$T/bin" "$tree/scripts" "$tree/docker/mt5" "$tree/mql5/Experts/GoBridge"
 cp "$script" "$tree/scripts/goldrec-e2e.sh"
+mkdir -p "$tree/scripts/lib" && cp "$root/scripts/lib/live.sh" "$tree/scripts/lib/live.sh" # the script sources it
 echo 'ea source' >"$tree/mql5/Experts/GoBridge/GoBridge.mq5"
 echo 'lib' >"$tree/docker/mt5/lib.sh"
 echo 'entrypoint' >"$tree/docker/mt5/entrypoint.sh"

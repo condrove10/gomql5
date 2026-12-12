@@ -73,6 +73,24 @@ type config struct {
 	NodeLogins   []string      // set in turn; each must change the node id
 	NodeWait     time.Duration // per login: bye, then the new node's Terminal
 	ByeClose     time.Duration // the old Terminal must close this soon after its bye
+
+	// Live (scripts/e2e.sh --account, live.go): the terminal has a broker
+	// account. ExpectLogin (> 0) and ExpectServer are what account_info and
+	// the hello must say; ExpectNode, when set (NATS), the node the EA must
+	// end on. Everything must hold, and LiveFresh fresh ticks have arrived,
+	// within LiveBudget of Start (goldrec's live classifier, MaxLag its L7).
+	// What it records goes to LiveDir in goldrec's file format. The login is
+	// masked in all output.
+	Live         bool
+	ExpectLogin  int64
+	ExpectServer string
+	ExpectNode   string
+	Start        time.Time
+	LiveBudget   time.Duration
+	LiveFresh    int
+	LivePoll     time.Duration
+	MaxLag       time.Duration
+	LiveDir      string
 }
 
 // probe runs the checks against one EA. nc is the Go side's NATS connection
@@ -85,6 +103,8 @@ type probe struct {
 	nc     *nats.Conn
 	bridge natsbridge.Config
 	out    io.Writer
+
+	firstTick mt5.Tick // the tick tickAfterSubscribe saw last
 }
 
 // checkError names the check that failed.
@@ -101,7 +121,7 @@ func failf(check, format string, a ...any) error {
 }
 
 func (p *probe) printf(format string, a ...any) {
-	fmt.Fprintf(p.out, format+"\n", a...)
+	fmt.Fprintln(p.out, p.mask(fmt.Sprintf(format, a...)))
 }
 
 // logf prints a line in examples/basic's log format (date and time first),
@@ -122,23 +142,40 @@ func (p *probe) run(ctx context.Context) error {
 	if p.cfg.Node && (p.nc == nil || p.cfg.SetLogin == nil || len(p.cfg.NodeLogins) == 0) {
 		return errors.New("probe: node needs the nats transport, SetLogin and NodeLogins")
 	}
+	if p.cfg.Live && (p.cfg.ExpectLogin <= 0 || p.cfg.ExpectServer == "" || p.cfg.LiveDir == "" || p.cfg.LiveFresh < 1 || p.cfg.LivePoll <= 0 || p.cfg.MaxLag <= 0 || p.cfg.Node) {
+		return errors.New("probe: live needs ExpectLogin, ExpectServer, LiveDir, LiveFresh, LivePoll and MaxLag, and not node")
+	}
 	defer func() {
 		p.acc.Close()
 		if p.nc != nil {
 			p.nc.Close()
 		}
 	}()
-	actx, cancel := context.WithTimeout(ctx, p.cfg.AcceptWait)
+	wait := p.cfg.AcceptWait
+	if d := time.Until(p.liveDeadline()); p.cfg.Live && d < wait {
+		wait = d // live: the EA's first hello is within the budget too
+	}
+	actx, cancel := context.WithTimeout(ctx, wait)
 	term, err := p.acc.Accept(actx)
 	cancel()
 	if err != nil {
-		return failf("accept", "no EA within %v: %w", p.cfg.AcceptWait, err)
+		return failf("accept", "no EA within %v: %w", wait.Round(time.Millisecond), err)
 	}
 	defer func() { term.Close() }() // the checks below may replace term
 	p.printHello(term.Hello())
+	if p.cfg.Live && p.cfg.ExpectNode != "" {
+		if term, err = p.settleNode(ctx, term); err != nil {
+			return err
+		}
+	}
 
 	if err := p.tickAfterSubscribe(ctx, term, "tick", "tick"); err != nil {
 		return err
+	}
+	if p.cfg.Live {
+		if err := p.live(ctx, term, p.firstTick); err != nil {
+			return err
+		}
 	}
 	if p.cfg.Large {
 		if err := p.large(ctx, term); err != nil {
@@ -189,6 +226,7 @@ func (p *probe) tickAfterSubscribe(ctx context.Context, term *mt5.Terminal, chec
 		if !ok {
 			return failf(check, "terminal closed before the first tick: %v", term.Err())
 		}
+		p.firstTick = tk
 		p.printf("%s %s %s bid=%v ask=%v", prefix, tk.Symbol,
 			mt5.ServerTimeMsc(tk.TimeMsc).Format("15:04:05.000"), tk.Bid, tk.Ask)
 		return nil

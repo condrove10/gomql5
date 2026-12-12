@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests C12: e2e-live named on the command line never skips when MT5_* is
+# Tests C12: e2e-live (and e2e-live-nats) named on the command line never skips when MT5_* is
 # missing. It refuses with rc 10 and writes reason=env_missing to
 # $OUT/e2e-live/result.txt. Both entry points are checked: scripts/session.sh
 # and `make e2e-live`. Runs in a scratch copy of the scripts, with a stub
@@ -21,9 +21,9 @@ typo="$T/typo.env" # does not exist: the step must refuse, not skip
 # unset MT5_* so the developer's shell cannot change the result
 run() { env -u MT5_LOGIN -u MT5_PASSWORD -u MT5_SERVER PATH="$T/bin:$PATH" E2E_ENV="$typo" "$@"; }
 
-check() { # name rc
-  local name=$1 rc=$2 res
-  res=$(ls "$T"/session-out/*/e2e-live/result.txt 2>/dev/null | head -1)
+check() { # name rc [step]
+  local name=$1 rc=$2 step=${3:-e2e-live} res
+  res=$(ls "$T"/session-out/*/"$step"/result.txt 2>/dev/null | head -1)
   if [ "$rc" = 0 ]; then echo "FAIL $name: exit 0 (expected non-zero)"; fail=1; return; fi
   if [ -z "$res" ] || ! grep -qx 'reason=env_missing' "$res" || ! grep -qx 'rc=10' "$res"; then
     echo "FAIL $name: no reason=env_missing rc=10 in result.txt (${res:-missing})"; fail=1; return
@@ -41,6 +41,15 @@ check "session.sh e2e-live" "$rc"
 rm -rf "$T/session-out"
 (cd "$T" && run make e2e-live >"$T/make.out" 2>&1); rc=$?
 check "make e2e-live" "$rc"
+
+# e2e-live-nats (scripts/e2e.sh --account) is never in the default run: always refuses.
+rm -rf "$T/session-out"
+(cd "$T" && run scripts/session.sh e2e-live-nats >"$T/session.out" 2>&1); rc=$?
+check "session.sh e2e-live-nats" "$rc" e2e-live-nats
+
+rm -rf "$T/session-out"
+(cd "$T" && run make e2e-live-nats >"$T/make.out" 2>&1); rc=$?
+check "make e2e-live-nats" "$rc" e2e-live-nats
 
 # guard: without the redactor, session.sh refuses at startup with a clear message
 mkdir -p "$T/noredact/scripts"

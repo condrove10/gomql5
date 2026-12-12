@@ -303,6 +303,99 @@ terminal compiles it at start. Use it to try an EA change or inject a fault
 without rebuilding the image. The compile log is in the evidence
 (`compile.log`).
 
+### With a broker account (`--account`)
+
+```bash
+scripts/e2e.sh --account --transport nats-ws,nats-tcp
+```
+
+```bash
+make e2e-live-nats
+```
+
+The first runs the NATS transports against a terminal that logs in to your
+account. The second runs the same through `scripts/session.sh` (redacted log
+and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
+`--state mt5-state/`). Both honour `E2E_ENV`.
+
+* **Credentials:** `MT5_LOGIN`, `MT5_PASSWORD` (the read-only investor
+  password) and `MT5_SERVER`, plus `MT5_EXPECT_SERVER` and `MT5_SERVERS_DAT`
+  as for `make e2e-live`. Variables already in the environment are used;
+  for the missing ones `E2E_ENV` (default `.env`) is linted with
+  `scripts/envlint.sh` (exit 11 on an unsafe line, key named), then sourced,
+  and the environment keeps what it already set. Missing variables are a
+  usage error (exit 2) that names them, never their values.
+* **Preflight:** the same as `goldrec-e2e.sh --require-live`, from the shared
+  `scripts/lib/live.sh`: the expected server (not `MetaQuotes-*`), the route
+  (`--servers-dat`, or a verified `--state` copy; exit 13 or 14), the image
+  holds the local EA (15), the address in `MT5_SERVER` answers (16), no other
+  host-network terminal on `--port` for `direct` (17).
+* **No secret in any argv:** the terminal gets `-e MT5_LOGIN -e MT5_PASSWORD
+  -e MT5_SERVER` (names only), the probe reads the login from its
+  environment and never gets the password, `tools/natsusers` gets its nodes
+  through `NATS_EA_NODES`, and the nats server its `NATS_EA_PASS_<node>`
+  variables through a names-only `--env-file` (one node is the login).
+* **NATS users:** with no `GOBRIDGE_NODE` the EA's node follows the login, and
+  during the login race it may first announce `default`. The run writes a
+  users file (`tools/natsusers`) with both `default` and the login's node,
+  sharing the one EA password the EA sends (`InpNatsPass`), so the node
+  change does not fail auth. With `GOBRIDGE_NODE` set, that node only.
+* **PASS** per transport needs, within `LIVE_BUDGET` seconds (`--live-budget`,
+  default 60) of the transport's start (`tools/e2eprobe -live`):
+  1. the EA ends on the login's node (or `GOBRIDGE_NODE`); a `default` node
+     must say bye first. Any other node fails;
+  2. the EA's latest hello names `MT5_LOGIN` on the expected server;
+  3. goldrec's live classifier (`record.CheckLive`, the rules L1, L2, L4 to L7
+     above) says ok on what the probe recorded in goldrec's format in
+     `<transport>/live/`: account_info names the login and the server, the
+     trade server is connected, and 3 fresh ticks followed (`-live-fresh 3`,
+     goldrec's `--require-live` floor; the cached quote never counts);
+  4. L3 and the read-only guard, read from the terminal itself as
+     `goldrec-e2e.sh` does (`title_holds`, `title_read_only` in
+     `scripts/lib/live.sh`): the main window title names the expected server
+     and ` Account - `, and says `Read Only`. A title that never holds within
+     `LIVE_BUDGET` fails the transport (exit 1), and so does a title whose
+     first holding read returns after it (the clock is read once the read
+     returns; a read gives up after 10 s and counts as unreadable); the PASS
+     is preceded by
+     `<transport>: window title names <server>, Read Only (…)`. The title is
+     read on every poll and once more after the evidence, just before the
+     PASS: a title that no longer holds then fails the transport (exit 1).
+
+  The line reads `PASS nats-ws (account <login> on <server>): live: ok
+  login=<login> server="…" node=<login> transport=nats-ws …`, and the script
+  checks those fields again. `--check large,reconnect` add their lines.
+  `--check clients` and `restart` need the unchanging quote of a terminal
+  without an account, and `node` sets fake logins: they, and `--compose`,
+  are refused with `--account` (exit 2). `--symbol` picks the symbol
+  (default `EURUSD`; `BTCUSD` when forex is closed). `--live-budget` must be
+  less than `--timeout` (exit 2), and `--account` refuses `bash -x` (exit 2):
+  the trace would print `MT5_PASSWORD`.
+* **Masking:** every line the script and its children print has the login
+  replaced by `<login>`. The evidence files (`container.log`,
+  `terminal.log`, `live/*.jsonl`) hold it, as `e2e-live`'s do.
+* **Rejected login (D3):** each poll reads the journal (`login_failure`).
+  When the broker rejects the login, the run stops at once with exit 23
+  (`reason=auth_rejected`): no other transport starts and nothing is retried
+  with the same credentials. When the terminal fell back to another server
+  and the transport failed, it stops with exit 22 (`reason=fallback_server`).
+  Any other FAIL also stops the run (exit 1): no further transport starts, and
+  the journal is read once more before the evidence is taken, so a rejection
+  that shows only then still gives exit 23.
+* **Read-only guard (rc 31):** live runs use the investor password only. Each
+  poll reads the window title, and so does a last read just before the PASS;
+  whenever a holding title lacks `Read Only` (the master password logged in,
+  even after an earlier read said Read Only), the run prints `FAIL <transport>:
+  reason=not_read_only: the window title lacks 'Read Only': <title>` (login
+  masked) and stops at once with exit 31: no other transport starts and
+  nothing is retried, as for exit 23.
+
+  | rc | reason | meaning |
+  |---|---|---|
+  | 22 | `fallback_server` | the journal shows a fallback to another server and the transport failed |
+  | 23 | `auth_rejected` | the broker rejected the login (journal) |
+  | 31 | `not_read_only` | the window title has no `Read Only`: not the investor password |
+
 ## 3a. EA NATS client against a scripted fake server (`make fakenats-ea`)
 
 ```bash

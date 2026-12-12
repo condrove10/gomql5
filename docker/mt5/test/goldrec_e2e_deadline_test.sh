@@ -7,7 +7,8 @@ set -uo pipefail
 source "$(dirname "$0")/exectmp.sh"  # noexec /tmp: run stubs from an exec-capable TMPDIR
 here=$(cd "$(dirname "$0")" && pwd)
 script=${1:-$here/../../../scripts/goldrec-e2e.sh}
-defs=$(sed -n '/^# Live-login phase timings/,/^# collect:/p; /^# wait_until DEADLINE/,/^wait_for()/p; /^# login_failure SERVER/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
+lib="$(dirname "$script")/lib/live.sh" # sourced by the script: SERVERS_DAT_HINT, login_failure
+defs=$(cat "$lib"; sed -n '/^# Live-login phase timings/,/^# collect:/p; /^# wait_until DEADLINE/,/^wait_for()/p; /^# run_events:/,/^say "goldrec on/p' "$script" | grep -v '^say "goldrec on')
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 fail=0

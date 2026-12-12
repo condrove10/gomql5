@@ -61,6 +61,8 @@
 # Runs $E2E_IMAGE (default gomql5/mt5:local; build with scripts/e2e.sh --build).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/lib/live.sh
+. scripts/lib/live.sh # route, expected server, image, broker, journal checks (shared with e2e.sh --account)
 
 SYM=XAUUSD SOURCE=replay INTERVAL=15s MIN_TICKS=3 RESTART=0 TIMEOUT=300 PORT=7789 KEEP=0 OUT=""
 LIVE=0 SERVERS_DAT="" STATE_DIR="" LIVE_BUDGET=60 POLL=3 MAX_LAG=60
@@ -149,8 +151,6 @@ live_fail() {
 # live_fail_why "REASON RC MSG": live_fail with the three in one string (fatal's
 # output, whose MSG can span lines).
 live_fail_why() { local rest=${1#* }; live_fail "${1%% *}" "${rest%% *}" "${rest#* }"; }
-# How to give the terminal a route to a named server (no_route, login_failure).
-SERVERS_DAT_HINT="provide a servers.dat that lists it (MT5_SERVERS_DAT=/path/to/servers.dat, copied from a desktop MT5 that has logged in to the broker once: File > Open Data Folder > config/servers.dat) or set MT5_SERVER=address:port"
 
 # collect: evidence from the terminal, when it still runs.
 collect() {
@@ -185,100 +185,14 @@ cleanup() {
 }
 trap 'cleanup; exit "$norm"' EXIT
 
-# image_id: the image's ID, short; fails when there is no such image.
-image_id() { docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null | sed 's/^sha256://' | cut -c1-12; }
-# sh -c program, on the host and in the image: a hash of the mql5 tree $1 and the
-# files $2 and $3. Contents and relative names only: mtimes mean nothing in a zip
-# extraction.
-CONTENT_HASH='{ (cd "$1" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done); sha256sum <"$2"; sha256sum <"$3"; } | sha256sum | cut -d" " -f1'
-# state_verified SERVER: the --state servers.dat exists and is the one a PASS verified
-# for SERVER: the marker holds exactly that server and that file's sha256.
-state_verified() {
-  local dat=$STATE_DIR/servers.dat
-  [ -n "$STATE_DIR" ] && [ -s "$dat" ] || return 1
-  [ "$(cat "$dat.verified" 2>/dev/null)" = "server=$1"$'\n'"sha256=$(sha256sum <"$dat" | cut -d' ' -f1)" ]
-}
-# check_state_route: a name with no explicit --servers-dat needs the --state copy,
-# and that copy counts only when state_verified says so: a failed run never writes
-# to --state, but an older file or a hand-made one must not pass as verified.
-check_state_route() {
-  [ -n "$STATE_DIR" ] && [ -s "$STATE_DIR/servers.dat" ] || live_fail no_route 13 "MT5_SERVER is a name and no servers.dat lists it: $SERVERS_DAT_HINT"
-  state_verified "$EXPECT_SERVER" ||
-    live_fail route_unverified 14 "the --state servers.dat has no servers.dat.verified marker for this server and this file: pass the file with --servers-dat (MT5_SERVERS_DAT), or get one PASS"
-}
-# seed_state: the run's own copy of the --state servers.dat (OUT/state, mounted as the
-# terminal's GOMQL5_STATE_DIR) starts as the verified file or not at all.
-seed_state() {
-  local want=${EXPECT_SERVER:-${MT5_SERVER:-}} # EXPECT_SERVER is set by --require-live only
-  mkdir -p "$OUT/state"
-  if state_verified "$want"; then
-    cp "$STATE_DIR/servers.dat" "$OUT/state/servers.dat"
-    say "state: seeded from the verified $STATE_DIR/servers.dat"
-  else
-    say "state: no verified servers.dat in $STATE_DIR: the terminal starts without a saved route"
-  fi
-}
-# promote_state: after a LIVE PASS and the terminal's stop (its final save is in
-# OUT/state by then): the run's servers.dat becomes the --state copy, and the marker
-# names EXPECT_SERVER and that file's hash. The marker goes first, so a crash leaves
-# the state unverified rather than wrong.
-promote_state() {
-  if [ ! -s "$OUT/state/servers.dat" ]; then say "state: the terminal saved no servers.dat; $STATE_DIR not changed"; return 0; fi
-  # Every step is checked: a failure leaves the marker absent, so the old file is never certified.
-  mkdir -p "$STATE_DIR" || { say "state: cannot create $STATE_DIR; not promoted"; return 0; }
-  rm -f "$STATE_DIR/servers.dat.verified" || { say "state: cannot clear the marker; $STATE_DIR not promoted"; return 0; }
-  cp "$OUT/state/servers.dat" "$STATE_DIR/servers.dat.gomql5-tmp" && mv -f "$STATE_DIR/servers.dat.gomql5-tmp" "$STATE_DIR/servers.dat" || {
-    rm -f "$STATE_DIR/servers.dat.gomql5-tmp"
-    say "state: promotion failed; $STATE_DIR stays unverified"
-    return 0
-  }
-  printf 'server=%s\nsha256=%s\n' "$EXPECT_SERVER" "$(sha256sum <"$STATE_DIR/servers.dat" | cut -d' ' -f1)" >"$STATE_DIR/servers.dat.verified" || {
-    rm -f "$STATE_DIR/servers.dat.verified"
-    say "state: cannot write the marker; $STATE_DIR stays unverified"
-    return 0
-  }
-  say "state: promoted to $STATE_DIR/servers.dat, verified for $EXPECT_SERVER (sha256 $(sha256sum <"$STATE_DIR/servers.dat" | cut -c1-12))"
-}
 # preflight_live: everything a --require-live run needs that can be checked before
 # the terminal starts, cheapest first. Messages name variables, never values. Sets
 # EXPECT_SERVER.
 preflight_live() {
-  local v missing="" id want got
-  for v in MT5_LOGIN MT5_PASSWORD MT5_SERVER; do [ -n "${!v:-}" ] || missing+=" $v"; done
-  [ -z "$missing" ] || live_fail env_missing 10 "--require-live needs$missing"
-  EXPECT_SERVER=${MT5_EXPECT_SERVER:-}
-  if [ -z "$EXPECT_SERVER" ]; then
-    case $MT5_SERVER in
-      *:*) live_fail expect_server_missing 12 "MT5_SERVER is address:port: set MT5_EXPECT_SERVER to the server on the broker's account email" ;;
-      *) EXPECT_SERVER=$MT5_SERVER ;;
-    esac
-  fi
-  case $EXPECT_SERVER in
-    MetaQuotes-*) live_fail expect_server_missing 12 "the expected server (MT5_EXPECT_SERVER, default MT5_SERVER) is a MetaQuotes-* server, the terminal's own fallback: a PASS would prove nothing" ;;
-  esac
-  [ -z "$SERVERS_DAT" ] || [ -s "$SERVERS_DAT" ] || live_fail no_route 13 "the --servers-dat file is missing or empty: $SERVERS_DAT_HINT"
-  case $MT5_SERVER in
-    *:*) ;; # the address is the route
-    *) [ -n "$SERVERS_DAT" ] || check_state_route ;;
-  esac
-  # Another terminal on this port would take the EA's connection and supply the ticks.
-  # Only host networking reaches 127.0.0.1:PORT, so a bridged container is no conflict.
-  # The grep's output is discarded: the other container's env never reaches the log.
-  for c in $(docker ps -q --filter label=org.gomql5.role=mt5 2>/dev/null); do
-    [ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$c" 2>/dev/null)" = host ] || continue
-    if docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" 2>/dev/null | grep -Fxq "GOBRIDGE_PORT=$PORT"; then
-      live_fail terminal_running 17 "container $c already runs an EA for port $PORT: stop it or use --port"
-    fi
-  done
-  id=$(image_id) || live_fail image_stale 15 "$IMAGE missing (scripts/e2e.sh --build)"
-  say "preflight: image $IMAGE id=${id:-?}"
-  want=$(sh -c "$CONTENT_HASH" sh mql5 docker/mt5/lib.sh docker/mt5/entrypoint.sh)
-  got=$(docker run --rm --entrypoint sh "$IMAGE" -c "$CONTENT_HASH" sh /opt/gobridge/mql5 /usr/local/lib/gomql5/lib.sh /usr/local/bin/entrypoint.sh 2>/dev/null) || got=""
-  [ -n "$want" ] && [ "$want" = "$got" ] || live_fail image_stale 15 "$IMAGE does not hold the local mql5/, docker/mt5/lib.sh and docker/mt5/entrypoint.sh (scripts/e2e.sh --build)"
-  case $MT5_SERVER in
-    *:*) timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "${MT5_SERVER%:*}" "${MT5_SERVER##*:}" 2>/dev/null ||
-      live_fail broker_unreachable 16 "no TCP connection within 5 s to the address in MT5_SERVER" ;;
-  esac
+  live_preflight_env --require-live
+  live_preflight_port "$PORT"
+  live_preflight_image
+  live_preflight_broker
   say "preflight: today is $(date -u +%A) (UTC); evidence decides whether the market is open, not this note"
   say "preflight ok"
 }
@@ -367,36 +281,6 @@ show_network() {
   if [ "$n" -gt "$SEEN_NET" ]; then printf '%s\n' "$all" | tail -n $((n - SEEN_NET)) | sed 's/^/[goldrec-e2e] journal: /'; SEEN_NET=$n; fi
 }
 
-# login_failure SERVER (stdin = terminal journal): print why a config login to
-# SERVER cannot succeed and return 0, or return 1 when the journal shows no such
-# sign (yet). Two shapes, both from real runs (testdata/journal-ftmo-wizard.txt):
-#   * a server name the terminal doesn't know (not in config/servers.dat) falls
-#     back to MetaQuotes-Demo: "authorization on MetaQuotes-Demo failed (Invalid account)";
-#   * the server itself rejects the account: "authorization on SERVER failed (...)".
-login_failure() {
-  local srv=$1 net line
-  net=$(grep -E $'\tNetwork\t' || true) # (`|| true`: no match is normal under set -euo pipefail)
-  # address:port (MT5_SERVER given as an address) is not a name in servers.dat, so servers.dat is no fix for it
-  if [[ "$srv" =~ ^[^:]+:[0-9]+$ ]]; then
-    if line=$(printf '%s\n' "$net" | grep -F "authorization on $srv failed" | tail -1) && [ -n "$line" ]; then
-      echo "$srv rejected the login (journal: ${line##*$'\t'}): check MT5_LOGIN/MT5_PASSWORD and the address:port in MT5_SERVER"
-      return 0
-    fi
-  fi
-  if [ "$srv" != MetaQuotes-Demo ] && line=$(printf '%s\n' "$net" | grep -E "(authorization on|authorized on) MetaQuotes-Demo( |$)" | tail -1) && [ -n "$line" ]; then
-    if [[ "$srv" =~ ^[^:]+:[0-9]+$ ]]; then
-      echo "the terminal fell back to MetaQuotes-Demo for MT5_SERVER=$srv (journal: ${line##*$'\t'}): check the address:port in MT5_SERVER"
-    else
-      echo "the terminal does not know MT5_SERVER=$srv and fell back to MetaQuotes-Demo (journal: ${line##*$'\t'}): $SERVERS_DAT_HINT"
-    fi
-    return 0
-  fi
-  if [ -n "$srv" ] && line=$(printf '%s\n' "$net" | grep -F "authorization on $srv failed" | tail -1) && [ -n "$line" ]; then
-    echo "$srv rejected the login (journal: ${line##*$'\t'}): check MT5_LOGIN/MT5_PASSWORD; if they are right, the servers.dat entry for $srv may be stale: $SERVERS_DAT_HINT"
-    return 0
-  fi
-  return 1
-}
 # run_events: this run's lines of events.jsonl; the recorder appends, so a reused
 # --out still holds older runs, whose connections count from 1 too.
 run_events() {
@@ -435,15 +319,8 @@ account_holds() {
     *) return 1 ;;
   esac
 }
-# title_holds: L3, from the terminal itself and not from the RPC: the main window's
-# title names the expected server and says it is an account (shapes: docker/mt5/lib.sh).
-# Read only: no click, no UI lock. MAIN_TITLE keeps it, without the login, for messages.
-MAIN_TITLE=""
-title_holds() {
-  MAIN_TITLE=$(scripts/mt5ctl.sh -c "$NAME" exec 'w=$(ui_main_window) && xdotool getwindowname "$w"' 2>/dev/null) || MAIN_TITLE=""
-  MAIN_TITLE=${MAIN_TITLE//"$MT5_LOGIN"/<login>}
-  [[ "$MAIN_TITLE" == *"$EXPECT_SERVER"* && "$MAIN_TITLE" == *" Account - "* ]]
-}
+# title_holds (L3, the window title, into MAIN_TITLE), title_read_only and
+# read_only_guard (rc 31): scripts/lib/live.sh, shared with e2e.sh --account.
 # The market rule's age limit, on the broker's clock (assumption; E8 tunes it).
 QUOTE_MAX_AGE=300
 # ticks_fail CONN WHAT: no fresh ticks in time, identity holding: the latest symbol_resync
@@ -467,7 +344,8 @@ ticks_fail() {
 budget_fail() {
   local conn=$1 journal=$2 line login server
   local head="no live $SYM tick within the ${LIVE_BUDGET}s live budget"
-  local where="$(($(now) - T0))s since the container started; phase: $(phase)"
+  local where
+  where="$(($(now) - T0))s since the container started; phase: $(phase)"
   if [ -n "$journal" ] && { [ -z "$T_EA" ] || [ "$LC_WAITING" = account ]; }; then
     live_fail fallback_server 22 "$journal ($where)"
   fi
@@ -523,7 +401,7 @@ ensure_live() {
         if [ -z "$T_TITLE" ] && title_holds; then
           T_TITLE=$el
           # Read-only guard (section 4, U): the title shows Read Only under the read-only password (E1).
-          case $MAIN_TITLE in *'Read Only'*) ;; *) live_fail not_read_only 31 "the window title lacks 'Read Only': $MAIN_TITLE; ${el}s since the container started" ;; esac
+          read_only_guard "$el"
           say "identity holds: account_info and the window title say $EXPECT_SERVER (${el}s, read_only=yes)"
         fi
         if [ -n "$T_TITLE" ]; then
