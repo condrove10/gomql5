@@ -203,7 +203,7 @@ else
 fi
 go build -o "$OUT/goldrec" ./apps/goldrec
 GOBRIDGE_TOKEN=$TOKEN "$OUT/goldrec" -out "$DATA" -source "$SOURCE" -interval "$INTERVAL" \
-  -listen "127.0.0.1:$PORT" -broker-symbol "$SYM" >"$OUT/goldrec.log" 2>&1 &
+  -transport direct -listen "127.0.0.1:$PORT" -broker-symbol "$SYM" >"$OUT/goldrec.log" 2>&1 &
 APP_PID=$!
 
 start_terminal() {

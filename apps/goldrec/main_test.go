@@ -33,7 +33,7 @@ func TestInvalidPollInterval(t *testing.T) {
 	for _, source := range []string{"api", "replay"} {
 		for _, interval := range []string{"0", "-1s"} {
 			t.Run(source+"/"+interval, func(t *testing.T) {
-				args := []string{"-source=" + source, "-interval=" + interval, "-listen=", "-out=" + t.TempDir()}
+				args := []string{"-source=" + source, "-interval=" + interval, "-transport=direct", "-listen=", "-out=" + t.TempDir()}
 				if source == "replay" {
 					// A real fixture, so the only reason to exit 1 is the interval.
 					args = append(args, "-replay=myfxbook/testdata/synthetic-outlook-ok.json")
@@ -50,7 +50,7 @@ func TestInvalidPollInterval(t *testing.T) {
 // The fatal error must reach the structured stdout log, so an operator who
 // keeps only stdout still sees why goldrec exited.
 func TestFatalErrorOnStdoutLog(t *testing.T) {
-	cmd := exec.Command(os.Args[0], "-source=replay", "-replay=myfxbook/testdata/synthetic-outlook-ok.json", "-interval=0", "-listen=", "-out="+t.TempDir())
+	cmd := exec.Command(os.Args[0], "-source=replay", "-replay=myfxbook/testdata/synthetic-outlook-ok.json", "-interval=0", "-transport=direct", "-listen=", "-out="+t.TempDir())
 	cmd.Env = append(os.Environ(), "GOLDREC_TEST_RUN_MAIN=1")
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -80,7 +80,7 @@ func TestOnceRequiresValidObservation(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			args := append([]string{"-once", "-listen=", "-out=" + dir}, c.args...)
+			args := append([]string{"-once", "-transport=direct", "-listen=", "-out=" + dir}, c.args...)
 			out, rc := goldrecProcess(t, args...)
 			if rc != c.rc || !strings.Contains(string(out), "probe:") {
 				t.Fatalf("rc=%d want=%d output=%s", rc, c.rc, out)
@@ -173,7 +173,7 @@ func TestLedgerRepairLoggedOnce(t *testing.T) {
 	if err := os.WriteFile(path, []byte(in), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"-source=api", "-once", "-listen=", "-out=" + dir}
+	args := []string{"-source=api", "-once", "-transport=direct", "-listen=", "-out=" + dir}
 	out, rc := goldrecProcess(t, args...)
 	archives, _ := filepath.Glob(path + ".corrupt-*")
 	if rc != 1 || strings.Contains(string(out), "open ledger") || len(archives) != 1 ||

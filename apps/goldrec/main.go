@@ -2,11 +2,18 @@
 // gold ticks (from a GoBridge EA) side by side, as append-only JSON Lines.
 // It does not trade and has no order code path.
 //
-//	MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… GOBRIDGE_TOKEN=… \
-//	  go run ./apps/goldrec -source api -interval 60s -budget 2880 -listen :7788
+// The EA reaches goldrec over NATS by default (both connect to -nats-url);
+// -transport direct, where the EA dials -listen, stays supported as an
+// opt-in.
+//
+//	MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… NATS_GO_PASS=… \
+//	  go run ./apps/goldrec -source api -interval 60s -budget 2880 -nats-url nats://127.0.0.1:4222
 //
 //	# no vendor access: labelled replay of synthetic fixtures + live broker ticks
-//	GOBRIDGE_TOKEN=… go run ./apps/goldrec -source replay -interval 15s
+//	NATS_GO_PASS=… go run ./apps/goldrec -source replay -interval 15s
+//
+//	# direct opt-in
+//	GOBRIDGE_TOKEN=… go run ./apps/goldrec -transport direct -listen :7788
 //
 // See docs/goldrec.md.
 package main
@@ -25,9 +32,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nats-io/nats.go"
+
 	"github.com/condrove10/gomql5/apps/goldrec/myfxbook"
 	"github.com/condrove10/gomql5/apps/goldrec/record"
 	"github.com/condrove10/gomql5/mt5"
+	"github.com/condrove10/gomql5/mt5/natsbridge"
 )
 
 func main() {
@@ -51,7 +61,10 @@ func run(log *slog.Logger) (runErr error) {
 	ledger := flag.String("ledger", "", "request ledger file (default <out>/ledger.log)")
 	entitlement := flag.String("entitlement", "unknown", "declared entitlement written on records (unknown|free|paid)")
 	providerSym := flag.String("provider-symbol", "XAUUSD", "symbol name in the Myfxbook response")
-	listen := flag.String("listen", ":7788", "address the GoBridge EA connects to (empty: no prices)")
+	transport := flag.String("transport", "nats", "how the GoBridge EA reaches goldrec: nats (default: both connect to -nats-url) or direct (opt-in: the EA dials -listen with GOBRIDGE_TOKEN). "+
+		"With nats, run one controlling Go process per NATS server: another one starting clears goldrec's tick subscriptions on every node")
+	natsURL := flag.String("nats-url", nats.DefaultURL, "with -transport nats: NATS server (user NATS_GO_USER, default go, password NATS_GO_PASS; empty: no prices)")
+	listen := flag.String("listen", ":7788", "with -transport direct only: address the GoBridge EA dials (empty: no prices); setting it with -transport nats is a usage error")
 	brokerSym := flag.String("broker-symbol", "XAUUSD", "broker symbol to record (gold: XAUUSD, GOLD, XAUUSD.r; any symbol works, e.g. BTCUSD)")
 	once := flag.Bool("once", false, "one positioning round, then exit (probe)")
 	duration := flag.Duration("duration", 0, "stop after this long (0 = until SIGINT/SIGTERM)")
@@ -69,6 +82,18 @@ func run(log *slog.Logger) (runErr error) {
 		res := record.CheckLive(record.LiveCheck{Dir: *out, ExpectLogin: *expectLogin, ExpectServer: *expectServer, MinFresh: *minFresh, Conn: *conn, MaxLag: *maxLag})
 		fmt.Println(res)
 		os.Exit(res.RC)
+	}
+
+	listenSet := false
+	flag.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
+	switch *transport {
+	case "nats":
+		if listenSet {
+			return fmt.Errorf("-listen is for -transport direct; with -transport nats the EA reaches goldrec through -nats-url")
+		}
+	case "direct":
+	default:
+		return fmt.Errorf("-transport %q: want nats or direct", *transport)
 	}
 
 	if (*source == "api" || *source == "replay") && *interval <= 0 {
@@ -135,12 +160,19 @@ func run(log *slog.Logger) (runErr error) {
 		return fmt.Errorf("unknown -source %q", *source)
 	}
 
-	cfg, err = withServer(cfg, *listen, *once, log)
-	if err != nil {
-		return err
-	}
-	if cfg.Server != nil {
-		defer cfg.Server.Close()
+	if !*once {
+		addr := *natsURL
+		if *transport == "direct" {
+			addr = *listen
+		}
+		srv, closeSrv, err := openPrices(*transport, addr, log)
+		if err != nil {
+			return err
+		}
+		defer closeSrv()
+		if srv != nil {
+			cfg.Server = srv
+		}
 	}
 	rec, err := record.New(cfg)
 	if err != nil {
@@ -168,15 +200,35 @@ func run(log *slog.Logger) (runErr error) {
 	return nil
 }
 
-func withServer(cfg record.Config, listen string, once bool, log *slog.Logger) (record.Config, error) {
-	if listen == "" || once {
-		return cfg, nil
+// openPrices opens the transport the EA reaches goldrec through. An empty
+// addr disables prices: it returns a nil Acceptor and a no-op close.
+func openPrices(transport, addr string, log *slog.Logger) (record.Acceptor, func(), error) {
+	if addr == "" {
+		log.Info("prices disabled: empty address", "transport", transport)
+		return nil, func() {}, nil
 	}
-	srv, err := mt5.Listen(listen, mt5.Config{Token: os.Getenv("GOBRIDGE_TOKEN"), Logger: log})
+	if transport == "direct" {
+		srv, err := mt5.Listen(addr, mt5.Config{Token: os.Getenv("GOBRIDGE_TOKEN"), Logger: log})
+		if err != nil {
+			return nil, nil, fmt.Errorf("listen for EA: %w", err)
+		}
+		log.Info("waiting for GoBridge EA", "transport", transport, "addr", srv.Addr().String())
+		return srv, func() { srv.Close() }, nil
+	}
+	user := os.Getenv("NATS_GO_USER")
+	if user == "" {
+		user = "go"
+	}
+	nc, err := nats.Connect(addr, nats.Name("goldrec"), nats.UserInfo(user, os.Getenv("NATS_GO_PASS")),
+		nats.MaxReconnects(-1), nats.ReconnectWait(time.Second))
 	if err != nil {
-		return cfg, fmt.Errorf("listen for EA: %w", err)
+		return nil, nil, fmt.Errorf("connect to NATS: %w", err)
 	}
-	log.Info("waiting for GoBridge EA", "addr", srv.Addr().String())
-	cfg.Server = srv
-	return cfg, nil
+	srv, err := natsbridge.NewServer(nc, natsbridge.Config{Config: mt5.Config{Logger: log}})
+	if err != nil {
+		nc.Close()
+		return nil, nil, fmt.Errorf("NATS bridge: %w", err)
+	}
+	log.Info("waiting for GoBridge EA", "transport", transport, "nats", nc.ConnectedUrlRedacted())
+	return srv, func() { srv.Close(); nc.Close() }, nil
 }
