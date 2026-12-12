@@ -84,7 +84,8 @@ flowchart LR
 
 | Symbol | Kind | Path | Grep anchor | Role |
 |---|---|---|---|---|
-| GOBRIDGE_TRANSPORT | env default | docker/mt5/entrypoint.sh | `GOBRIDGE_TRANSPORT must be 'direct' or 'nats'` | Selects direct or nats; anything else exits |
+| GOBRIDGE_TRANSPORT | env default | docker/mt5/entrypoint.sh | `GOBRIDGE_TRANSPORT must be 'direct' or 'nats'` | Selects nats or direct; anything else exits |
+| transport default | shell default | docker/mt5/entrypoint.sh | `GOBRIDGE_TRANSPORT="${GOBRIDGE_TRANSPORT:-nats}"` | The image's default is nats; direct needs GOBRIDGE_TRANSPORT=direct and GOBRIDGE_TOKEN |
 | NATS_PORT default | shell statement | docker/mt5/entrypoint.sh | `NATS_PORT="${NATS_PORT:-4222}"` | nats branch: host, WebSocket and TCP ports, required EA password |
 | InpTransport preset | config key | docker/mt5/entrypoint.sh | `InpNatsPass=$NATS_EA_PASS` | Writes the NATS inputs into MQL5/Presets/GoBridge.set |
 | entrypoint.sh | script | docker/mt5/entrypoint.sh | `wait "$TERM_PID"` | Start-up sequence, EA compile, preset and config writes, terminal launch |
@@ -107,8 +108,8 @@ flowchart LR
 | users.conf EA user | config entry | docker/nats/users.conf | `{user: ea-default, password: $NATS_EA_PASS_default` | Node `default`'s EA: own hello, bye, evt; rpc and discover in; allow_responses |
 | nats service | compose service | docker-compose.yml | `image: nats:2.15.3` | nats-server with the two config files mounted read-only |
 | mt5 NATS env | compose key | docker-compose.yml | `GOBRIDGE_NODE: default` | Pins the EA node to the one users.conf names |
-| mt5 service image | compose key | docker-compose.yml | `image: ${MT5_IMAGE:-gomql5/mt5:local}` | Image tag, overridable for tests |
-| app service image | compose key | docker-compose.yml | `image: ${APP_IMAGE:-gomql5/basic:local}` | Image tag of examples/basic |
+| app NATS user | compose key | docker-compose.yml | `NATS_GO_USER: go` | The app's NATS login (`go`) and its password from NATS_GO_PASS (required with `:?`) |
+| app command | compose key | docker-compose.yml | `command: ["-transport", "nats"` | The app runs `-transport nats -nats-url nats://nats:4222`; direct.yml runs `-transport direct -listen :7788` |
 | direct compose | compose file | docker-compose.direct.yml | `GOBRIDGE_TRANSPORT: direct # the image's default is nats` | Direct link, opt-in: GOBRIDGE_TOKEN guard, app `-transport direct -listen :7788` |
 | BASE_IMAGE | build arg | docker/mt5/Dockerfile | `FROM ${BASE_IMAGE}` | Base image selection (overridable for Docker Hub rate limits) |
 

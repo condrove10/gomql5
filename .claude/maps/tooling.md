@@ -2,10 +2,10 @@
 
 ## Purpose
 - Verification tooling for gomql5: the Makefile and `scripts/session.sh` run every layer into one secret-redacted log and evidence bundle under `session-out/`.
-- `scripts/e2e.sh` runs the real terminal next to `examples/basic` (or `tools/e2eprobe`) over one transport per run: `direct`, `nats-ws` or `nats-tcp`; `--check` adds large, clients, restart, node or reconnect.
-- `tools/e2eprobe` (Go) is the probe app; `tools/fakenats` (Go) is a scripted fake NATS server, run against the real EA by `scripts/fakenats-ea.sh`; `tools/natsusers` writes a per-node users file for nats.conf.
-- `scripts/goldrec-e2e.sh` (recorder, named stages) and `scripts/envlint.sh` (lints `.env` before it is sourced) predate NATS and are unchanged here.
-- `make session` runs e2e.sh with the default (direct) transport. NATS transports are run by hand with the commands below.
+- `scripts/e2e.sh` runs the real terminal next to `examples/basic` (or `tools/e2eprobe`) over one transport per run: `nats-ws` (the default), `nats-tcp`, or `direct` (opt-in); `--check` adds large, clients, restart, node or reconnect.
+- `scripts/goldrec-e2e.sh` (recorder, named stages) takes the same `--transport` list, default `nats-ws`; `scripts/envlint.sh` lints `.env` before it is sourced.
+- `tools/e2eprobe` (Go) is the probe app, NATS by default (`-transport direct` opt-in); `tools/fakenats` (Go) is a scripted fake NATS server, run against the real EA by `scripts/fakenats-ea.sh`; `tools/natsusers` writes a per-node users file for nats.conf.
+- `make session` passes `SESSION_TRANSPORTS` (`nats-ws,direct`, set in `scripts/session.sh`) to `e2e`, `e2e-goldrec` and `e2e-live`, and runs `e2e-live-nats` with `nats-ws,nats-tcp`. The live steps need `MT5_*`.
 
 ## Flows
 
@@ -20,9 +20,10 @@ flowchart TD
   Step --> Check["s_check: go vet, go test -race"]
   Step --> Shell["s_shell: docker/mt5/test/*_test.sh"]
   Step --> Image["s_image: e2e.sh --build --image-only"]
-  Step --> E2E["s_e2e: e2e.sh (direct)"]
-  Step --> EG["s_e2e_goldrec: EURUSD, restart"]
-  Step --> EL2["s_e2e_live: MT5_* required"]
+  Step --> E2E["s_e2e: e2e.sh --transport SESSION_TRANSPORTS (nats-ws,direct)"]
+  Step --> EG["s_e2e_goldrec: goldrec-e2e.sh, EURUSD, restart"]
+  Step --> EL2["s_e2e_live: goldrec-e2e.sh --require-live (nats-ws,direct), MT5_* required"]
+  Step --> LN["s_e2e_live_nats: e2e.sh --account (nats-ws,nats-tcp), MT5_* required"]
   Step --> Bundle["secret scan, summary, tar.gz"]
 ```
 
@@ -83,15 +84,18 @@ flowchart LR
 | Symbol | Kind | Path | Grep anchor | Role |
 |---|---|---|---|---|
 | step | shell function | scripts/session.sh | `step() { # NAME CMD` | Runs one named step and records PASS, FAIL or SKIP (rc 77 is SKIP) |
-| s_e2e | shell function | scripts/session.sh | `s_e2e() { scripts/e2e.sh` | The session's e2e step: direct transport, no NATS |
-| s_e2e_live | shell function | scripts/session.sh | `s_e2e_live() {` | Live-account step; refuses with rc 10 when named and MT5_* is missing |
+| SESSION_TRANSPORTS | shell variable | scripts/session.sh | `SESSION_TRANSPORTS=nats-ws,direct` | Transport list of the session's e2e, e2e-goldrec and e2e-live steps; NATS first, direct kept |
+| s_e2e | shell function | scripts/session.sh | `s_e2e() { scripts/e2e.sh` | The session's e2e step: `--transport "$SESSION_TRANSPORTS"` |
+| s_e2e_live | shell function | scripts/session.sh | `s_e2e_live() {` | Live-account step (goldrec-e2e, `--require-live`, SESSION_TRANSPORTS); refuses with rc 10 when named and MT5_* is missing |
+| s_e2e_live_nats | shell function | scripts/session.sh | `s_e2e_live_nats() {` | Live NATS step: `e2e.sh --account --transport nats-ws,nats-tcp`; same MT5_* rule |
 | envlint | shell script | scripts/envlint.sh | `envlint: unsafe line` | Rejects any .env line the shell would run; prints the key, never the value |
-| --transport option | case arm | scripts/e2e.sh | `--transport) val "$1" "${2:-}"; TRANSPORTS=$2; shift ;;` | Sets the transport list (direct, nats-ws, nats-tcp) |
+| --transport option | case arm | scripts/e2e.sh | `--transport) val "$1" "${2:-}"; TRANSPORTS=$2; shift ;;` | Sets the transport list (nats-ws default, nats-tcp, direct opt-in) |
+| goldrec-e2e --transport option | case arm | scripts/goldrec-e2e.sh | `usage_err "--transport needs a value"; TRANSPORTS=$2` | Sets the recorder's transport list; default `TRANSPORTS=nats-ws` |
 | --check option | case arm | scripts/e2e.sh | `--check) val "$1" "${2:-}"; CHECKS=$2; shift ;;` | Sets the checks (tick, large, clients, restart, node, reconnect) |
 | app_cmd | shell function | scripts/e2e.sh | `app_cmd() {` | Chooses examples/basic or e2eprobe and its checks |
 | start_host | shell function | scripts/e2e.sh | `start_host() {` | Starts the app and terminal (direct) or the nats container, network and terminal (nats-*) |
 | start_compose | shell function | scripts/e2e.sh | `start_compose() {` | The same run through docker-compose (--compose) |
-| NATS server run | docker run | scripts/e2e.sh | `docker run -d --name "$NATS_C"` | Starts nats:2.15.3 with nats.conf and users.conf read-only |
+| NATS server run | shell function | scripts/lib/nats.sh | `nats_run() {` | Starts nats:2.15.3 (`docker run -d`) with docker/nats/nats.conf and users.conf read-only; e2e.sh and goldrec-e2e.sh both call it |
 | wait_tick | shell function | scripts/e2e.sh | `wait_tick() {` | Waits for the first tick (and the probe's checks) |
 | run_one | shell function | scripts/e2e.sh | `run_one() {` | One transport end to end; prints its PASS or FAIL line |
 | PASS line | output | scripts/e2e.sh | `say "PASS $t: $conn` | Result line naming the transport, connection and tick |
