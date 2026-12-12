@@ -209,8 +209,9 @@ srv, err := natsbridge.NewServer(nc, natsbridge.Config{}) // publishes gomql5.di
 term, err := srv.Accept(ctx)                              // one *mt5.Terminal per (node, session)
 ```
 
-`examples/basic -transport nats -nats-url nats://nats:4222` does the same,
-with the user from `NATS_GO_USER` and the password from `NATS_GO_PASS`.
+`examples/basic -nats-url nats://nats:4222` does the same (NATS is its default
+transport), with the user from `NATS_GO_USER` (default `go`) and the password
+from `NATS_GO_PASS`.
 
 Rules that differ from direct mode:
 
