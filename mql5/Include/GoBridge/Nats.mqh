@@ -18,7 +18,7 @@
 
 #define NATS_MAX_CONTROL   4096     // longest protocol line accepted (nats-server's default max_control_line)
 #define NATS_TIMEOUT_MS    5000     // per step: WebSocket handshake, INFO, first PONG
-#define NATS_PING_MS       20000    // client PING interval while idle-safe
+#define NATS_PING_MS       20000    // client PING interval while idle
 #define NATS_MAX_PINGS_OUT 3        // unanswered PINGs before the connection is dropped
 #define NATS_DEFAULT_MAX_PAYLOAD 1048576
 
