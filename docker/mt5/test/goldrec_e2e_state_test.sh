@@ -21,7 +21,7 @@ LOGIN=LOGIN-VALUE-88 PW=PASSWORD-VALUE-88 SRV=SERVERNAME-VALUE-88
 
 mkdir -p "$T/bin" "$tree/scripts" "$tree/docker/mt5" "$tree/mql5/Experts/GoBridge"
 cp "$script" "$tree/scripts/goldrec-e2e.sh"
-mkdir -p "$tree/scripts/lib" && cp "$root/scripts/lib/live.sh" "$tree/scripts/lib/live.sh" # the script sources it
+mkdir -p "$tree/scripts/lib" && cp "$root/scripts/lib/live.sh" "$root/scripts/lib/nats.sh" "$tree/scripts/lib/" # the script sources them
 echo 'ea source' >"$tree/mql5/Experts/GoBridge/GoBridge.mq5"
 echo 'lib' >"$tree/docker/mt5/lib.sh"
 echo 'entrypoint' >"$tree/docker/mt5/entrypoint.sh"
@@ -126,11 +126,13 @@ echo "file bytes" >"$T/explicit.dat"
 
 # run_script O ARGS: the script with --out O/run, the stub docker and go, the
 # account and image from the environment; its output goes to O/console.txt.
+# --state does not depend on the transport: these runs take the direct link
+# (NATS, the default, with --state: goldrec_e2e_transport_test.sh).
 run_script() {
   O=$(mktemp -d "$T/out.XXXXXX")
   PATH="$T/bin:$PATH" STUB_OUT="$O" STUB_IMG="$image" E2E_IMAGE=stub/image \
     MT5_LOGIN="$LOGIN" MT5_PASSWORD="$PW" MT5_SERVER="$SRV" MT5_EXPECT_SERVER='' \
-    bash "$tree/scripts/goldrec-e2e.sh" --out "$O/run" --min-ticks 1 --timeout 30 "$@" >"$O/console.txt" 2>&1
+    timeout 120 bash "$tree/scripts/goldrec-e2e.sh" --transport direct --out "$O/run" --min-ticks 1 --timeout 30 "$@" >"$O/console.txt" 2>&1
   RC=$?
 }
 has() { # name, file, substring
@@ -151,9 +153,9 @@ same "verified PASS: mount is the run's copy" "$(cat "$O/state-mount")" "$O/run/
 same "verified PASS: seeded from the verified file" "$(cat "$O/state-seen")" "servers bytes"
 same "verified PASS: promoted bytes" "$(cat "$st/servers.dat")" "terminal saved routes"
 same "verified PASS: marker" "$(cat "$st/servers.dat.verified")" "$(printf 'server=%s\nsha256=%s' "$SRV" "$(sha "$st/servers.dat")")"
-has "verified PASS: LIVE PASS line" "$O/console.txt" "LIVE PASS"
-# The terminal here runs GOBRIDGE_TRANSPORT=direct, so the recorder must opt
-# into direct (its default is nats, where -listen is a usage error).
+has "verified PASS: LIVE PASS line names the transport" "$O/console.txt" "LIVE PASS direct: "
+# --transport direct: the terminal runs GOBRIDGE_TRANSPORT=direct, so the recorder
+# must opt into direct (its default is nats, where -listen is a usage error).
 has "recorder opts into direct" "$O/goldrec-args" "-transport direct -listen 127.0.0.1:"
 same "verified PASS: terminal on the direct link" "$(cat "$O/terminal-transport")" direct
 

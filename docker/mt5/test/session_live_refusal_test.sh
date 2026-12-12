@@ -42,7 +42,8 @@ rm -rf "$T/session-out"
 (cd "$T" && run make e2e-live >"$T/make.out" 2>&1); rc=$?
 check "make e2e-live" "$rc"
 
-# e2e-live-nats (scripts/e2e.sh --account) is never in the default run: always refuses.
+# e2e-live-nats (scripts/e2e.sh --account), named on the command line, refuses too
+# (the default run skips it: session_steps_test.sh).
 rm -rf "$T/session-out"
 (cd "$T" && run scripts/session.sh e2e-live-nats >"$T/session.out" 2>&1); rc=$?
 check "session.sh e2e-live-nats" "$rc" e2e-live-nats

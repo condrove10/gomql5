@@ -44,9 +44,10 @@ echo "go $*" >>"$FAKE_DIR/calls"
 if [ "$4" = ./tools/natsusers ]; then
 cat >"$3" <<'USERS'
 #!/bin/bash
-echo "natsusers $*" >>"$FAKE_DIR/calls"
-[ "$1" = -nodes ] && [ "$3" = -o ] || exit 2
-echo "# fake users: $2" >"$4"
+# The nodes come by environment (NATS_EA_NODES): a node can be the login.
+echo "natsusers $* NATS_EA_NODES=${NATS_EA_NODES:-}" >>"$FAKE_DIR/calls"
+[ "$1" = -o ] && [ $# = 2 ] && [ -n "${NATS_EA_NODES:-}" ] || exit 2
+echo "# fake users: $NATS_EA_NODES" >"$2"
 USERS
 chmod +x "$3"
 exit 0
@@ -288,10 +289,10 @@ usage "unknown check"           "unknown check 'huge'" --check large,huge
 usage "repeated check"          "'large' given twice" --check large,reconnect,large
 usage "empty check"             "empty item" --check large,
 usage "--check needs value"     "--check needs a value" --check
-usage "reconnect needs nats"    "reconnect needs a nats-* transport" --check reconnect
-usage "clients needs nats"      "--check clients needs a nats-* transport" --check large,clients
+usage "reconnect needs nats"    "reconnect needs a nats-* transport" --check reconnect --transport direct
+usage "clients needs nats"      "--check clients needs a nats-* transport" --check large,clients --transport direct
 usage "restart needs nats"      "--check restart needs a nats-* transport" --check restart --transport direct
-usage "node needs nats"         "--check node needs a nats-* transport" --check node
+usage "node needs nats"         "--check node needs a nats-* transport" --check node --transport direct
 usage "node host mode only"     "host mode only" --check node --compose --transport nats-tcp
 usage "probe checks host only"  "host mode only" --check large --compose --transport nats-ws
 
@@ -300,18 +301,32 @@ usage "probe checks host only"  "host mode only" --check large --compose --trans
 # one nats.conf leaves closed (neither its websocket nor its client port).
 name="NATS_CLOSED_WS_PORT is closed in nats.conf"
 conf="$root/docker/nats/nats.conf"
-closed=$(sed -n 's/^NATS_CLOSED_WS_PORT=//p' "$root/scripts/e2e.sh")
+closed=$(sed -n 's/^NATS_CLOSED_WS_PORT=//p' "$root/scripts/lib/nats.sh")
 open_ports=$(sed -n -e '/^websocket {/,/^}/s/^ *port: *//p' -e 's/^port: *//p' "$conf" | sort -u | tr '\n' ' ')
-if ! grep -qx '[0-9][0-9]*' <<<"$closed"; then bad "$name" "NATS_CLOSED_WS_PORT not found in scripts/e2e.sh: [$closed]"
+if ! grep -qx '[0-9][0-9]*' <<<"$closed"; then bad "$name" "NATS_CLOSED_WS_PORT not found in scripts/lib/nats.sh: [$closed]"
 elif [ "$(wc -w <<<"$open_ports")" != 2 ]; then bad "$name" "want nats.conf's client and websocket ports, got [$open_ports]"
 elif has " $open_ports" " $closed "; then bad "$name" "$closed is open in nats.conf (ports: $open_ports)"
 else ok "$name"; fi
 
-# --- e2e.sh default: direct only ----------------------------------------------
-# The image, examples/basic and tools/e2eprobe default to nats: direct is asked
-# for explicitly on every side.
-name="default is direct"
+# --- e2e.sh default: nats-ws only ---------------------------------------------
+# NATS is the default and preferred transport everywhere: no --transport means
+# nats-ws (the image, examples/basic and tools/e2eprobe default to nats too);
+# direct is asked for explicitly on every side.
+name="default is nats-ws"
 e2e -- --id t4stub
+if expect_rc "$name" 0; then
+  c=$(calls)
+  runs=$(grep '^run ' <<<"$c")
+  if [ "$(grep -c '^\[e2e\] PASS' <<<"$OUTPUT")" != 1 ]; then bad "$name" "want exactly one PASS line"
+  elif ! has "$OUTPUT" '[e2e] PASS nats-ws: EA 0.1.0 connected: login=0 server="Fake" build=1 [node=default session=s1 transport=nats-ws]; tick EURUSD 10:00:02.000'; then bad "$name" "PASS line"
+  elif [ "$(wc -l <<<"$runs")" != 2 ] || ! has "$runs" "run name=t4stub-nats-ws-nats net=t4stub-nats-ws-net image=nats:2.15.3 " ||
+    ! has "$runs" "run name=t4stub-nats-ws-mt5 net=t4stub-nats-ws-net image=fake/mt5:t env: GOBRIDGE_TRANSPORT=nats NATS_HOST=t4stub-nats-ws-nats NATS_WS_PORT=8080 NATS_EA_PASS="; then bad "$name" "runs: $runs"
+  elif has "$c" "direct"; then bad "$name" "direct used: $(grep direct <<<"$c" | head -1)"
+  elif ! grep -q '^app -transport nats -nats-url nats://127.0.0.1:49222 -ticks 1 NATS_GO_USER=go NATS_GO_PASS=' <<<"$c"; then bad "$name" "app args: $(grep '^app' <<<"$c")"
+  else ok "$name"; fi
+fi
+name="direct still selectable"
+e2e -- --transport direct --id t4stub
 if expect_rc "$name" 0; then
   runs=$(calls | grep '^run ')
   if [ "$(grep -c '^\[e2e\] PASS' <<<"$OUTPUT")" != 1 ]; then bad "$name" "want exactly one PASS line"
@@ -394,7 +409,7 @@ if expect_rc "$name" 0; then
   else ok "$name"; fi
 fi
 name="compose direct"
-e2e -- --compose --id t4c
+e2e -- --compose --transport direct --id t4c
 if expect_rc "$name" 0; then
   c=$(calls)
   if ! has "$OUTPUT" '[e2e] PASS direct: EA 0.1.0 connected'; then bad "$name" "PASS line"
@@ -538,7 +553,7 @@ if expect_rc "$name" 0; then
   if ! has "$pdirect" "-tick-wait 60s -checks large NATS_GO_USER="; then bad "$name" "direct probe: $pdirect"
   elif ! has "$OUTPUT" "[e2e] direct: --check clients, restart and node are for nats-*"; then bad "$name" "no note that direct skips them"
   elif ! has "$pnats" "-tick-wait 60s -checks large,clients,restart,node -node-logins 424242,777001,0 -set-login docker exec -i t4stub-nats-tcp-mt5 sh -c 'f=\"\$MT5_DIR/MQL5/Files/gobridge-e2e-login.txt\"; "; then bad "$name" "nats probe: $pnats"
-  elif ! grep -qx "natsusers -nodes default 424242 777001 -o $tmp/out/users.conf" <<<"$c" || [ "$(cat "$tmp/out/users.conf")" != "# fake users: default 424242 777001" ]; then bad "$name" "users file: $(grep '^natsusers' <<<"$c")"
+  elif ! grep -qx "natsusers -o $tmp/out/users.conf NATS_EA_NODES=default 424242 777001" <<<"$c" || [ "$(cat "$tmp/out/users.conf")" != "# fake users: default 424242 777001" ]; then bad "$name" "users file: $(grep '^natsusers' <<<"$c")"
   elif ! grep -qx "vol name=t4stub-nats-tcp-nats $tmp/out/users.conf:/etc/nats/users.conf:ro" <<<"$c"; then bad "$name" "nats server users mount: $(grep '^vol name=t4stub-nats-tcp-nats' <<<"$c")"
   elif eapw=$(grep '^run name=t4stub-nats-tcp-mt5 ' <<<"$c" | grep -o ' NATS_EA_PASS=[^ ]*' | sed 's/^ NATS_EA_PASS=//') && [ -z "$eapw" ] ||
     [ "$(grep '^run name=t4stub-nats-tcp-nats ' <<<"$c" | grep -o 'NATS_EA_PASS[A-Za-z0-9_]*=[^ ]*' | tr '\n' ' ')" != "NATS_EA_PASS_default=$eapw NATS_EA_PASS_424242=$eapw NATS_EA_PASS_777001=$eapw " ]; then

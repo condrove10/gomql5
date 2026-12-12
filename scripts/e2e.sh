@@ -8,15 +8,17 @@
 #   --build          build the image ($E2E_IMAGE, default gomql5/mt5:local) first
 #                    (else it must exist)
 #   --image-only     with --build: build the image and exit (no test run)
-#   --transport LIST direct (default), nats-ws, nats-tcp, or a comma list of them
-#                    (e.g. direct,nats-ws,nats-tcp), run one after the other, each
-#                    with its own PASS/FAIL line naming the transport:
-#                      direct    the EA dials the Go app (token auth)
+#   --transport LIST nats-ws (default), nats-tcp, direct, or a comma list of them
+#                    (e.g. nats-ws,nats-tcp,direct), run one after the other, each
+#                    with its own PASS/FAIL line naming the transport. NATS is
+#                    the default and preferred transport; direct stays
+#                    supported as an explicit opt-in:
 #                      nats-ws   the EA and the app (-transport nats) meet on a
 #                                nats:2.15.3 server running docker/nats/nats.conf;
 #                                the EA must connect over WebSocket
 #                      nats-tcp  the same, but the EA's WebSocket port points at a
 #                                closed port, so it must fall back to plain TCP
+#                      direct    the EA dials the Go app (token auth; opt-in)
 #                    nats-*: the transport the EA reports in its hello must match.
 #   --check LIST     what each transport must pass, a comma list (host mode only):
 #                      tick       the first tick after subscribe_ticks (default;
@@ -156,18 +158,16 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/lib/live.sh
 . scripts/lib/live.sh # --account: goldrec-e2e.sh's preflight, journal checks, masking
+# shellcheck source=scripts/lib/nats.sh
+. scripts/lib/nats.sh # the nats server, its users file, the terminal's NATS env (shared with goldrec-e2e.sh)
 
-NATS_IMAGE=nats:2.15.3
-# nats-tcp: the EA's WebSocket port. nats.conf opens 4222 and 8080 only, so the
-# connection to 8081 is refused and the EA falls back to 4222.
-NATS_CLOSED_WS_PORT=8081
 APP_IMAGE=gomql5e2e-app
 
 usage_err() { echo "e2e: $*" >&2; exit 2; }
 val() { [ -n "${2:-}" ] || usage_err "$1 needs a value"; }
 
 IMAGE_ONLY=0 BUILD=0 COMPOSE=0 KEEP=0 TOKEN=e2e-token APP_TOKEN="" PORT=7788 TIMEOUT="" OUT=""
-TRANSPORTS=direct ID="" CHECKS=tick
+TRANSPORTS=nats-ws ID="" CHECKS=tick
 ACCOUNT=0 SERVERS_DAT="" STATE_DIR="" SYMBOL="" BUDGET_OPT=""
 while [ $# -gt 0 ]; do
   case $1 in
@@ -383,7 +383,7 @@ if [ $PROBE = 1 ]; then
     for l in ${NODE_LOGINS//,/ }; do [ "$l" = 0 ] || NATS_NODES="$NATS_NODES $l"; done
     USERS_CONF="$OUT/users.conf"
     go build -o "$OUT/natsusers" ./tools/natsusers
-    "$OUT/natsusers" -nodes "$NATS_NODES" -o "$USERS_CONF"
+    nats_users_conf "$OUT/natsusers" "$USERS_CONF" "$NATS_NODES"
   fi
   if [ $ACCOUNT = 1 ] && [ $HAS_NATS = 1 ]; then
     # The EA's node follows the login: "default" while the terminal logs in,
@@ -394,7 +394,7 @@ if [ $PROBE = 1 ]; then
     [ -z "${GOBRIDGE_NODE:-}" ] || NATS_NODES=$GOBRIDGE_NODE
     USERS_CONF="$OUT/users.conf"
     go build -o "$OUT/natsusers" ./tools/natsusers
-    NATS_EA_NODES="$NATS_NODES" "$OUT/natsusers" -o "$USERS_CONF"
+    nats_users_conf "$OUT/natsusers" "$USERS_CONF" "$NATS_NODES"
   fi
 elif [ $COMPOSE = 0 ]; then
   go build -o "$OUT/basic" ./examples/basic
@@ -404,7 +404,6 @@ else
     { say "FAIL: app image build failed"; tail -20 "$OUT/app-build.log"; exit 1; }
 fi
 
-randhex() { od -An -N12 -tx1 /dev/urandom | tr -d ' \n'; }
 # A local port nothing listens on (bash connects to it: refused = free).
 free_port() {
   local p
@@ -505,7 +504,7 @@ trap cleanup_one EXIT
 trap 'exit 130' INT TERM
 
 start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER, NATS_C, NET, APP_PID
-  local t=$1 ws=$2 eap=$3 gop=$4 addr="" deadline pub=127.0.0.1::4222 hp
+  local t=$1 ws=$2 eap=$3 gop=$4 addr="" pub=127.0.0.1::4222 hp
   CONTAINER="$ID-$t-mt5"
   if [ "$t" = direct ]; then
     say "$t: Go app on 127.0.0.1:$PORT, terminal $CONTAINER (host network)"
@@ -530,32 +529,14 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
   fi
   docker network create "$NET" >/dev/null || { START_ERR="docker network create $NET failed"; return 1; }
   # One password variable per node (users.conf: NATS_EA_PASS_<node>, '-' as
-  # '_'), all the EA's. The subshell exports them with the shell builtin and
-  # docker takes them by name (-e NAME), so no password is in any command's argv.
-  local n passvars=()
-  if [ $ACCOUNT = 1 ]; then
-    # A node is the login: the variable names go in a file (names only: docker
-    # takes each value from its environment), so the login is in no argv either.
-    for n in $NATS_NODES; do echo "NATS_EA_PASS_${n//-/_}"; done >"$TOUT/nats-ea-pass.names"
-    passvars=(--env-file "$TOUT/nats-ea-pass.names")
-  else
-    for n in $NATS_NODES; do passvars+=(-e "NATS_EA_PASS_${n//-/_}"); done
-  fi
-  (
-    for n in $NATS_NODES; do export "NATS_EA_PASS_${n//-/_}=$eap"; done
-    export NATS_GO_PASS="$gop"
-    docker run -d --name "$NATS_C" --network "$NET" -p "$pub" \
-      "${passvars[@]}" -e NATS_GO_PASS -v "$(pwd)/docker/nats/nats.conf:/etc/nats/nats.conf:ro" \
-      -v "$USERS_CONF:/etc/nats/users.conf:ro" \
-      "$NATS_IMAGE" -c /etc/nats/nats.conf >/dev/null
-  ) || { START_ERR="docker run $NATS_C failed"; return 1; }
-  deadline=$((SECONDS + 60))
-  until docker logs "$NATS_C" 2>&1 | grep -q 'Server is ready'; do
-    running "$NATS_C" || { START_ERR="nats server exited: $(docker logs "$NATS_C" 2>&1 | tail -1)"; return 1; }
-    [ $SECONDS -lt $deadline ] || { START_ERR="nats server not ready within 60s"; return 1; }
-    sleep "$POLL"
-  done
-  addr=$(docker port "$NATS_C" 4222/tcp | head -1)
+  # '_'), all the EA's, by name only (scripts/lib/nats.sh). --account: a node
+  # is the login, so the names go in a file and the login is in no argv either.
+  local names=""
+  [ $ACCOUNT = 0 ] || names="$TOUT/nats-ea-pass.names"
+  nats_passvars "$NATS_NODES" "$names"
+  nats_run "$NATS_C" "$NET" "$pub" "$USERS_CONF" "$NATS_NODES" "$eap" "$gop" || { START_ERR="docker run $NATS_C failed"; return 1; }
+  nats_wait_ready "$NATS_C" 60 "$POLL" || { START_ERR=$NATS_ERR; return 1; }
+  addr=$(nats_addr "$NATS_C")
   [ -n "$addr" ] || { START_ERR="no published port for $NATS_C 4222"; return 1; }
   say "$t: nats $NATS_C (app: nats://$addr), terminal $CONTAINER on $NET, EA WebSocket port $ws"
   app_cmd "$t"
@@ -568,8 +549,9 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
   local mount=("${MQL5_MOUNT[@]}")
   [ $NODE = 0 ] || mount=("${NODE_MOUNT[@]}")
   acct_args
+  nats_terminal_env "$NATS_C" "$ws"
   NATS_EA_PASS=$eap docker run -d --name "$CONTAINER" --network "$NET" --shm-size 512m "${mount[@]}" ${ACCT[@]+"${ACCT[@]}"} \
-    -e GOBRIDGE_TRANSPORT=nats -e NATS_HOST="$NATS_C" -e NATS_WS_PORT="$ws" -e NATS_EA_PASS "$IMAGE" >/dev/null ||
+    "${NATS_TERM_ENV[@]}" "$IMAGE" >/dev/null ||
     { START_ERR="docker run $CONTAINER failed"; return 1; }
 }
 
@@ -695,14 +677,12 @@ check_live() {
 }
 
 run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL line
-  local t=$1 want="" ws=8080 eap="" gop="" log got conn node tick
+  local t=$1 want="" ws eap="" gop="" log got conn node tick
   T=$t TOUT="$OUT/$t"
   mkdir -p "$TOUT"
-  case $t in
-    nats-ws) want=nats-ws ;;
-    nats-tcp) want=nats-tcp ws=$NATS_CLOSED_WS_PORT ;;
-  esac
-  [ -z "$want" ] || { eap=$(randhex); gop=$(randhex); }
+  ws=$(nats_ws_port "$t")
+  [ "$t" = direct ] || want=$t
+  [ -z "$want" ] || { eap=$(nats_randhex); gop=$(nats_randhex); }
   JOURNAL_HINT="" TITLE_AT="" MAIN_TITLE=""
   [ -z "$STATE_DIR" ] || seed_state "$TOUT/state"
   START_ERR=""

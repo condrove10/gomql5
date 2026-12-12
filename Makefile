@@ -40,12 +40,12 @@ help: ## list targets
 	@echo "            POSITIONING_SOURCE=$(POSITIONING_SOURCE) E2E_TIMEOUT=$(E2E_TIMEOUT) LIVE_BUDGET=$(LIVE_BUDGET) E2E_ENV=.env"
 
 ## --- full sessions -----------------------------------------------------------
-session: ## ALL steps: env, check, shell, fuzz, image, probes, e2e, e2e-goldrec, e2e-live -> one log + bundle
+session: ## ALL steps: env, check, shell, fuzz, image, probes, e2e, e2e-goldrec, e2e-live, e2e-live-nats (NATS default, direct kept) -> one log + bundle
 	$(SESSION)
 
-session-live: ## the steps that matter for a live account: env, image, probes, e2e-live
+session-live: ## the steps that matter for a live account: env, image, probes, e2e-live, e2e-live-nats
 	@bash scripts/envlint.sh "$${E2E_ENV:-.env}" || exit 11; source "$${E2E_ENV:-.env}" 2>/dev/null; [ -n "$$MT5_LOGIN" ] || { echo "MT5_LOGIN not set (in .env or the environment)"; exit 2; }
-	$(SESSION) env image probe-net probe-api e2e-live
+	$(SESSION) env image probe-net probe-api e2e-live e2e-live-nats
 
 ## --- individual steps (each also writes a session log) ------------------------
 check: ## go vet + go test -race (unit, FakeEA mocks, fuzz seed corpora)
@@ -69,13 +69,13 @@ probe-net: ## host egress probes only
 probe-api: ## one authenticated Myfxbook round (goldrec -source api -once)
 	$(SESSION) probe-api
 
-e2e: ## bridge smoke test against the real terminal (scripts/e2e.sh)
+e2e: ## bridge smoke test against the real terminal over nats-ws (default), then direct (scripts/e2e.sh)
 	$(SESSION) e2e
 
-e2e-goldrec: ## recorder pipeline against the real terminal, with a restart (no account needed)
+e2e-goldrec: ## recorder pipeline against the real terminal over nats-ws (default), then direct, with a restart (no account needed)
 	$(SESSION) e2e-goldrec
 
-e2e-live: ## recorder with a broker account: first live tick within LIVE_BUDGET s of container start (MT5_* set)
+e2e-live: ## recorder with a broker account over nats-ws, then direct: first live tick within LIVE_BUDGET s of container start (MT5_* set)
 	$(SESSION) env e2e-live
 
 e2e-live-nats: ## NATS transports with a broker account: login node + live tick within LIVE_BUDGET s (MT5_* set)

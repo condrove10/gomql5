@@ -156,7 +156,7 @@ the cached quote) arrives within `LIVE_BUDGET` seconds (default 60). The login
 is printed as `<login>`. A login the broker rejects stops the run at once
 (exit 23) without trying the next transport, and so does a window title
 without `Read Only` (exit 31): use the investor password. `make e2e-live-nats` runs it
-with a session log. Details: `docs/TESTING.md` §3, "With a broker account".
+with a session log (`make session` too, when `MT5_*` is set). Details: `docs/TESTING.md` §3, "With a broker account".
 
 ### Several nodes
 
@@ -553,13 +553,13 @@ make help
 | `make fuzz` | every fuzz target for `FUZZTIME` (default 20s) |
 | `make image` | build `gomql5/mt5:local` |
 | `make probe` | network probes + one Myfxbook API round (if credentials are set) |
-| `make e2e` | bridge smoke test against the real terminal |
+| `make e2e` | bridge smoke test against the real terminal, over `nats-ws` (the default) and then `direct` |
 | `make fakenats-ea` | the compiled EA against a scripted fake NATS server, default scenarios (`ONLY=…`, `MQL5=…`, `E2E_IMAGE=…`). Scenarios `w`, `n` and `v` need flags this target does not pass: use `scripts/fakenats-ea.sh` (`docs/TESTING.md` §3a) |
-| `make e2e-goldrec` | recorder pipeline against the real terminal, with a restart (no account needed) |
-| `make e2e-live` | recorder with your broker account: passes only when the account (login and server, from the `account` event), the trade-server connection, the window title and fresh ticks all hold (rules L1 to L7 in `docs/TESTING.md`), **within 1 minute** of the terminal starting (`LIVE_BUDGET`). A named run never skips |
+| `make e2e-goldrec` | recorder pipeline against the real terminal, with a restart, over `nats-ws` and then `direct` (no account needed) |
+| `make e2e-live` | recorder with your broker account, over `nats-ws` and then `direct` (a failure stops before the next): passes only when the account (login and server, from the `account` event), the trade-server connection, the window title and fresh ticks all hold (rules L1 to L7 in `docs/TESTING.md`), **within 1 minute** of the terminal starting (`LIVE_BUDGET`). A named run never skips |
 | `make session` | **everything above, in order, into one log** |
-| `make session-live` | env, image, probes, e2e-live (account-focused) |
-| `make e2e-live-nats` | the NATS transports (`nats-ws,nats-tcp`) with your broker account: the EA on the login's node, a live tick within `LIVE_BUDGET` seconds per transport (`scripts/e2e.sh --account`). Not part of `make session` |
+| `make session-live` | env, image, probes, e2e-live, e2e-live-nats (account-focused) |
+| `make e2e-live-nats` | the NATS transports (`nats-ws,nats-tcp`) with your broker account: the EA on the login's node, a live tick within `LIVE_BUDGET` seconds per transport (`scripts/e2e.sh --account`). Part of `make session`, which skips it without `MT5_*` |
 | `make clean`, `make clean-docker` | local outputs; leftover containers and Docker build cache |
 
 ### Running a session and handing it back

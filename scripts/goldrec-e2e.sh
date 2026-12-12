@@ -7,6 +7,26 @@
 #     (EA reconnect -> re-subscribe).
 #
 # Usage: scripts/goldrec-e2e.sh [options]
+#   --transport LIST    how the EA reaches goldrec: nats-ws (default), nats-tcp, direct,
+#                       or a comma list of them (e.g. nats-ws,direct), run one after the
+#                       other, each with its own --out subdirectory (OUT/<transport>),
+#                       result.txt and PASS/FAIL (and LIVE PASS) line naming the
+#                       transport. NATS is the default and preferred transport; direct
+#                       stays supported as an explicit opt-in:
+#                         nats-ws   goldrec (-transport nats -nats-url) and the EA meet on a
+#                                   nats:2.15.3 server (docker/nats/nats.conf) on the network
+#                                   <terminal>-net; the EA connects over WebSocket
+#                         nats-tcp  the same, with the EA's WebSocket port closed: it falls
+#                                   back to plain TCP
+#                         direct    goldrec listens (-transport direct -listen) and the EA
+#                                   dials it on 127.0.0.1:PORT (host networking, token auth)
+#                       nats-*: random NATS passwords per run, passed by name (never in an
+#                       argv); the users file (tools/natsusers) has node "default" and,
+#                       when MT5_LOGIN is set, the login's node (the EA's node follows the
+#                       login), both with the EA's one password. With --require-live a
+#                       failed transport stops the list (the login is not sent again);
+#                       OUT/result.txt then holds the first failure's lines plus
+#                       transport=<t>, or reason=ok when every transport passed
 #   --broker-symbol S   broker gold symbol (default XAUUSD)
 #   --source S          replay (default; synthetic fixtures, labelled) | api (needs MYFXBOOK_* env)
 #   --interval D        positioning interval (default 15s)
@@ -15,7 +35,7 @@
 #                       --require-live: 3 fresh records, the first above the last one before
 #   --timeout S         seconds per wait (default 300); with --require-live also the cap,
 #                       counted from the container start, on reaching MIN_TICKS live ticks
-#   --port P            (default 7789)
+#   --port P            goldrec's port, direct only (default 7789)
 #   --require-live      PASS only when goldrec -check-live says the expected login and server
 #                       hold, the window title agrees, and at least 3 (and MIN_TICKS)
 #                       fresh records followed (needs MT5_LOGIN/MT5_PASSWORD/MT5_SERVER);
@@ -56,46 +76,95 @@
 # rc 32 (lagging): the newest fresh record arrived more than --max-lag seconds behind
 # the broker's clock (L7), however even the pace.
 # OUT/result.txt always holds reason=, rc=, stage= and elapsed= (whole-run seconds); a failure
-# prints "FAIL reason=<r>: <why>". --require-live prints a LIVE PASS line too, with
-# max_lag=<s>s: the largest lag of the fresh records (per container with --restart).
+# prints "FAIL reason=<r>: <why>"; a pass prints "PASS <transport>: ...". --require-live
+# prints a "LIVE PASS <transport>: ..." line too, with max_lag=<s>s: the largest lag of
+# the fresh records (per container with --restart).
 # Runs $E2E_IMAGE (default gomql5/mt5:local; build with scripts/e2e.sh --build).
 set -euo pipefail
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")" # a comma list runs this script once per transport
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/lib/live.sh
 . scripts/lib/live.sh # route, expected server, image, broker, journal checks (shared with e2e.sh --account)
+# shellcheck source=scripts/lib/nats.sh
+. scripts/lib/nats.sh # the nats server, its users file, the terminal's NATS env (shared with e2e.sh)
 
 SYM=XAUUSD SOURCE=replay INTERVAL=15s MIN_TICKS=3 RESTART=0 TIMEOUT=300 PORT=7789 KEEP=0 OUT=""
 LIVE=0 SERVERS_DAT="" STATE_DIR="" LIVE_BUDGET=60 POLL=3 MAX_LAG=60
 LIVE_FRESH=3 # L4: fresh records a container must show, whatever --min-ticks says
+TRANSPORTS=nats-ws
+FWD=() # every option but --transport and --out: what each transport's run of a comma list gets
+usage_err() { echo "goldrec-e2e: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case $1 in
-    --broker-symbol) SYM=$2; shift ;;
-    --source) SOURCE=$2; shift ;;
-    --interval) INTERVAL=$2; shift ;;
-    --min-ticks) MIN_TICKS=$2; shift ;;
-    --restart) RESTART=1 ;;
-    --timeout) TIMEOUT=$2; shift ;;
-    --port) PORT=$2; shift ;;
-    --keep) KEEP=1 ;;
-    --require-live) LIVE=1 ;;
-    --live-budget) LIVE_BUDGET=$2; shift ;;
-    --max-lag) MAX_LAG=$2; shift ;;
-    --servers-dat) SERVERS_DAT=$2; shift ;;
-    --state) STATE_DIR=$2; shift ;;
+    --transport) [ -n "${2:-}" ] || usage_err "--transport needs a value"; TRANSPORTS=$2; shift ;;
+    --broker-symbol) SYM=$2; FWD+=("$1" "$2"); shift ;;
+    --source) SOURCE=$2; FWD+=("$1" "$2"); shift ;;
+    --interval) INTERVAL=$2; FWD+=("$1" "$2"); shift ;;
+    --min-ticks) MIN_TICKS=$2; FWD+=("$1" "$2"); shift ;;
+    --restart) RESTART=1; FWD+=("$1") ;;
+    --timeout) TIMEOUT=$2; FWD+=("$1" "$2"); shift ;;
+    --port) PORT=$2; FWD+=("$1" "$2"); shift ;;
+    --keep) KEEP=1; FWD+=("$1") ;;
+    --require-live) LIVE=1; FWD+=("$1") ;;
+    --live-budget) LIVE_BUDGET=$2; FWD+=("$1" "$2"); shift ;;
+    --max-lag) MAX_LAG=$2; FWD+=("$1" "$2"); shift ;;
+    --servers-dat) SERVERS_DAT=$2; FWD+=("$1" "$2"); shift ;;
+    --state) STATE_DIR=$2; FWD+=("$1" "$2"); shift ;;
     --out) OUT=$2; shift ;;
     -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
-    *) echo "goldrec-e2e: unknown option $1" >&2; exit 2 ;;
+    *) usage_err "unknown option $1" ;;
   esac
   shift
 done
+# --transport: a comma list of known names, no empty item, no repeat.
+case ",$TRANSPORTS," in *,,*) usage_err "--transport '$TRANSPORTS': empty item" ;; esac
+IFS=, read -ra TLIST <<<"$TRANSPORTS"
+seen=","
+for t in "${TLIST[@]}"; do
+  case $t in
+    nats-ws | nats-tcp | direct) ;;
+    *) usage_err "--transport: unknown transport '$t' (want nats-ws, nats-tcp or direct)" ;;
+  esac
+  case $seen in *",$t,"*) usage_err "--transport: '$t' given twice" ;; esac
+  seen="$seen$t,"
+done
+TRANSPORT=${TLIST[0]}
 TS=$(date +%Y%m%d-%H%M%S)
 OUT="${OUT:-e2e-out/goldrec-$TS}"
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+# A comma list: this script once per transport, in order, with --out
+# OUT/<transport>; each run prints its own PASS/FAIL line. With --require-live
+# the first failure stops the list (the login is not sent again). The exit
+# status is the first failure's rc, and OUT/result.txt that run's lines plus
+# transport=<t>, or reason=ok once every transport passed.
+if [ ${#TLIST[@]} -gt 1 ]; then
+  rm -f "$OUT/result.txt"
+  passed="" failed="" first=0 t0=$SECONDS
+  for t in "${TLIST[@]}"; do
+    rc=0
+    bash "$SELF" ${FWD[@]+"${FWD[@]}"} --transport "$t" --out "$OUT/$t" || rc=$?
+    if [ "$rc" = 0 ]; then passed+=" $t"; continue; fi
+    failed+=" $t"
+    if [ "$first" = 0 ]; then
+      first=$rc
+      { cat "$OUT/$t/result.txt" 2>/dev/null || printf 'reason=unclassified\nrc=%s\n' "$rc"; echo "transport=$t"; } >"$OUT/result.txt"
+    fi
+    if [ "$LIVE" = 1 ]; then
+      echo "[goldrec-e2e] stopped: --require-live starts no further transport after a failure (the login is not sent again)"
+      break
+    fi
+  done
+  echo "[goldrec-e2e] summary: passed:${passed:- none}; failed:${failed:- none}"
+  [ "$first" != 0 ] || printf 'reason=ok\nrc=0\nstage=all\nelapsed=%s\ntransport=%s\n' "$((SECONDS - t0))" "$TRANSPORTS" >"$OUT/result.txt"
+  exit "$first"
+fi
 rm -f "$OUT/result.txt" # a reused --out must not report the previous run's result
 for d in data state; do [ ! -e "$OUT/$d" ] || mv "$OUT/$d" "$OUT/$d.old-$TS"; done # and must not count its data or route
 DATA=$OUT/data
-IMAGE=${E2E_IMAGE:-gomql5/mt5:local} NAME=gomql5-goldrec-$TS TOKEN=goldrec-e2e APP_PID="" FOLLOW_PID=""
+IMAGE=${E2E_IMAGE:-gomql5/mt5:local} NAME=gomql5-goldrec-$TS-$TRANSPORT TOKEN=goldrec-e2e APP_PID="" FOLLOW_PID=""
+# nats-*: the nats server, its network and address, the run's passwords (start_nats).
+NATS_C="" NATS_NET="" NATS_ADDR="" EAP="" GOP=""
 say() { echo "[goldrec-e2e] $*"; }
 now() { echo "$SECONDS"; } # the clock every wait reads
 lines() { [ -f "$1" ] && wc -l <"$1" || echo 0; }
@@ -165,6 +234,16 @@ collect() {
     scripts/mt5ctl.sh -c "$NAME" -o "$OUT" logs terminal 400 >"$OUT/terminal.log" 2>&1 || true
     scripts/mt5ctl.sh -c "$NAME" -o "$OUT" logs compile >"$OUT/compile.log" 2>&1 || true
   fi
+  [ -z "$NATS_C" ] || docker logs "$NATS_C" >"$OUT/nats.log" 2>&1 || true
+}
+# stop_nats: the nats server, then its network once the terminal (--rm) is
+# gone: docker cannot remove a network that still has an endpoint.
+stop_nats() {
+  [ -z "$NATS_C" ] || docker rm -f "$NATS_C" >/dev/null 2>&1 || true
+  [ -n "$NATS_NET" ] || return 0
+  local _
+  for _ in $(seq 1 30); do docker inspect "$NAME" >/dev/null 2>&1 || break; sleep 1; done
+  docker network rm "$NATS_NET" >/dev/null 2>&1 || say "network $NATS_NET not removed (docker network rm $NATS_NET)"
 }
 norm=0 # the exit status the script ends with: cleanup sets it
 cleanup() {
@@ -177,11 +256,16 @@ cleanup() {
   collect
   [ -n "$APP_PID" ] && kill -INT "$APP_PID" 2>/dev/null && wait "$APP_PID" 2>/dev/null || true
   [ -z "$FOLLOW_PID" ] || kill "$FOLLOW_PID" 2>/dev/null || true # the follower of the container's log
-  if [ $KEEP = 1 ]; then say "--keep: terminal left running as $NAME (state not promoted: its save is not final)"; return 0; fi
+  if [ $KEEP = 1 ]; then
+    say "--keep: terminal left running as $NAME (state not promoted: its save is not final)"
+    [ -z "$NATS_C" ] || say "--keep: nats server $NATS_C and network $NATS_NET left running too (the terminal needs them)"
+    return 0
+  fi
   docker stop -t 30 "$NAME" >/dev/null 2>&1 || true
   if [ $LIVE = 1 ] && [ -n "$STATE_DIR" ] && [ "$(head -1 "$OUT/result.txt" 2>/dev/null)" = reason=ok ]; then
     promote_state
   fi
+  stop_nats
 }
 trap 'cleanup; exit "$norm"' EXIT
 
@@ -190,7 +274,7 @@ trap 'cleanup; exit "$norm"' EXIT
 # EXPECT_SERVER.
 preflight_live() {
   live_preflight_env --require-live
-  live_preflight_port "$PORT"
+  [ "$TRANSPORT" != direct ] || live_preflight_port "$PORT" # direct: host networking on PORT
   live_preflight_image
   live_preflight_broker
   say "preflight: today is $(date -u +%A) (UTC); evidence decides whether the market is open, not this note"
@@ -201,9 +285,40 @@ if [ $LIVE = 1 ]; then
 else
   docker image inspect "$IMAGE" >/dev/null 2>&1 || live_fail image_stale 15 "$IMAGE missing (scripts/e2e.sh --build)"
 fi
+# start_nats (nats-*): the nats server on the network NAME-net, where the
+# terminal reaches it by name; goldrec, on the host, through port 4222
+# published on 127.0.0.1. The EA's node follows the login ("default" while
+# the terminal logs in, then the login's), so with MT5_LOGIN set the users
+# file has both nodes, sharing the EA's one password. Passwords and the login
+# go by name or environment only (scripts/lib/nats.sh). Sets NATS_ADDR and
+# NATS_TERM_ENV.
+start_nats() {
+  local nodes=default
+  if [[ "${MT5_LOGIN:-}" =~ ^[0-9]+$ ]] && [ "$((10#$MT5_LOGIN))" -gt 0 ]; then nodes="default $((10#$MT5_LOGIN))"; fi
+  EAP=$(nats_randhex) GOP=$(nats_randhex)
+  go build -o "$OUT/natsusers" ./tools/natsusers
+  nats_users_conf "$OUT/natsusers" "$OUT/users.conf" "$nodes"
+  docker network create "$NAME-net" >/dev/null || live_fail unclassified 1 "docker network create $NAME-net failed"
+  NATS_NET="$NAME-net" NATS_C="$NAME-nats"
+  nats_passvars "$nodes" "$OUT/nats-ea-pass.names"
+  nats_run "$NATS_C" "$NATS_NET" 127.0.0.1::4222 "$OUT/users.conf" "$nodes" "$EAP" "$GOP" ||
+    live_fail unclassified 1 "docker run $NATS_C failed"
+  nats_wait_ready "$NATS_C" 60 "$POLL" || live_fail unclassified 1 "$NATS_ERR"
+  NATS_ADDR=$(nats_addr "$NATS_C")
+  [ -n "$NATS_ADDR" ] || live_fail unclassified 1 "no published port for $NATS_C 4222"
+  nats_terminal_env "$NATS_C" "$(nats_ws_port "$TRANSPORT")"
+}
 go build -o "$OUT/goldrec" ./apps/goldrec
-GOBRIDGE_TOKEN=$TOKEN "$OUT/goldrec" -out "$DATA" -source "$SOURCE" -interval "$INTERVAL" \
-  -transport direct -listen "127.0.0.1:$PORT" -broker-symbol "$SYM" >"$OUT/goldrec.log" 2>&1 &
+if [ "$TRANSPORT" = direct ]; then
+  LINK="127.0.0.1:$PORT (direct)"
+  GOBRIDGE_TOKEN=$TOKEN "$OUT/goldrec" -out "$DATA" -source "$SOURCE" -interval "$INTERVAL" \
+    -transport direct -listen "127.0.0.1:$PORT" -broker-symbol "$SYM" >"$OUT/goldrec.log" 2>&1 &
+else
+  start_nats
+  LINK="nats://$NATS_ADDR ($TRANSPORT)"
+  NATS_GO_USER=go NATS_GO_PASS=$GOP "$OUT/goldrec" -out "$DATA" -source "$SOURCE" -interval "$INTERVAL" \
+    -transport nats -nats-url "nats://$NATS_ADDR" -broker-symbol "$SYM" >"$OUT/goldrec.log" 2>&1 &
+fi
 APP_PID=$!
 
 start_terminal() {
@@ -217,9 +332,15 @@ start_terminal() {
     acct+=(-v "$OUT/state:/gomql5-state" -e GOMQL5_STATE_DIR=/gomql5-state)
   fi
   STAGE=$RUN_LABEL
-  # goldrec listens for the direct link; the image's default transport is nats.
-  docker run -d --rm --name "$NAME" --network host --shm-size 512m "${acct[@]}" \
-    -e GOBRIDGE_TRANSPORT=direct -e GOBRIDGE_TOKEN=$TOKEN -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT="$PORT" "$IMAGE" >/dev/null
+  if [ "$TRANSPORT" = direct ]; then
+    # goldrec listens for the direct link (opt-in: the image's default transport is nats).
+    docker run -d --rm --name "$NAME" --network host --shm-size 512m "${acct[@]}" \
+      -e GOBRIDGE_TRANSPORT=direct -e GOBRIDGE_TOKEN=$TOKEN -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT="$PORT" "$IMAGE" >/dev/null
+  else
+    # nats-*: on the nats server's network; the EA password by name (NATS_TERM_ENV).
+    NATS_EA_PASS=$EAP docker run -d --rm --name "$NAME" --network "$NATS_NET" --shm-size 512m "${acct[@]}" \
+      "${NATS_TERM_ENV[@]}" "$IMAGE" >/dev/null
+  fi
   # --rm removes the container once the entrypoint exits, so keep its log as it is written.
   : >"$OUT/container-follow.log" # a reused --out: the previous run's lines do not count
   docker logs -f "$NAME" >>"$OUT/container-follow.log" 2>&1 &
@@ -458,7 +579,7 @@ live_pass() {
   fi
   image=$(image_id) || true
   build=$(grep -o '"build":[0-9]*' "$DATA/events.jsonl" 2>/dev/null | tail -1 | cut -d: -f2) || true
-  say "LIVE PASS: server=$(account_field server) symbol=$SYM fresh=$fresh first_live=$first max_lag=$lag image=${image:-?} build=${build:-?} company=$(account_field company)"
+  say "LIVE PASS $TRANSPORT: server=$(account_field server) symbol=$SYM fresh=$fresh first_live=$first max_lag=$lag image=${image:-?} build=${build:-?} company=$(account_field company)"
 }
 # live_note: after a LIVE PASS, one note when a stage's first live tick came more than
 # 30 s after its container started (the target; LIVE_BUDGET is the limit). With
@@ -472,7 +593,7 @@ live_note() {
   [ -z "$slowest" ] || say "note: first live tick after ${slowest}s (target 30s)"
 }
 
-say "goldrec on 127.0.0.1:$PORT (source=$SOURCE, broker symbol $SYM); terminal $NAME"
+say "goldrec on $LINK (source=$SOURCE, broker symbol $SYM); terminal $NAME"
 : >"$OUT/timings.txt"
 if [ -n "$STATE_DIR" ]; then seed_state; fi
 start_terminal
@@ -504,7 +625,7 @@ if [ $RESTART = 1 ]; then
   fi
 fi
 sleep 2 # let one flush/status cycle pass
-say "PASS: $(lines "$DATA/prices.jsonl") ticks, $(lines "$DATA/sentiment.jsonl") positioning observations, $(grep -c terminal_connected "$DATA/events.jsonl") connections"
+say "PASS $TRANSPORT: $(lines "$DATA/prices.jsonl") ticks, $(lines "$DATA/sentiment.jsonl") positioning observations, $(grep -c terminal_connected "$DATA/events.jsonl") connections"
 if grep -q '"trade_server_connected":false' "$DATA/prices.jsonl"; then
   say "      NOTE: terminal had no trade-server connection: ticks are cached quotes, not live prices"
 fi
