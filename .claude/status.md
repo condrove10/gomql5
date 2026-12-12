@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Gate: live-account NATS e2e merged (b6eb8b7), make session all PASS; Build: goldrec NATS (G1-G4) + NATS default everywhere (D1-D2) | ATTENDED | On | 2026-12-11 |
+| NATS bridge (EA ws/tcp + Go nats.go) | Finish: gate all PASS, .env.example NATS vars, branch pushed, PR into main, merged worktrees removed | ATTENDED | On | 2026-12-12 |
 | CODEX session-6 review: diff + claim parity | Done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
@@ -15,33 +15,13 @@ gitGraph
   commit id: "d638bd2 main"
   branch "feat/nats-bridge"
   commit id: "67d9430 merge nats-go + nats-ea"
-  commit id: "f0d371d status"
-  branch "test/t1"
-  commit id: "c86377e T1"
-  checkout "feat/nats-bridge"
-  branch "test/t2"
-  commit id: "e071cb4 T2"
-  checkout "feat/nats-bridge"
-  branch "test/t3"
-  commit id: "41113d5 T3"
-  checkout "feat/nats-bridge"
-  branch "test/t4"
-  commit id: "10eb460 T4"
+  commit id: "15d06c8 finish goldrec NATS"
+  commit id: "5da0014 env NATS vars"
 ```
 
 | Worktree path | Branch | Task | Stage | Last commit | Next step | Tier |
 |---|---|---|---|---|---|---|
-| /home/condrove10/github/gomql5 | feat/nats-bridge (local only) | NATS bridge | Finish | 80f8967 maps: NATS transport in the area maps | user: push/PR decision | top |
-| /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-1 | test/t1 | T1 | Merged | 558f370 client: pin both subDenied guards and fix a lifecycle failure message | - | - |
-| /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-2 | test/t2 | T2 | Merged | 3adb1e9 client: build wire EA replies and events from the EA source, test decoder limits | - | - |
-| /home/condrove10/github/gomql5/.claude/worktrees/wf_371fc187-cca-3 | test/t3 | T3 | Merged | ecb8309 ea: fakenats checks tested without a terminal, heartbeat hellos checked, usage errors before docker | - | - |
-| /home/condrove10/github/gomql5/.claude/worktrees/t4 | test/t4 | T4 | Merged | 0663e3e tooling: e2eprobe clients and restart time the discover reply against the heartbeat | - | - |
-| /home/condrove10/github/gomql5/.claude/worktrees/fix-f12 | fix/f12 | F1+F2 | Merged | b8dff19 nats: reserve node ids hello and bye; warn on a present heartbeat_ms 0 | - | - |
-| /home/condrove10/github/gomql5/.claude/worktrees/fix-f3 | fix/f3 | F3 | Merged | d988e51 tooling: discover and a request behind it in wire order; global discover documented | - | - |
-| /home/condrove10/github/gomql5/.claude/worktrees/fix-f4 | fix/f4 | F4 | Merged | aaea116 tests: pin the F4 refusal block, the MAX_FRAME boundary and the refused ping | - | - |
-| /home/condrove10/github/gomql5/.claude/worktrees/fix-f56 | fix/f56 | F5+F6 | Merged | 0eb42b2 client: pin that NewServer failures and Server.Close remove the status listener | - | - |
-| /home/condrove10/github/gomql5-nats-go | feat/nats-go | N2-N4 | Merged | d4b2c59 examples: -transport nats and -nats-url for examples/basic | - | - |
-| /home/condrove10/github/gomql5-nats-ea | feat/nats-ea | N5-N7 | Merged | 9bc02aa ea: nats.conf and entrypoint presets for the NATS transport | - | - |
+| /home/condrove10/github/gomql5 | feat/nats-bridge (pushed, PR into main) | NATS bridge | Finish (done) | 5da0014 tooling: add the NATS variables to .env.example | user: review and merge the PR | top |
 
 ## Tasks
 
@@ -138,6 +118,11 @@ gitGraph
 | 2026-12-11 | F1+F2 one branch (both change the hello), F3, F4, F5+F6 parallel worktrees under .claude/worktrees/fix-*; terminal steps serialized | Overlap in PublishHello/natsbridge hello | Agent, reported |
 | 2026-12-12 | goldrec NATS live run and e2e-live-nats join default `make session` | Answer 1 | User |
 | 2026-12-12 | NATS is the default and preferred transport everywhere (EA input, entrypoint, compose base, examples/basic, e2eprobe, goldrec, e2e.sh, goldrec-e2e.sh, session, docs); direct stays supported and tested as opt-in (compose overlay docker-compose.direct.yml) | Answer 2 ("NATS default and preferred everywhere") | User (direct kept: agent, reported) |
+| 2026-12-12 | Push feat/nats-bridge to origin and open a PR into main | Answer 1 ("yes") | User |
+| 2026-12-12 | Remove the 13 merged worktrees and their branches | Answer 2 ("yes"; all merged, nothing unmerged) | User |
+| 2026-12-12 | Write the NATS block into .env.example (permission rule blocked it before) | Answer 3 ("write") | User |
+| 2026-12-12 | Keep mt5-state/servers.dat and .verified modified; no discard | Answer 4 rule ("discard only if passwords"); 0 hits for login, MT5/VNC/Myfxbook passwords and token, latin and UTF-16 | User rule, check by agent |
+| 2026-12-12 | Ultracode dynamic workflow on | Phrase in the user reply | User |
 
 ## Assumptions
 
