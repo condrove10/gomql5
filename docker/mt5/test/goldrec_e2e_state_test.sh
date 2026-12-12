@@ -78,6 +78,7 @@ EOF
 # The fake recorder: one connection, a trade server, ticks unless FAKE_NO_TICKS
 # is set, and enough positioning observations; then it runs until interrupted.
 # -check-live: its verdict, ok unless FAKE_CHECK or FAKE_NO_TICKS says otherwise.
+# A recording run writes its arguments to $STUB_OUT/goldrec-args.
 # Perl, not bash: an async bash job ignores SIGINT, which the script sends.
 cat >"$T/fake-goldrec" <<'PERL'
 #!/usr/bin/perl
@@ -91,6 +92,7 @@ if (($ARGV[0] // '') eq '-check-live') {
   print "$c->[1]\n";
   exit $c->[0];
 }
+if (open my $a, '>', "$ENV{STUB_OUT}/goldrec-args") { print $a "@ARGV\n"; close $a }
 my $out;
 for my $i (0 .. $#ARGV) { $out = $ARGV[$i + 1] if $ARGV[$i] eq '-out' }
 mkdir $out;
@@ -122,7 +124,7 @@ echo "file bytes" >"$T/explicit.dat"
 run_script() {
   O=$(mktemp -d "$T/out.XXXXXX")
   PATH="$T/bin:$PATH" STUB_OUT="$O" STUB_IMG="$image" E2E_IMAGE=stub/image \
-    MT5_LOGIN="$LOGIN" MT5_PASSWORD="$PW" MT5_SERVER="$SRV" MT5_EXPECT_SERVER= \
+    MT5_LOGIN="$LOGIN" MT5_PASSWORD="$PW" MT5_SERVER="$SRV" MT5_EXPECT_SERVER='' \
     bash "$tree/scripts/goldrec-e2e.sh" --out "$O/run" --min-ticks 1 --timeout 30 "$@" >"$O/console.txt" 2>&1
   RC=$?
 }
@@ -145,6 +147,9 @@ same "verified PASS: seeded from the verified file" "$(cat "$O/state-seen")" "se
 same "verified PASS: promoted bytes" "$(cat "$st/servers.dat")" "terminal saved routes"
 same "verified PASS: marker" "$(cat "$st/servers.dat.verified")" "$(printf 'server=%s\nsha256=%s' "$SRV" "$(sha "$st/servers.dat")")"
 has "verified PASS: LIVE PASS line" "$O/console.txt" "LIVE PASS"
+# The terminal here runs GOBRIDGE_TRANSPORT=direct, so the recorder must opt
+# into direct (its default is nats, where -listen is a usage error).
+has "recorder opts into direct" "$O/goldrec-args" "-transport direct -listen 127.0.0.1:"
 
 # Live PASS with no verified state (an explicit file): the marker is not
 # trusted, so the run's copy starts empty; PASS still promotes the new bytes.

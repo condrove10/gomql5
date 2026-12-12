@@ -21,13 +21,13 @@ Paid API pilot (60 s, 1,440 outlook requests a day plus logins, under the
 documented 2,880 allowance):
 
 ```bash
-MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… GOBRIDGE_TOKEN=… bin/goldrec -source api -entitlement paid -interval 60s -budget 2880 -listen :7788 -out goldrec-data
+MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… NATS_GO_PASS=… bin/goldrec -source api -entitlement paid -interval 60s -budget 2880 -nats-url nats://127.0.0.1:4222 -out goldrec-data
 ```
 
 Free pilot (100 requests a day per the docs, so about 15 min):
 
 ```bash
-MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… bin/goldrec -source api -entitlement free -interval 15m -budget 100 -listen "" -out goldrec-data
+MYFXBOOK_EMAIL=… MYFXBOOK_PASSWORD=… bin/goldrec -source api -entitlement free -interval 15m -budget 100 -nats-url "" -out goldrec-data
 ```
 
 One authenticated probe (login plus one outlook, then exit):
@@ -47,12 +47,29 @@ count as `quarantined=`.
 No vendor access: synthetic fixtures, labelled `source_mode:"replay"`:
 
 ```bash
-GOBRIDGE_TOKEN=… bin/goldrec -source replay -interval 15s
+NATS_GO_PASS=… bin/goldrec -source replay -interval 15s
 ```
 
-The broker side is the usual container (`docker compose up`, or
-`docker run … gomql5/mt5:local`) with `MT5_LOGIN`/`MT5_PASSWORD`/`MT5_SERVER`
-set and `GOBRIDGE_PORT` pointing at goldrec. Use `-broker-symbol` for brokers
+The EA reaches goldrec over NATS by default: both connect to `-nats-url`, and
+the EA's hello reaches goldrec through `mt5/natsbridge` (docs/protocol.md,
+"NATS transport"). The broker side is the usual container (`docker compose
+up`, or `docker run … gomql5/mt5:local`) with `MT5_LOGIN`/`MT5_PASSWORD`/
+`MT5_SERVER` set and `GOBRIDGE_TRANSPORT=nats` plus the `NATS_*` settings of
+`docker/mt5/entrypoint.sh`. Run one controlling Go process per NATS server:
+goldrec subscribes to ticks after each `Accept`, and another Go process that
+starts (`natsbridge.NewServer` sends `discover`) clears those subscriptions
+on every node without telling goldrec. goldrec then re-subscribes only
+through its quiet resync, and only while the terminal reaches its trade
+server.
+
+Direct stays supported as an explicit opt-in: the EA dials goldrec, which
+listens on `-listen` and needs `GOBRIDGE_TOKEN`; the container then runs with
+`GOBRIDGE_TRANSPORT=direct` and `GOBRIDGE_HOST`/`GOBRIDGE_PORT` pointing at
+goldrec:
+
+```bash
+GOBRIDGE_TOKEN=… bin/goldrec -transport direct -listen :7788 -source replay -interval 15s
+``` Use `-broker-symbol` for brokers
 that call gold `GOLD`, `XAUUSD.r` and so on. If the symbol is missing, goldrec
 logs the `*XAU*,*GOLD*` candidates and records a `broker_symbol_unavailable`
 event.
@@ -69,13 +86,16 @@ per process.
 | `-budget` | `100` | vendor requests per rolling 24 h. Every login, outlook and failed request counts. |
 | `-ledger` | `<out>/ledger.log` | persistent request ledger |
 | `-entitlement` | `unknown` | written on every record as declared, never inferred |
-| `-listen` | `:7788` | EA address. Empty disables prices. |
+| `-transport` | `nats` | `nats` (default: EA and goldrec both connect to `-nats-url`) or `direct` (opt-in: the EA dials `-listen`) |
+| `-nats-url` | `nats://127.0.0.1:4222` | NATS server for `-transport nats`. Empty disables prices. Reconnects forever (1 s apart); the first connect must succeed. |
+| `-listen` | `:7788` | `-transport direct` only: the address the EA dials. Empty disables prices. Setting it with `-transport nats` is a usage error (exit 1). |
 | `-broker-symbol` | `XAUUSD` | broker gold symbol |
 | `-provider-symbol` | `XAUUSD` | symbol name in the Myfxbook response |
 | `-out` | `goldrec-data` | data directory |
 | `-once`, `-duration` | | probe, or a bounded run |
 | `MYFXBOOK_EMAIL`, `MYFXBOOK_PASSWORD` | | vendor login. Never logged or archived. |
-| `GOBRIDGE_TOKEN` | | EA shared token |
+| `NATS_GO_USER`, `NATS_GO_PASS` | `go`, empty | NATS login for `-transport nats` (the connection is named `goldrec`). Never logged. |
+| `GOBRIDGE_TOKEN` | | EA shared token, `-transport direct` only (required there) |
 
 ### Judge a live run: `-check-live`
 

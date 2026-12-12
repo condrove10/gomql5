@@ -89,8 +89,8 @@ build: ## build the example and the recorder into bin/
 	go build -o bin/basic ./examples/basic
 	go build -o bin/goldrec ./apps/goldrec
 
-goldrec: build ## run the recorder locally (replay positioning, EA on :7788); ARGS=... to override
-	GOBRIDGE_TOKEN=$${GOBRIDGE_TOKEN:-dev-token} bin/goldrec $(or $(ARGS),-source replay -interval 15s -listen :7788)
+goldrec: build ## run the recorder locally (replay positioning, EA over NATS at nats://127.0.0.1:4222, NATS_GO_PASS from env); ARGS=... to override (direct: ARGS='-transport direct -listen :7788 ...' plus GOBRIDGE_TOKEN)
+	bin/goldrec $(or $(ARGS),-source replay -interval 15s)
 
 fakenats-ea: ## the compiled EA against a scripted fake NATS server, scenarios a-k,y,z (ONLY=a,c MQL5=dir E2E_IMAGE=tag)
 	scripts/fakenats-ea.sh $(if $(ONLY),--only $(ONLY)) $(if $(MQL5),--mql5 $(MQL5))

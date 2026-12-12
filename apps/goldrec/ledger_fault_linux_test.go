@@ -40,7 +40,7 @@ func TestPersistentLedgerFaultExitsOne(t *testing.T) {
 	}
 
 	cmd := exec.Command(os.Args[0], "-source=api", "-api-base="+srv.URL+"/api", "-interval=50ms", "-budget=1000",
-		"-listen=", "-duration=10s", "-out="+dir)
+		"-transport=direct", "-listen=", "-duration=10s", "-out="+dir)
 	cmd.Env = append(os.Environ(), "GOLDREC_TEST_RUN_MAIN=1", "MYFXBOOK_EMAIL=e@example.invalid", "MYFXBOOK_PASSWORD=pw")
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
