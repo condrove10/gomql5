@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Finish: T1-T4 + F1-F6 merged on feat/nats-bridge; final gate PASS; docs + maps done | ATTENDED | On | 2026-12-11 |
+| NATS bridge (EA ws/tcp + Go nats.go) | Gate: live-account NATS e2e merged (b6eb8b7), make session all PASS; goldrec NATS plan G1-G4 awaiting approval | ATTENDED | On | 2026-12-11 |
 | CODEX session-6 review: diff + claim parity | Done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
@@ -71,6 +71,13 @@ gitGraph
 | F6 | Heartbeat-failed close wraps ErrClosed (`%w: %w`) | `mt5/server.go` pingLoop | unskip TestNATSOutageLongerThanPingInterval (fails first); direct tests unchanged | cheap (exact) | Done |
 | R | Opus review of squashed diff F1-F6 (1 important = gate gap, fixed by run; 2 nits fixed ea2aa28, 36f071f); full gate; maps | feat/nats-bridge | make check, shell 24, e2e direct/nats-ws/nats-tcp all checks, fakenats 29 + w/n/v, 197 anchors | top + cheap | Done |
 | N8-N10 | compose NATS service review (no mismatch), e2e transports (T4), docs + maps | 51112c3, 80f8967 | anchors one hit | cheap | Done |
+| L1 | Live-account support for NATS in e2e.sh (--account, scripts/lib/live.sh, e2eprobe -live, read-only guard L3 rc 31 on the title mode segment) | `scripts/e2e.sh`, `scripts/lib/live.sh`, `tools/e2eprobe` | 160 stub checks fail-first; live: PASS nats-ws, PASS nats-tcp (FTMO-Demo, BTCUSD, Read Only) | top + cheap | Done (merged b6eb8b7) |
+| L2 | session fuzz lists tracked fuzz tests only | `scripts/session.sh` | fuzz FAIL with nested worktrees -> PASS | top | Done (8088a55) |
+| L3 | Myfxbook authenticated probe | `make probe-api` | PASS: login + outlook, XAUUSD 51/49, budget_used=2 | - | Done (docs pending) |
+| G1 | record.Config.Server -> Accept-only interface; NATS recorder tests on embedded nats-server | `apps/goldrec/record` | fail-first NATSFakeEA tests | top | Proposed |
+| G2 | goldrec -transport direct|nats, -nats-url, NATS_GO_USER/PASS | `apps/goldrec/main.go` | flag tests fail-first | top | Proposed |
+| G3 | goldrec-e2e.sh --transport; shared scripts/lib/nats.sh | `scripts/goldrec-e2e.sh`, `scripts/e2e.sh` | stub tests; real nats-ws/tcp no account + --require-live | top + cheap | Proposed |
+| G4 | Docs + maps (apps.md stale mustServer) | `docs/goldrec.md`, README, `.claude/maps/apps.md` | anchors one hit | cheap | Proposed |
 | C1-C4 | Symbol retry, health poll, server_time, -check-live | `apps/goldrec/record/` | FakeEA tests, injected bugs | top, cheap (C3) | Done |
 | C5-C11, C16 | Live classifier, reasons, preflight, state promotion, title | `scripts/goldrec-e2e.sh` | Stub tests, injected bugs, real runs | top, cheap (C7, C10, C11) | Done |
 | C12-C14 | No silent skip, .env lint, state status | `scripts/session.sh`, `scripts/envlint.sh`, `Makefile` | Shell tests, injected bugs | cheap | Done |
