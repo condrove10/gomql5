@@ -14,7 +14,7 @@
 #   probe-api    goldrec -source api -once        (needs MYFXBOOK_EMAIL/MYFXBOOK_PASSWORD; else skipped)
 #   e2e          scripts/e2e.sh --transport nats-ws,direct (bridge smoke test: NATS, the
 #                default and preferred transport, then direct, which stays covered)
-#   e2e-goldrec  scripts/goldrec-e2e.sh --transport nats-ws,direct on EURUSD with a restart
+#   e2e-goldrec  scripts/goldrec-e2e.sh --transport nats-ws,direct on $BROKER_SYMBOL with a restart
 #                (pipeline; works without an account)
 #   e2e-live     scripts/goldrec-e2e.sh --require-live --transport nats-ws,direct on
 #                $BROKER_SYMBOL with a restart (the recorder live over NATS, then direct;
@@ -205,7 +205,7 @@ s_e2e() { scripts/e2e.sh --transport "$SESSION_TRANSPORTS" --timeout "$E2E_TIMEO
 s_e2e_goldrec() {
   # Runs with no account on purpose (the pipeline check works on cached quotes).
   env -u MT5_LOGIN -u MT5_PASSWORD -u MT5_SERVER \
-    scripts/goldrec-e2e.sh --transport "$SESSION_TRANSPORTS" --broker-symbol EURUSD --min-ticks 1 --restart \
+    scripts/goldrec-e2e.sh --transport "$SESSION_TRANSPORTS" --broker-symbol "$BROKER_SYMBOL" --min-ticks 1 --restart \
     --timeout "$E2E_TIMEOUT" --out "$OUT/e2e-goldrec"
 }
 # need_account STEP: 0 when MT5_LOGIN/MT5_PASSWORD/MT5_SERVER are set. Else a
