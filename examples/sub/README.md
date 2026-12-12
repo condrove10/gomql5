@@ -22,9 +22,11 @@ One line:
 `time_msc` is the broker clock. `recv_ms` is the local UTC time the bridge read
 the tick; it is absent when the field is zero.
 
-The command subscribes to every name before it prints, and it does not
-unsubscribe on exit: a subscription lives in the terminal and a later command
-can read it. Use `examples/unsub` to remove one, or stop the EA to end them all.
+The command subscribes to every name before it prints and does not unsubscribe
+on exit. Over NATS (the default) the next command's discover clears the
+subscriptions, so a later command starts with none; over `-transport direct`
+they last until the EA reconnects. Use `examples/unsub` to remove one, or stop
+the EA to end them all.
 
 Exit codes: 0 when the count or the time limit is reached or you press Ctrl-C,
 2 on a usage error, 1 when the bridge fails.

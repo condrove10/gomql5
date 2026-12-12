@@ -14,7 +14,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"log"
 	"os"
 	"os/signal"
 	"sort"
@@ -41,9 +40,8 @@ type quote struct {
 
 // model is the whole screen state. It holds no lock: only Update changes it.
 type model struct {
-	ctx    context.Context
-	term   *mt5.Terminal
-	closeA func()
+	ctx  context.Context
+	term *mt5.Terminal
 
 	hello   protocol.Hello
 	ti      mt5.TerminalInfo
@@ -52,16 +50,18 @@ type model struct {
 	brokerS int64
 	drops   uint64
 
-	symbols []string
-	board   map[string]quote
-	subs    map[string]bool
-	idx     int
-	ticks   []mt5.Tick
-	note    string
-	err     error
-	width   int
-	height  int
-	quit    bool
+	symbols                    []string
+	board                      map[string]quote
+	subs                       map[string]bool // what the EA streams now
+	added                      map[string]bool // what this screen subscribed
+	pendingBoard, pendingStats bool
+	idx                        int
+	ticks                      []mt5.Tick
+	note                       string
+	err                        error
+	width                      int
+	height                     int
+	quit                       bool
 }
 
 // msg types from the commands.
@@ -81,15 +81,19 @@ type (
 	}
 	noteMsg struct {
 		text string
-		sub  string // one symbol, when the action was for one
-		on   bool   // subscribe (else unsubscribe) for sub and all
-		all  bool   // the whole board
+		sub  string          // one symbol, when the action was for one
+		on   bool            // subscribe (else unsubscribe) for sub and all
+		ok   map[string]bool // per symbol result of a batch
 		err  error
 	}
 	tickTimerMsg struct{}
 )
 
-func main() {
+func main() { os.Exit(realMain()) }
+
+// realMain runs the screen and returns the exit code, so every defer (cleanup,
+// close, signal stop) runs before the process exits.
+func realMain() int {
 	var (
 		o       conn.Options
 		symbols = flag.String("symbols", "", "symbols on the board, comma separated (default: Market Watch, else the first 15)")
@@ -107,13 +111,18 @@ func main() {
 
 	term, closeAll, err := o.Open(ctx)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, "tui:", err)
+		return 1
 	}
 	defer closeAll()
 
-	m := &model{ctx: ctx, term: term, closeA: closeAll, board: map[string]quote{}, subs: map[string]bool{}}
+	m := &model{
+		ctx: ctx, term: term,
+		board: map[string]quote{}, subs: map[string]bool{}, added: map[string]bool{},
+	}
 	if err := m.load(ctx); err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, "tui:", err)
+		return 1
 	}
 	for _, name := range split(*symbols) {
 		if !m.has(name) {
@@ -122,17 +131,20 @@ func main() {
 	}
 	for _, name := range split(*sub) {
 		if err := term.SubscribeTicks(ctx, name); err != nil {
-			log.Fatalf("subscribe %s: %v", name, err)
+			fmt.Fprintf(os.Stderr, "tui: subscribe %s: %v\n", name, err)
+			return 1
 		}
 		m.subs[name] = true
+		m.added[name] = true
 	}
-	// Leave the terminal as found: the screen shows what is subscribed now.
-	defer m.unsubscribeAll()
+	// On exit remove the subscriptions this screen made; ones it found stay.
+	defer m.cleanup()
 
 	if _, err := tea.NewProgram(m).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "tui:", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 // load reads the hello, terminal, account and board once, before the screen
@@ -180,8 +192,9 @@ func (m *model) has(name string) bool {
 	return false
 }
 
-func (m *model) unsubscribeAll() {
-	for name := range m.subs {
+// cleanup removes the subscriptions this screen made and leaves the others.
+func (m *model) cleanup() {
+	for name := range m.added {
 		_ = m.term.UnsubscribeTicks(context.Background(), name)
 	}
 }
@@ -200,6 +213,25 @@ func (m *model) waitTick() tea.Cmd {
 		}
 		return tickMsg(tk)
 	}
+}
+
+// startBoard asks for the board unless a read is already on the way, so slow
+// calls do not pile up.
+func (m *model) startBoard() tea.Cmd {
+	if m.pendingBoard {
+		return nil
+	}
+	m.pendingBoard = true
+	return m.refreshBoard()
+}
+
+// startStats is startBoard for the stats.
+func (m *model) startStats() tea.Cmd {
+	if m.pendingStats {
+		return nil
+	}
+	m.pendingStats = true
+	return m.refreshStats()
 }
 
 // refreshBoard asks the terminal for the quote of every symbol on the board.
@@ -268,7 +300,37 @@ func (m *model) setSub(name string, on bool) tea.Cmd {
 		if err != nil {
 			return noteMsg{text: fmt.Sprintf("%s %s failed", verb, name), err: err}
 		}
-		return noteMsg{text: verb + " " + name, sub: name, on: on}
+		return noteMsg{text: verb + " " + name, sub: name, on: on, ok: map[string]bool{name: true}}
+	}
+}
+
+// setSubAll subscribes or unsubscribes every symbol on the board and reports
+// one result per symbol, so a partial batch still updates the screen.
+func (m *model) setSubAll(on bool) tea.Cmd {
+	names := append([]string(nil), m.symbols...)
+	return func() tea.Msg {
+		ok := make(map[string]bool, len(names))
+		var firstErr error
+		for _, name := range names {
+			var err error
+			if on {
+				err = m.term.SubscribeTicks(m.ctx, name)
+			} else {
+				err = m.term.UnsubscribeTicks(m.ctx, name)
+			}
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", name, err)
+				}
+				continue
+			}
+			ok[name] = true
+		}
+		verb := "subscribed"
+		if !on {
+			verb = "unsubscribed"
+		}
+		return noteMsg{text: fmt.Sprintf("%s %d of %d symbols", verb, len(ok), len(names)), on: on, ok: ok, err: firstErr}
 	}
 }
 
@@ -279,6 +341,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		return m, nil
 	case tickMsg:
+		m.err = nil
 		m.ticks = append(m.ticks, mt5.Tick(msg))
 		if len(m.ticks) > tickTail {
 			m.ticks = m.ticks[len(m.ticks)-tickTail:]
@@ -293,6 +356,8 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.board = msg.q
+		m.pendingBoard = false
+		m.err = nil
 		return m, nil
 	case statsMsg:
 		if msg.err != nil {
@@ -301,32 +366,44 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.ti, m.ai, m.brokerS, m.drops = msg.ti, msg.ai, msg.brokerS, msg.drops
 		m.caps = conn.Capabilities(msg.ti, msg.ai)
+		m.pendingStats = false
+		m.err = nil
 		return m, nil
 	case noteMsg:
 		m.note = msg.text
 		if msg.err != nil {
 			m.note += ": " + msg.err.Error()
-			return m, nil
 		}
-		switch {
-		case msg.all:
-			for _, name := range m.symbols {
-				if msg.on {
-					m.subs[name] = true
-				} else {
-					delete(m.subs, name)
-				}
+		for name, done := range msg.ok {
+			if !done {
+				continue
 			}
-		case msg.sub != "":
+			if msg.on {
+				m.subs[name] = true
+				m.added[name] = true
+			} else {
+				delete(m.subs, name)
+				delete(m.added, name)
+			}
+		}
+		if msg.sub != "" && msg.err == nil {
 			if msg.on {
 				m.subs[msg.sub] = true
+				m.added[msg.sub] = true
 			} else {
 				delete(m.subs, msg.sub)
+				delete(m.added, msg.sub)
 			}
 		}
 		return m, nil
 	case tickTimerMsg:
-		return m, tea.Batch(tea.Tick(time.Second, func(time.Time) tea.Msg { return tickTimerMsg{} }), m.refreshBoard(), m.refreshStats())
+		cmds := []tea.Cmd{tea.Tick(time.Second, func(time.Time) tea.Msg { return tickTimerMsg{} })}
+		for _, c := range []tea.Cmd{m.startBoard(), m.startStats()} {
+			if c != nil {
+				cmds = append(cmds, c)
+			}
+		}
+		return m, tea.Batch(cmds...)
 	case tea.KeyPressMsg:
 		return m.key(msg)
 	}
@@ -356,26 +433,7 @@ func (m *model) key(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		name := m.symbols[m.idx]
 		return m, m.setSub(name, k.String() == "s")
 	case "a", "x":
-		names := append([]string(nil), m.symbols...)
-		on := k.String() == "a"
-		return m, func() tea.Msg {
-			for _, name := range names {
-				var err error
-				if on {
-					err = m.term.SubscribeTicks(m.ctx, name)
-				} else {
-					err = m.term.UnsubscribeTicks(m.ctx, name)
-				}
-				if err != nil {
-					return noteMsg{text: "batch failed on " + name, err: err}
-				}
-			}
-			verb := "subscribed"
-			if !on {
-				verb = "unsubscribed"
-			}
-			return noteMsg{text: fmt.Sprintf("%s %d symbols", verb, len(names)), on: on, all: true}
-		}
+		return m, m.setSubAll(k.String() == "a")
 	}
 	return m, nil
 }

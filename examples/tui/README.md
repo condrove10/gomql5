@@ -29,8 +29,17 @@ The screen reads the board and the stats once per second and drains
 `term.Ticks()` as it arrives. It makes no request from `View` or `Update`, so
 the screen never stalls on the network.
 
-On exit the command unsubscribes what it subscribed, and it restores the
-terminal screen. It needs a terminal of at least 80x24 for the full board.
+A quote appears on the board only while the symbol is subscribed: the terminal
+refreshes the quote of a streaming symbol and reports a zero quote for one that
+nothing streams. Start with `-subscribe`, or press `s` on the highlighted line,
+and the price appears within a second.
+
+On exit the command unsubscribes the symbols this screen subscribed (`-subscribe`,
+`s`, `a`) and leaves the others; it restores the terminal screen. A symbol that
+was already subscribed when the screen started is subscribed again by `s` and
+removed on exit. The screen reads at most one board and one stats request at a
+time, so a slow link does not pile up calls. It needs a terminal of at least
+80x24 for the full board.
 
 The TUI uses `charm.land/bubbletea/v2`; it is the only example that needs an
 external module.

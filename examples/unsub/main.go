@@ -34,6 +34,11 @@ func main() {
 		os.Exit(2)
 	}
 
+	if *window <= 0 {
+		fmt.Fprintln(os.Stderr, "unsub: -window wants a duration above zero")
+		os.Exit(2)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
@@ -77,13 +82,27 @@ func main() {
 			log.Fatalf("unsubscribe %s: %v", name, err)
 		}
 	}
-	log.Printf("%d ticks in %s; unsubscribed %s; watching %s", ticks, *after, strings.Join(names, ","), *window)
+	// Ticks that the bridge read before the ack are still in the channel and are
+	// not evidence of a live stream: drop them, then watch.
+	ackedAt := time.Now()
+	queued := 0
+	for drained := true; drained; {
+		select {
+		case <-term.Ticks():
+			queued++
+		default:
+			drained = false
+		}
+	}
+	log.Printf("%d ticks in %s; unsubscribed %s; dropped %d queued; watching %s",
+		ticks, *after, strings.Join(names, ","), queued, *window)
 
 	wait := time.NewTimer(*window)
 	defer wait.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			fmt.Fprintln(os.Stderr, "unsub: no verdict (interrupted before the window ended)")
 			return
 		case <-wait.C:
 			fmt.Printf("no tick in %s: unsubscribe holds\n", *window)
@@ -91,6 +110,10 @@ func main() {
 		case tk, ok := <-term.Ticks():
 			if !ok {
 				log.Fatalf("terminal closed: %v", term.Err())
+			}
+			if !tk.ReceivedAt.IsZero() && tk.ReceivedAt.Before(ackedAt) {
+				queued++
+				continue
 			}
 			fmt.Fprintf(os.Stderr, "unsub: FAIL: tick for %s arrived after the unsubscribe\n", tk.Symbol)
 			os.Exit(1)

@@ -11,7 +11,7 @@ NATS_GO_PASS=<password> go run ./examples/unsub -symbol BTCUSD -after 2s -window
 |---|---|---|
 | `-symbol` | `EURUSD` | symbols, comma separated |
 | `-after` | `2s` | stream this long before the unsubscribe |
-| `-window` | `3s` | watch this long after it |
+| `-window` | `3s` | watch this long after it; must be above zero |
 
 A pass looks like this:
 
@@ -22,8 +22,13 @@ tick BTCUSD bid=48024.69 ask=48025.69
 no tick in 3s: unsubscribe holds
 ```
 
+Ticks that the bridge read before the unsubscribe ack are still queued and are
+not evidence of a live stream: the command drops them, prints how many, and
+only then watches.
+
 Exit codes: 0 when no tick arrives in the window, 1 when one does (the terminal
-still sends that symbol), 2 on a usage error. Ctrl-C exits 0.
+still sends that symbol), 2 on a usage error. Ctrl-C exits 0 with
+`no verdict (interrupted before the window ended)`; it proves nothing.
 
 Note: a slow quote produces no tick at all, and the pass then proves nothing.
 Run it on a symbol whose quote is fresh (see `examples/symbols -fresh`).

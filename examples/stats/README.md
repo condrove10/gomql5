@@ -9,10 +9,11 @@ NATS_GO_PASS=<password> go run ./examples/stats -symbol BTCUSD
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `-symbol` | `EURUSD` | the symbol whose quote the snapshot adds |
+| `-symbol` | `EURUSD` | symbol to describe (spread, digits, volume); `-symbol ""` skips it |
 | `-json` | false | one JSON object instead of text |
 
-Text output:
+Text output (the `-symbol` line is `symbol`, not `symbols`; it is shown
+together with the counts):
 
 ```
 ea: version=0.2.0 build=6368 login=<login> server="FTMO-Demo" node="<login>" session="..." transport="nats-ws" heartbeat_ms=1000
@@ -39,6 +40,8 @@ A refused action prints the flags that block it, for example
 `account trade not allowed`.
 
 `-json` prints one object with the keys `hello`, `terminal`, `account`,
-`broker_time_s`, `symbols_total`, `symbols_selected` and `capabilities`.
+`broker_time_s`, `symbols_total`, `symbols_selected`, `symbol` and
+`capabilities`. `symbol` is left out when the read failed or `-symbol` is
+empty; a failed read is a warning, not an exit.
 
 Exit codes: 0 on success, 2 on a usage error, 1 when the bridge fails.

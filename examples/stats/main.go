@@ -26,6 +26,7 @@ type snapshot struct {
 	Account      mt5.AccountInfo   `json:"account"`
 	BrokerTimeS  int64             `json:"broker_time_s"`
 	SymbolsTotal int               `json:"symbols_total"`
+	Symbol       *mt5.SymbolInfo   `json:"symbol,omitempty"`
 	Selected     int               `json:"symbols_selected"`
 	Capabilities []conn.Capability `json:"capabilities"`
 }
@@ -72,14 +73,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	si, err := term.SymbolInfo(ctx, *symbol)
-	if err != nil {
-		log.Fatal(err)
+	// The symbol read is optional: a broker may lack the name, and -json should
+	// not fail for a field that only the text view shows.
+	var si *mt5.SymbolInfo
+	if *symbol != "" {
+		got, err := term.SymbolInfo(ctx, *symbol)
+		if err != nil {
+			log.Printf("symbol %s: %v", *symbol, err)
+		} else {
+			si = &got
+		}
 	}
 
 	s := snapshot{
 		Hello: term.Hello(), Terminal: ti, Account: ai, BrokerTimeS: broker,
-		SymbolsTotal: total, Selected: selected,
+		SymbolsTotal: total, Selected: selected, Symbol: si,
 		Capabilities: conn.Capabilities(ti, ai),
 	}
 	if *asJSON {
@@ -99,8 +107,12 @@ func main() {
 		mt5.ServerTime(broker).Format("2006-01-02 15:04:05"))
 	fmt.Printf("account: %d %s %s balance=%.2f equity=%.2f free=%.2f leverage=1:%d mode=%s\n",
 		ai.Login, ai.Server, ai.Currency, ai.Balance, ai.Equity, ai.MarginFree, ai.Leverage, conn.TradeMode(ai.TradeMode))
-	fmt.Printf("symbols: %d total, %d in Market Watch; %s spread=%d digits=%d vol min/step=%v/%v\n",
-		total, selected, si.Name, si.Spread, si.Digits, si.VolumeMin, si.VolumeStep)
+	if si != nil {
+		fmt.Printf("symbols: %d total, %d in Market Watch; %s spread=%d digits=%d vol min/step=%v/%v\n",
+			total, selected, si.Name, si.Spread, si.Digits, si.VolumeMin, si.VolumeStep)
+	} else {
+		fmt.Printf("symbols: %d total, %d in Market Watch\n", total, selected)
+	}
 	fmt.Println("capabilities:")
 	for _, c := range s.Capabilities {
 		state := "allowed"
