@@ -146,8 +146,12 @@
 #   (tools/e2eprobe -large-refused); an EA that drops the response fails.
 #
 # Exit 0 = a tick (and every --check) over every transport; 1 = failure (reasons printed, evidence
-# in --out); 2 = bad usage. --account adds: 11 = E2E_ENV has a line the shell
-# would run (env_unsafe); 12-17 = goldrec-e2e.sh's preflight reasons
+# in --out); a timeout before the EA's hello prints "reason=ea_timeout: the EA
+# never connected within Ns", with the EA's own log (experts.log: where it
+# connects, its last line) and the nats server's authentication error, still
+# exit 1; "no tick within Ns" means the EA said hello. 2 = bad usage.
+# --account adds: 11 = E2E_ENV has a line the shell would run (env_unsafe);
+# 12-17 = goldrec-e2e.sh's preflight reasons
 # (expect_server_missing, no_route, route_unverified, image_stale,
 # broker_unreachable, terminal_running); 22 = fallback_server (the journal
 # shows the terminal fell back to another server and the transport failed);
@@ -474,6 +478,8 @@ collect() {
   if running "$c"; then
     scripts/mt5ctl.sh -c "$c" -o "$TOUT" status >"$TOUT/status.txt" 2>&1 || true
     scripts/mt5ctl.sh -c "$c" -o "$TOUT" logs terminal 200 >"$TOUT/terminal.log" 2>&1 || true
+    # The EA's Print output as text (the Toolbox screenshot below depends on the tab layout).
+    scripts/mt5ctl.sh -c "$c" -o "$TOUT" logs experts 1000 >"$TOUT/experts.log" 2>&1 || true
     scripts/mt5ctl.sh -c "$c" -o "$TOUT" logs compile >"$TOUT/compile.log" 2>&1 || true
     scripts/mt5ctl.sh -c "$c" -o "$TOUT" shot screen >/dev/null 2>&1 || true
     scripts/mt5ctl.sh -c "$c" -o "$TOUT" goto experts-log >/dev/null 2>&1 || true
@@ -647,6 +653,7 @@ wait_tick() { # -> RESULT=pass|fail|rejected|not_read_only, REASON
       return
     fi
     if [ $SECONDS -ge $deadline ]; then
+      TIMED_OUT=1
       RESULT=fail REASON="no tick within ${TIMEOUT}s"
       [ $PROBE = 0 ] || REASON="probe not done within ${TIMEOUT}s (last: $(tail -1 <<<"$log"))"
       return
@@ -676,6 +683,22 @@ check_live() {
   fi
 }
 
+# ea_diag: what the evidence says about an EA that never connected, for the
+# ea_timeout reason: "; EA log: <the line naming where it connects> ... <its
+# last line>" from TOUT/experts.log and "; nats server: <authentication error
+# for a user>" from TOUT/nats.log; nothing for what is missing.
+ea_diag() {
+  local msgs first last auth
+  msgs=$(tr -d '\r' <"$TOUT/experts.log" 2>/dev/null | awk -F'\t' 'NF >= 5 && $4 ~ /^GoBridge/ { m = $5; for (i = 6; i <= NF; i++) m = m "\t" $i; print m }' || true)
+  if [ -n "$msgs" ]; then
+    first=$(grep -m1 'will connect to' <<<"$msgs" || true)
+    last=$(tail -1 <<<"$msgs")
+    if [ -n "$first" ] && [ "$first" != "$last" ]; then printf '; EA log: %s ... %s' "$first" "$last"; else printf '; EA log: %s' "$last"; fi
+  fi
+  auth=$(grep -m1 -o 'authentication error - User "[^"]*"' "$TOUT/nats.log" 2>/dev/null || true)
+  [ -z "$auth" ] || printf '; nats server: %s' "$auth"
+}
+
 run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL line
   local t=$1 want="" ws eap="" gop="" log got conn node tick
   T=$t TOUT="$OUT/$t"
@@ -683,7 +706,7 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
   ws=$(nats_ws_port "$t")
   [ "$t" = direct ] || want=$t
   [ -z "$want" ] || { eap=$(nats_randhex); gop=$(nats_randhex); }
-  JOURNAL_HINT="" TITLE_AT="" MAIN_TITLE=""
+  JOURNAL_HINT="" TITLE_AT="" MAIN_TITLE="" TIMED_OUT=0
   [ -z "$STATE_DIR" ] || seed_state "$TOUT/state"
   START_ERR=""
   if [ $COMPOSE = 0 ]; then start_host "$t" "$ws" "$eap" "$gop" || true; else start_compose "$t" "$ws" "$eap" "$gop" || true; fi
@@ -703,6 +726,11 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     esac
   fi
   [ -z "$CONTAINER" ] || collect
+  # Timed out before the EA ever said hello: ea_timeout (goldrec-e2e.sh's name;
+  # the exit status stays 1), with what the EA and the nats server logged.
+  if [ "$RESULT" = fail ] && [ "$TIMED_OUT" = 1 ] && ! grep -q ' connected: login=' <<<"$log"; then
+    REASON="reason=ea_timeout: the EA never connected within ${TIMEOUT}s$(ea_diag)"
+  fi
   [ "$RESULT" != pass ] || [ $ACCOUNT = 0 ] || check_live "$t" "$log"
   if [ "$RESULT" = pass ] && [ -n "$want" ]; then
     got=$(grep -m1 -o ' NATS node=.* transport=[a-z-]*' <<<"$log" | sed 's/.*transport=//' || true)
@@ -724,19 +752,19 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
   cleanup_one
   if [ "$RESULT" = rejected ]; then
     say "FAIL $t: reason=auth_rejected: $REASON"
-    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
+    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, experts.log, screen.png, experts-log.png)"
     say "stopped: the broker rejected the login; no other transport is started and nothing is retried with these credentials"
     exit 23
   fi
   if [ "$RESULT" = not_read_only ]; then
     say "FAIL $t: reason=not_read_only: $REASON"
-    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
+    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, experts.log, screen.png, experts-log.png)"
     say "stopped: the terminal is logged in without Read Only (not the investor password); no other transport is started and nothing is retried with these credentials"
     exit 31
   fi
   if [ "$RESULT" != pass ] && [ -n "$JOURNAL_HINT" ]; then
     say "FAIL $t: reason=fallback_server: $JOURNAL_HINT ($REASON)"
-    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
+    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, experts.log, screen.png, experts-log.png)"
     say "stopped: the terminal sent the login to another server; no other transport is started"
     exit 22
   fi
@@ -754,7 +782,7 @@ run_one() { # transport -> appends to PASSED or FAILED; prints its PASS/FAIL lin
     PASSED+=("$t")
   else
     say "FAIL $t: $REASON"
-    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, screen.png, experts-log.png)"
+    say "      evidence: $TOUT (container.log, app.log.final, terminal.log, experts.log, screen.png, experts-log.png)"
     FAILED+=("$t")
     # A failure the journal did not name is not a licence to send the login again on another transport.
     if [ $ACCOUNT = 1 ]; then

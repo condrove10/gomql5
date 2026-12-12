@@ -16,10 +16,18 @@ UI_MENU_TOOLS_OPTIONS="240 274"   # Tools > Options...
 UI_OPTIONS_TAB_EXPERTS="515 410"  # Options dialog: "Experts" tab
 UI_OPTIONS_URL_ADD_ROW="500 631"  # Experts tab: "+ add new URL" row
 UI_OPTIONS_OK="759 765"           # Options dialog: OK
-UI_TOOLBOX_TAB_EXPERTS="402 993"  # bottom Toolbox: "Experts" tab (EA Print output)
-UI_TOOLBOX_TAB_JOURNAL="472 993"  # bottom Toolbox: "Journal" tab (terminal log)
+# Bottom Toolbox tabs, measured on build 6368 (2026-12-12): History, News,
+# Mailbox, Calendar, Alerts, Articles, Code Base, Experts, Journal. History
+# shows up a little after start (absent at +1 min, there at +2 min); until then
+# the tabs sit one tab width (about 60 px) further left and these points hit
+# Journal / nothing. Build 6295 had Experts at
+# 402 and Journal at 472 (on 6368 those are Code Base and Experts).
+# The text logs (scripts/mt5ctl.sh logs experts|terminal) do not depend on this.
+UI_TOOLBOX_TAB_EXPERTS="487 993"  # bottom Toolbox: "Experts" tab (EA Print output)
+UI_TOOLBOX_TAB_JOURNAL="548 993"  # bottom Toolbox: "Journal" tab (terminal log)
 # Logged in to an account the Toolbox gains Trade/Exposure/History/Company tabs
-# and Experts/Journal move right (measured on a user's FTMO-Demo screenshot, build 6300).
+# and Experts/Journal move right (measured on a user's FTMO-Demo screenshot,
+# build 6300; not re-measured on 6368, whose plain layout gained tabs).
 UI_TOOLBOX_TAB_EXPERTS_ACCOUNT="656 993"
 UI_TOOLBOX_TAB_JOURNAL_ACCOUNT="712 993"
 # The chart the start-up config attaches GoBridge to (EURUSD,M1 by default) is

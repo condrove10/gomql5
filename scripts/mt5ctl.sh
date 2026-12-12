@@ -19,7 +19,8 @@
 # UI-driving commands (goto, dismiss, click, key, type) hold the container's UI
 # lock, so they wait while allow-host.sh is clicking; `shot` does not.
 #   click X Y | key KEYS... | type TEXT
-#   logs [terminal|metaeditor|compile] [N]   last N lines (default 40), decoded
+#   logs [terminal|experts|metaeditor|compile] [N]   last N lines (default 40), decoded;
+#                             experts = the MQL5 log (the EA's Print output, as text)
 #   conn [PORT]               exit 0 if the EA holds an ESTABLISHED connection to PORT
 #   exec CMD...               run a shell command in the container with lib.sh sourced
 #
@@ -111,9 +112,11 @@ case "$cmd" in
     n="${2:-40}"
     case "${1:-terminal}" in
       terminal) cx "mt5_log \"\$MT5_DIR/logs/\$(date +%Y%m%d).log\" | tail -n $n" ;;
+      # Wine keeps the folder name the terminal created: MQL5/logs (lower case).
+      experts) cx "for f in \"\$MT5_DIR\"/MQL5/[Ll]ogs/\$(date +%Y%m%d).log; do [ -f \"\$f\" ] && mt5_log \"\$f\"; done | tail -n $n" ;;
       metaeditor) cx "mt5_log \"\$MT5_DIR/logs/metaeditor.log\" | tail -n $n" ;;
       compile) cx "mt5_log /opt/wine/drive_c/gobridge-compile.log | grep -v 'generating code' | tail -n $n" ;;
-      *) die "logs: terminal|metaeditor|compile" ;;
+      *) die "logs: terminal|experts|metaeditor|compile" ;;
     esac
     ;;
   conn)

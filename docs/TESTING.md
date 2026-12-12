@@ -47,7 +47,7 @@ Proving a check can fail: examples from sessions 1–2, each with a matching tes
 | `docker/mt5/test/resolve_host_test.sh` | dropping `\|\| true` after `getent` |
 | `docker/mt5/test/ui_lock_test.sh` | replacing `flock` with `:` (output: `A1 B1 A2 …`) |
 | `docker/mt5/test/e2e_argv_test.sh` | the pre-fix `env NATS_EA_PASS_default=… docker run` (passwords as `env` arguments) → `FAIL no password in any argv: a password value is in argv (env NATS_EA_PASS_default=<pw> …)` |
-| `scripts/e2e.sh` | `--app-token` mismatch → `FAIL: … bad token`; `UI_OPTIONS_OK="10 10"` → `FAIL: no tick within 180s` |
+| `scripts/e2e.sh` | `--app-token` mismatch → `FAIL: … bad token`; `UI_OPTIONS_OK="10 10"` → `FAIL: no tick within 180s` (since the ea_timeout reason: `FAIL direct: reason=ea_timeout: the EA never connected within 180s; EA log: … connect 127.0.0.1:7788 not allowed (4014) …`, expected, not yet run); the nats-ws EA's password wrong (`InpNatsPass+"WRONG"` in both `Open` calls, via `E2E_MQL5`) → `FAIL nats-ws: reason=ea_timeout: the EA never connected within 150s; EA log: GoBridge 0.1.0: will connect to NATS at 172.30.0.2 (ws port 8080, tcp port 4222) ... GoBridge: NATS connect to 172.30.0.2 failed: ws: server closed the connection (1008 Authentication Failure); nats server: authentication error - User "ea-default"` (2026-12-12); the direct preset without `InpTransport=direct` (entrypoint.sh, in a separate image tag) → `FAIL direct: reason=ea_timeout: the EA never connected within 150s; EA log: GoBridge 0.1.0: will connect to NATS at 127.0.0.1 (ws port 8080, tcp port 4222) ... GoBridge: NATS connect to 127.0.0.1 failed: tcp: connect 127.0.0.1:4222 failed: 5272` (2026-12-12; the EA's default is NATS, so it loads: the journal says "loaded successfully", no `INIT_PARAMETERS_INCORRECT`) |
 | `docker/mt5/test/e2e_transport_test.sh` | nats-tcp's WebSocket port set to the open 8080 → `FAIL direct,nats-ws,nats-tcp` (the fake EA reports nats-ws); the transport comparison removed → `FAIL transport mismatch fails …`; an empty hello transport accepted → `FAIL EA reports 'none' for nats-ws`; each liveness check in `wait_tick`/`start_host` deleted → `FAIL nats server dies` / `Go app exits` / `terminal dies` / `nats server exits before ready`; `until true` for the readiness wait → `FAIL terminal waits for the nats server`; no `cleanup_one` after a failed transport → `containers started [… t4stub-nats-ws-mt5 …] removed [… ]`; compose `CONTAINER` without `-1` → `container.log … No such container`; `APP_IMAGE` dropped from the compose env file → `FAIL compose nats-tcp: env file`; nats.conf's websocket port moved to 8081 → `FAIL NATS_CLOSED_WS_PORT is closed in nats.conf` |
 | `scripts/e2e.sh --check` (real terminal, EA faults via `E2E_MQL5`) | `NatsConnect`/`NatsLost` keep `g_subs`/`g_sub_last` → `FAIL nats-ws: … probe: FAIL reconnect: no EURUSD tick within 1m0s of subscribe_ticks`; they keep `g_subs` and zero `g_sub_last` → `FAIL nats-tcp: … reconnect: tick from session … before Go subscribed`; `CJsonWriter.Add` never starts a new chunk (the quadratic builder) → `FAIL direct: … large: copy_rates_from_pos EURUSD M1 count=100000 after 30.06s: … context deadline exceeded`; `MAX_FRAME` 1 MiB → `FAIL direct: … large: … after 30.00s: … context deadline exceeded` (observed before F4, when direct mode dropped an oversized response without an error reply; since F4 the EA answers `mt5 error -1: response too large: <n> bytes` at once, and `E2E_LARGE_REFUSED=1` makes that run pass, while the old `HandleMessage` fails it on the 30 s timeout); nats.conf `max_payload: 1048576` → `FAIL nats-ws: … large: … mt5 error -1: response too large: payload of 5164057 bytes exceeds the server's max_payload 1048576`; the node-change branch of `NatsTimer` disabled → `FAIL nats-tcp: … probe: FAIL node: login 424242: no bye from node default session … within 1m0s`; discover keeps `g_subs` (the EA before fix F3) → expected `FAIL nats-ws: … clients: second client, subscribe_ticks EURUSD after its discover: no tick within 1m0s …` and, with `--check restart` alone, `restart: the restarted process's subscribe_ticks EURUSD: no tick within 1m0s …` (not yet run in a terminal); `unsubscribe_ticks("")` a no-op → `FAIL nats-tcp: … clients: first client, subscribe_ticks EURUSD after the second client's unsubscribe_ticks(all): no tick within 1m0s …` |
 | `mt5` and `mt5/mt5test` tests (direct oversize, F4) | FakeEA refusing an envelope of exactly `MaxFrame` (`>=`) → `FAIL TestOversizeResponseIsError` "envelope of exactly MAX_FRAME 4096: … response too large: 4096 bytes"; refusing only above `MaxFrame+1` → "envelope of 4097 bytes … <nil>, want an E_FAIL error"; the message carrying `MaxFrame+1` instead of the envelope size → "message \"response too large: 4097 bytes\", want \"response too large: 8192 bytes\""; `SendFrameN`'s refusal block zeroing `n` or calling `Disconnect` → `FAIL TestFakeEAMatchesMQL5Source` "SendFrameN refusal: 0 matches" |
@@ -225,8 +225,14 @@ EA through (`tools/natsusers`), all with the run's EA password.
 * **Evidence, always collected** into `e2e-out/<timestamp>/<transport>/`
   (plus `nats.log` for `nats-*`):
   * `container.log`, `app.log.final`, `status.txt`
-  * `terminal.log` (Journal), `compile.log`
-  * `screen.png` (whole screen), `experts-log.png` (EA output)
+  * `terminal.log` (Journal), `experts.log` (the EA's `Print` output as text,
+    MQL5/logs; the on-disk log lags the screen by some seconds), `compile.log`
+  * `screen.png` (whole screen), `experts-log.png` (Toolbox › Experts)
+* **The EA never connected:** a timeout before the EA's hello reads
+  `FAIL <t>: reason=ea_timeout: the EA never connected within <n>s; EA log:
+  <where it connects> ... <its last line>; nats server: authentication error -
+  User "ea-…"` (the parts the evidence has; exit status 1). Instead of
+  `no tick within <n>s`, which now means the EA said hello but no tick came.
 * **On failure:** open `screen.png` first. In the injected-coordinate failure
   it showed the Options dialog stuck open with `127.0.0.1` typed but not
   confirmed, so the cause was visible immediately.
@@ -531,7 +537,7 @@ commands below run from the host against the only container labelled
 | `goto journal` | Toolbox › Journal: terminal log (config loaded, EA loaded/removed, LiveUpdate) |
 | `goto options` / `goto allowlist` | Tools › Options › Experts: Algo Trading/WebRequest ticks and the allowed-URL list |
 | `dismiss`, `click X Y`, `key K`, `type T` | drive the UI by hand |
-| `logs terminal\|metaeditor\|compile [N]` | MT5's UTF-16LE logs, decoded |
+| `logs terminal\|experts\|metaeditor\|compile [N]` | MT5's UTF-16LE logs, decoded (`experts`: MQL5/logs, the EA's `Print` output) |
 | `conn [PORT]` | exit 0 if the EA's TCP connection is ESTABLISHED |
 | `exec 'CMD'` | shell in the container with `lib.sh` loaded (`ui_*` functions) |
 

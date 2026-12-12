@@ -18,6 +18,9 @@
 #   FAKE_HANG=T / FAKE_EXIT=T  the app, once the EA reports T, never ticks / exits 1
 #   FAKE_DEAD="names"       docker inspect reports these containers stopped
 #   FAKE_NATS_READY_AFTER=N the nats log says "Server is ready" from the N+1th read
+#   FAKE_NO_EA=T            the EA (reporting T) never reaches the app: no hello, no tick
+#   FAKE_NATS_AUTH_ERR=1    the nats log has an authentication error for ea-default
+#   FAKE_EXPERTS_LOG=TEXT   the terminal's MQL5 log (mt5ctl.sh logs experts)
 # --check large/clients/restart/node/reconnect build tools/e2eprobe; its fake
 # prints the probe's lines; for node it runs the -set-login command with the
 # logins 424242 and 0 (the fake `docker exec -i` runs it here with MT5_DIR set
@@ -103,6 +106,8 @@ echo "2026/12/10 10:00:00 waiting"
 IFS= read -r ea <"$FAKE_DIR/feed" # blocks until the fake terminal starts
 case $ea in direct) [ "$at" = direct ] ;; *) [ "$at" = nats ] ;; esac ||
   { echo "2026/12/10 10:00:01 fake app on -transport $at never meets the EA ($ea)"; exit 1; }
+# Nobody writes "never": the EA never arrives until e2e.sh kills the app.
+if [ -n "${FAKE_NO_EA:-}" ] && [ "$ea" = "$FAKE_NO_EA" ]; then read -r _ <"$FAKE_DIR/never"; fi
 echo "2026/12/10 10:00:01 EA 0.1.0 connected: login=0 server=\"Fake\" build=1"
 [ "$ea" = direct ] || echo "2026/12/10 10:00:01 NATS node=default session=s1 transport=$ea"
 if [ -n "${FAKE_EXIT:-}" ] && [ "$ea" = "$FAKE_EXIT" ]; then echo "2026/12/10 10:00:01 fake app error"; exit 1; fi
@@ -166,7 +171,10 @@ case $1 in
         n=$(($(cat "$FAKE_DIR/reads-$2" 2>/dev/null || echo 0) + 1))
         echo "$n" >"$FAKE_DIR/reads-$2"
         echo "[1] Starting nats-server"
-        [ "$n" -le "${FAKE_NATS_READY_AFTER:-0}" ] || echo "[1] Server is ready" ;;
+        [ "$n" -le "${FAKE_NATS_READY_AFTER:-0}" ] || echo "[1] Server is ready"
+        [ -z "${FAKE_NATS_AUTH_ERR:-}" ] || {
+          echo '[1] 2026/12/10 10:00:03.000000 [ERR] 172.30.0.3:49272 - wid:6 - authentication error - User "ea-default"'
+          echo '[1] 2026/12/10 10:00:03.000001 [ERR] 172.30.0.3:49272 - wid:6 - read error: authentication error'; } ;;
       *) echo "fake terminal" ;;
     esac ;;
   port) # port NAME 4222/tcp: only what run -p published (random or fixed host port)
@@ -237,7 +245,9 @@ case $1 in
       MT5_DIR=$d "$@"; rc=$?
       for f in "$d"/MQL5/Files/*; do [ -f "$f" ] && echo "file name=$name ${f#"$d"/}=$(cat "$f")" >>"$calls"; done
       exit $rc
-    fi ;;
+    fi
+    # mt5ctl.sh logs experts: the terminal's MQL5 log
+    case $* in *MQL5/*) printf '%s\n' "${FAKE_EXPERTS_LOG:-}" ;; esac ;;
   *) ;; # build, image inspect, exec (mt5ctl), cp: succeed silently
 esac
 exit 0
@@ -471,6 +481,29 @@ fails "terminal dies" "[e2e] FAIL nats-ws: terminal container exited" \
   FAKE_HANG=nats-ws FAKE_DEAD=t4stub-nats-ws-mt5 -- --transport nats-ws,direct --id t4stub
 fails "no tick" "[e2e] FAIL nats-tcp: no tick within 1s" \
   FAKE_HANG=nats-tcp -- --transport nats-tcp,direct --id t4stub --timeout 1
+# The EA never reaches the app: ea_timeout (goldrec-e2e.sh's name), with what
+# the EA logged (where it connects, its last line) and the nats server's
+# authentication error, from the evidence collected (experts.log, nats.log).
+xlog=$(printf '%s\t0\t%s\tGoBridge (EURUSD,M1)\t%s\r\n' \
+  AA 10:00:00.100 'GoBridge 0.1.0: will connect to NATS at t4stub-nats-ws-nats (ws port 8080, tcp port 4222)' \
+  AB 10:00:00.200 "GoBridge: nats server error: -ERR 'Authorization Violation'" \
+  AC 10:00:02.200 "GoBridge: nats server error: -ERR 'Authorization Violation'")
+fails "EA never joins NATS" "[e2e] FAIL nats-ws: reason=ea_timeout: the EA never connected within 1s; EA log: GoBridge 0.1.0: will connect to NATS at t4stub-nats-ws-nats (ws port 8080, tcp port 4222) ... GoBridge: nats server error: -ERR 'Authorization Violation'; nats server: authentication error - User \"ea-default\"" \
+  FAKE_NO_EA=nats-ws FAKE_NATS_AUTH_ERR=1 FAKE_EXPERTS_LOG="$xlog" -- --transport nats-ws,direct --id t4stub --timeout 1
+# A direct preset without InpTransport=direct: the EA runs NATS (its default)
+# and never dials the app; the reason says so from the EA's own log.
+name="direct: EA never dials the app"
+xlog=$(printf '%s\t0\t%s\tGoBridge (EURUSD,M1)\t%s\n' \
+  BA 10:00:00.100 'GoBridge 0.1.0: will connect to NATS at 127.0.0.1 (ws port 8080, tcp port 4222)' \
+  BB 10:00:00.300 'GoBridge: NATS connect to 127.0.0.1 failed: connect 127.0.0.1:4222 failed: 5272')
+e2e FAKE_NO_EA=direct FAKE_EXPERTS_LOG="$xlog" -- --transport direct --id t4stub --timeout 1
+if expect_rc "$name" 1; then
+  if ! has "$OUTPUT" "[e2e] FAIL direct: reason=ea_timeout: the EA never connected within 1s; EA log: GoBridge 0.1.0: will connect to NATS at 127.0.0.1 (ws port 8080, tcp port 4222) ... GoBridge: NATS connect to 127.0.0.1 failed: connect 127.0.0.1:4222 failed: 5272"; then bad "$name" "FAIL line"
+  elif has "$OUTPUT" "nats server:"; then bad "$name" "a nats server diagnosis on direct"
+  elif ! has "$OUTPUT" "evidence: $tmp/out/direct (container.log, app.log.final, terminal.log, experts.log, "; then bad "$name" "evidence line"
+  elif ! grep -qF 'will connect to NATS at 127.0.0.1' "$tmp/out/direct/experts.log" 2>/dev/null; then bad "$name" "experts.log not collected"
+  else cleaned "$name" && ok "$name"; fi
+fi
 # --- --check large,reconnect (tools/e2eprobe) ------------------------------
 name="E2E_MQL5 needs an EA"
 e2e E2E_MQL5="$tmp" -- --id t4stub

@@ -93,7 +93,7 @@ case $1 in
         if [ "${FAKE_FEED:-full}" = full ]; then
           echo "{\"conn\":$n,\"kind\":\"account\",\"login\":$NODE_LOGIN,\"server\":\"${MT5_SERVER:-x}\",\"company\":\"Fake Co\"}" >>"$d/events.jsonl"
           echo "{\"conn\":$n,\"kind\":\"terminal_info\",\"trade_server_connected\":true}" >>"$d/events.jsonl"
-          echo '{"trade_server_connected":true,"bid":1}' >>"$d/prices.jsonl"
+          echo "{\"login\":$NODE_LOGIN,\"trade_server_connected\":true,\"bid\":1}" >>"$d/prices.jsonl"
           printf '{"n":1}\n{"n":2}\n' >>"$d/sentiment.jsonl"
         fi ;;
     esac
@@ -231,6 +231,15 @@ elif ! grep -qx "natsusers -o $T/out/users.conf NATS_EA_NODES=default $NODE" <<<
 elif ! grep -qx "envfile name=$nc NATS_EA_PASS_default NATS_EA_PASS_$NODE " <<<"$c"; then bad "$name" "EA password names: $(grep '^envfile' <<<"$c")"
 elif [ -z "$eap" ] || [ "$(field "$nrun" "NATS_EA_PASS_$NODE")" != "$eap" ]; then bad "$name" "both nodes must have the EA's one password: $nrun"
 elif ! grep -q "^run name=gomql5-goldrec-[0-9-]*-nats-ws .* MT5_LOGIN=$LOGIN MT5_PASSWORD=$PW MT5_SERVER=$SRV GOBRIDGE_TRANSPORT=nats " <<<"$c"; then bad "$name" "terminal account: $(grep -- '-nats-ws net' <<<"$c")"
+else ok "$name"; fi
+
+# The recorder's JSON names the login (without its leading zeros): with
+# MT5_LOGIN set every line the script prints has it as <login>, as e2e.sh does.
+name="MT5_LOGIN set: the login is <login> in the output"
+run "${ACCT[@]}" -- --transport nats-ws
+if [ "$RC" != 0 ]; then bad "$name" "exit $RC"
+elif ! has "$OUT" '[goldrec-e2e]       first tick: {"login":<login>,"trade_server_connected":true,"bid":1}'; then bad "$name" "first tick line"
+elif has "$OUT" "$NODE" || has "$OUT" "$LOGIN"; then bad "$name" "the login is printed: $(grep -n -e "$NODE" -e "$LOGIN" <<<"$OUT" | cut -c1-80)"
 else ok "$name"; fi
 
 # --- comma lists ------------------------------------------------------------------

@@ -17,10 +17,17 @@
 SERVERS_DAT_HINT="provide a servers.dat that lists it (MT5_SERVERS_DAT=/path/to/servers.dat, copied from a desktop MT5 that has logged in to the broker once: File > Open Data Folder > config/servers.dat) or set MT5_SERVER=address:port"
 
 # mask_login TEXT: TEXT with MT5_LOGIN replaced by <login> (goldrec-e2e.sh's
-# window title, e2e.sh's output). Unchanged when MT5_LOGIN is empty.
+# window title, e2e.sh's and goldrec-e2e.sh's output), and a numeric login
+# without its leading zeros too (recorder JSON, the EA's node). Unchanged when
+# MT5_LOGIN is empty.
 mask_login() {
-  local s=$1
-  [ -z "${MT5_LOGIN:-}" ] || s=${s//"$MT5_LOGIN"/<login>}
+  local s=$1 bare
+  if [ -n "${MT5_LOGIN:-}" ]; then
+    s=${s//"$MT5_LOGIN"/<login>}
+    bare=${MT5_LOGIN#"${MT5_LOGIN%%[1-9]*}"}
+    # Shorter than 3 digits it would match ordinary numbers (session-redact.pl's rule).
+    if [[ "$MT5_LOGIN" =~ ^0[0-9]*$ ]] && [ ${#bare} -ge 3 ]; then s=${s//"$bare"/<login>}; fi
+  fi
   printf '%s\n' "$s"
 }
 # mask_login_stream: mask_login on every line of stdin (a last line without

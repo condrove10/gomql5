@@ -50,9 +50,32 @@ my @patterns = map {
     } split /(%[0-9a-f]{2})/i, $_;
 } sort { length($b) <=> length($a) } grep { length($_) && !$seen{$_}++ } @values;
 my $pattern = @patterns ? qr/@{[join '|', @patterns]}/ : undef;
+# The broker login is no secret, but it stays out of the output: <login>, as
+# scripts/lib/live.sh mask_login prints it. The names come from LOGIN_VAR_LIST.
+# A numeric login matches only as a whole number (a longer digit run holding it
+# is another number), with and without its leading zeros (recorder JSON drops
+# them). Output filter only: --scan leaves evidence files (recorder data) as
+# they were written.
+my @logins;
+for my $name (split / /, $ENV{LOGIN_VAR_LIST} // '') {
+    my $value = $ENV{$name} // '';
+    next unless length($value) >= 3;
+    if ($value =~ /\A[0-9]+\z/) {
+        (my $bare = $value) =~ s/\A0+(?=[0-9])//;
+        push @logins, map { "(?<![0-9])\Q$_\E(?![0-9])" } grep { length($_) >= 3 } ($value, $bare);
+    } else {
+        push @logins, quotemeta($value);
+    }
+}
+my $login_pattern = @logins ? qr/@{[join '|', sort { length($b) <=> length($a) } @logins]}/ : undef;
 sub redact {
     my ($text) = @_;
     $text =~ s/$pattern/[REDACTED]/g if defined $pattern;
+    return $text;
+}
+sub mask_login {
+    my ($text) = @_;
+    $text =~ s/$login_pattern/<login>/g if defined $login_pattern;
     return $text;
 }
 
@@ -99,4 +122,4 @@ if (@ARGV) {
     exit($found ? 3 : 0);
 }
 $| = 1;
-while (my $line = <STDIN>) { print redact($line); }
+while (my $line = <STDIN>) { print mask_login(redact($line)); }

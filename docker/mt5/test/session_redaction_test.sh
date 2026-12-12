@@ -22,6 +22,10 @@ cp "$script" "$tree/scripts/session.sh"
 cp "$root/scripts/envlint.sh" "$root/scripts/gotmpdir.sh" "$root/scripts/session-redact.pl" "$tree/scripts/"
 cat >"$T/bin/go" <<'EOF'
 #!/bin/bash
+# A recorder line with the broker login, as goldrec-e2e.sh's first-tick dump
+# and session.sh's live price sample print it (stdout only: the log filter
+# masks the login; evidence files keep recorder data as written).
+echo "first tick: {\"broker_server\":\"Broker-Demo\",\"login\":$((10#$MT5_LOGIN)),\"bid\":1}"
 # Exercise both the live output filter and an artifact written outside it.
 for d in session-out/*; do
   [ -d "$d" ] || continue
@@ -61,7 +65,7 @@ for tool in go docker; do
   fi
 done
 env -i PATH="$T/bin:$PATH" HOME="$T/home" SYSTEMROOT="${SYSTEMROOT:-}" \
-  E2E_ENV="$T/no-env" \
+  E2E_ENV="$T/no-env" MT5_LOGIN=0051501230 \
   HTTP_PROXY='http://user%3Ahttp-upper:pass%2Fhttp-upper%3F@proxy.invalid:80' \
   HTTPS_PROXY='https://user%3Ahttps-upper:pass%2Fhttps-upper%3F@proxy.invalid:443' \
   ALL_PROXY='socks5://user%3Aall-upper:pass%2Fall-upper%3F@proxy.invalid:1080' \
@@ -86,6 +90,18 @@ done
 if grep -q 'found and redacted' "$T/session-output.txt" && grep -q 'HTTPS_PROXY=\[REDACTED\]' "$T/bundled.txt"; then
   echo 'ok   artifact scan and streaming filter both exercised'
 else echo 'FAIL both redaction paths were not demonstrated'; fail=1; fi
+# The broker login is masked as <login> in the session's output and log
+# (with and without leading zeros), as scripts/lib/live.sh mask_login does.
+if grep -qF 'first tick: {"broker_server":"Broker-Demo","login":<login>,"bid":1}' "$T/session-output.txt" &&
+  ! grep -aq 51501230 "$T/session-output.txt" "$T/bundled.txt"; then
+  echo 'ok   the login is <login> in the session output and the bundled log'
+else echo "FAIL the login is not masked: $(grep -a 'first tick' "$T/session-output.txt" "$T/bundled.txt" | sed 's/51501230/L/g')"; fail=1; fi
+# Only the whole number: a longer digit run holding it is another number.
+text='login=51501230 vol=1515012301 id=951501230 t=51501230.5 ea-51501230 0051501230'
+out=$(echo "$text" | LOGIN_VAR_LIST=MT5_LOGIN MT5_LOGIN=0051501230 perl "$root/scripts/session-redact.pl")
+if [ "$out" = 'login=<login> vol=1515012301 id=951501230 t=<login>.5 ea-<login> <login>' ]; then
+  echo 'ok   the login matches only as a whole number'
+else echo "FAIL login masking: $out"; fail=1; fi
 # Binary evidence that matches a secret cannot be safely rewritten as text.
 mkdir "$T/binary"
 printf '\000synthetic-binary-secret\000' >"$T/binary/evidence.bin"

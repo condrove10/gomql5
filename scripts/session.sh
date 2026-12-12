@@ -28,7 +28,8 @@
 # Credentials come from the environment, or from the file $E2E_ENV (default
 # .env, never committed). Use the account's READ-ONLY (investor) password: the
 # recorder only needs quotes. Every secret value is replaced by [REDACTED] in
-# the log, and the bundle is scanned for leftovers before it is written.
+# the log, and the bundle is scanned for leftovers before it is written. The
+# login is printed as <login> (the output and the log only).
 #
 # Output: session-out/<timestamp>/session.log, plus every step's evidence
 # directory, and session-out/<timestamp>.tar.gz. Steps keep going after a
@@ -88,6 +89,9 @@ redact() {
 }
 export SECRET_VAR_LIST="${SECRET_VARS[*]}"
 for v in "${SECRET_VARS[@]}"; do export "${v}=${!v:-}"; done
+# The broker login is not redacted but masked as <login> in the output and log
+# (recorder JSON and journals print it); evidence files keep it.
+export LOGIN_VAR_LIST=MT5_LOGIN MT5_LOGIN="${MT5_LOGIN:-}"
 exec > >(redact | while IFS= read -r line; do printf '%s %s\n' "$(date -u +%H:%M:%S)" "$line"; done | tee -a "$LOG") 2>&1
 LOGGER_PID=$!
 

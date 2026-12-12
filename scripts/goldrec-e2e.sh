@@ -87,6 +87,9 @@ cd "$(dirname "$0")/.."
 . scripts/lib/live.sh # route, expected server, image, broker, journal checks (shared with e2e.sh --account)
 # shellcheck source=scripts/lib/nats.sh
 . scripts/lib/nats.sh # the nats server, its users file, the terminal's NATS env (shared with e2e.sh)
+# With a login in the environment every line this script and its children print
+# has it replaced by <login> (recorder JSON, journals), as e2e.sh --account does.
+if [ -n "${MT5_LOGIN:-}" ]; then exec > >(mask_login_stream) 2> >(mask_login_stream >&2); fi
 
 SYM=XAUUSD SOURCE=replay INTERVAL=15s MIN_TICKS=3 RESTART=0 TIMEOUT=300 PORT=7789 KEEP=0 OUT=""
 LIVE=0 SERVERS_DAT="" STATE_DIR="" LIVE_BUDGET=60 POLL=3 MAX_LAG=60
