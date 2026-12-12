@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Gate: live-account NATS e2e merged (b6eb8b7), make session all PASS; goldrec NATS plan G1-G4 awaiting approval | ATTENDED | On | 2026-12-11 |
+| NATS bridge (EA ws/tcp + Go nats.go) | Gate: live-account NATS e2e merged (b6eb8b7), make session all PASS; Build: goldrec NATS (G1-G4) + NATS default everywhere (D1-D2) | ATTENDED | On | 2026-12-11 |
 | CODEX session-6 review: diff + claim parity | Done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
@@ -74,10 +74,12 @@ gitGraph
 | L1 | Live-account support for NATS in e2e.sh (--account, scripts/lib/live.sh, e2eprobe -live, read-only guard L3 rc 31 on the title mode segment) | `scripts/e2e.sh`, `scripts/lib/live.sh`, `tools/e2eprobe` | 160 stub checks fail-first; live: PASS nats-ws, PASS nats-tcp (FTMO-Demo, BTCUSD, Read Only) | top + cheap | Done (merged b6eb8b7) |
 | L2 | session fuzz lists tracked fuzz tests only | `scripts/session.sh` | fuzz FAIL with nested worktrees -> PASS | top | Done (8088a55) |
 | L3 | Myfxbook authenticated probe | `make probe-api` | PASS: login + outlook, XAUUSD 51/49, budget_used=2 | - | Done (docs pending) |
-| G1 | record.Config.Server -> Accept-only interface; NATS recorder tests on embedded nats-server | `apps/goldrec/record` | fail-first NATSFakeEA tests | top | Proposed |
-| G2 | goldrec -transport direct|nats, -nats-url, NATS_GO_USER/PASS | `apps/goldrec/main.go` | flag tests fail-first | top | Proposed |
-| G3 | goldrec-e2e.sh --transport; shared scripts/lib/nats.sh | `scripts/goldrec-e2e.sh`, `scripts/e2e.sh` | stub tests; real nats-ws/tcp no account + --require-live | top + cheap | Proposed |
-| G4 | Docs + maps (apps.md stale mustServer) | `docs/goldrec.md`, README, `.claude/maps/apps.md` | anchors one hit | cheap | Proposed |
+| G1 | record.Config.Server -> Accept-only interface; NATS recorder tests on embedded nats-server | `apps/goldrec/record` | fail-first NATSFakeEA tests | top | Approved |
+| G2 | goldrec -transport direct|nats, -nats-url, NATS_GO_USER/PASS | `apps/goldrec/main.go` | flag tests fail-first | top | Approved |
+| G3 | goldrec-e2e.sh --transport; shared scripts/lib/nats.sh | `scripts/goldrec-e2e.sh`, `scripts/e2e.sh` | stub tests; real nats-ws/tcp no account + --require-live | top + cheap | Approved |
+| G4 | Docs + maps (apps.md stale mustServer) | `docs/goldrec.md`, README, `.claude/maps/apps.md` | anchors one hit | cheap | Approved |
+| D1 | NATS default: EA InpTransport, entrypoint GOBRIDGE_TRANSPORT, compose base = NATS + docker-compose.direct.yml overlay, examples/basic + e2eprobe -transport default | `GoBridge.mq5`, `entrypoint.sh`, compose files, `examples/basic`, `tools/e2eprobe` | stub tests fail-first; MetaEditor compile; e2e --compose both | top | Approved |
+| D2 | Script/session defaults: e2e.sh + goldrec-e2e.sh default nats-ws; session runs NATS e2e, goldrec NATS, live NATS steps (direct kept) | `scripts/*.sh`, `Makefile` | stub tests; make session | top + cheap | Approved |
 | C1-C4 | Symbol retry, health poll, server_time, -check-live | `apps/goldrec/record/` | FakeEA tests, injected bugs | top, cheap (C3) | Done |
 | C5-C11, C16 | Live classifier, reasons, preflight, state promotion, title | `scripts/goldrec-e2e.sh` | Stub tests, injected bugs, real runs | top, cheap (C7, C10, C11) | Done |
 | C12-C14 | No silent skip, .env lint, state status | `scripts/session.sh`, `scripts/envlint.sh`, `Makefile` | Shell tests, injected bugs | cheap | Done |
@@ -134,6 +136,8 @@ gitGraph
 | 2026-12-11 | F1 moves hello/bye to `gomql5.hello.<node>` / `gomql5.bye.<node>`; older NATS EAs incompatible | Answer 2 | User |
 | 2026-12-11 | F5 and F6 added; build F1-F6 | Answer 3 | User |
 | 2026-12-11 | F1+F2 one branch (both change the hello), F3, F4, F5+F6 parallel worktrees under .claude/worktrees/fix-*; terminal steps serialized | Overlap in PublishHello/natsbridge hello | Agent, reported |
+| 2026-12-12 | goldrec NATS live run and e2e-live-nats join default `make session` | Answer 1 | User |
+| 2026-12-12 | NATS is the default and preferred transport everywhere (EA input, entrypoint, compose base, examples/basic, e2eprobe, goldrec, e2e.sh, goldrec-e2e.sh, session, docs); direct stays supported and tested as opt-in (compose overlay docker-compose.direct.yml) | Answer 2 ("NATS default and preferred everywhere") | User (direct kept: agent, reported) |
 
 ## Assumptions
 
