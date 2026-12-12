@@ -46,7 +46,9 @@ build_image
 # The stub docker: the image hash runs for real on the image directory; `run -d`
 # is the terminal. Its mount of the state dir is recorded, the servers.dat that
 # was there when it started is recorded as seen, and it then writes
-# $FAKE_TERMINAL_DAT there, as the entrypoint's save does.
+# $FAKE_TERMINAL_DAT there, as the entrypoint's save does. Its transport
+# (GOBRIDGE_TRANSPORT, "unset" when absent: the image's default is nats) is
+# recorded too: goldrec listens for the direct link.
 cat >"$T/bin/docker" <<'EOF'
 #!/bin/bash
 case $1 in
@@ -55,8 +57,10 @@ case $1 in
     if [ "$2 $3 $4" = "--rm --entrypoint sh" ]; then # run --rm --entrypoint sh IMAGE -c S sh A B C
       exec sh -c "$7" sh "$STUB_IMG$9" "$STUB_IMG${10}" "$STUB_IMG${11}"
     fi
+    gt=unset
     for a in "$@"; do
       case $a in
+        GOBRIDGE_TRANSPORT=*) gt=${a#*=} ;;
         *:/gomql5-state)
           src=${a%:/gomql5-state}
           echo "$src" >"$STUB_OUT/state-mount"
@@ -66,6 +70,7 @@ case $1 in
       esac
     done
     echo run >>"$STUB_OUT/docker-runs"
+    echo "$gt" >"$STUB_OUT/terminal-transport"
     ;;
   *) exit 0 ;;
 esac
@@ -150,6 +155,7 @@ has "verified PASS: LIVE PASS line" "$O/console.txt" "LIVE PASS"
 # The terminal here runs GOBRIDGE_TRANSPORT=direct, so the recorder must opt
 # into direct (its default is nats, where -listen is a usage error).
 has "recorder opts into direct" "$O/goldrec-args" "-transport direct -listen 127.0.0.1:"
+same "verified PASS: terminal on the direct link" "$(cat "$O/terminal-transport")" direct
 
 # Live PASS with no verified state (an explicit file): the marker is not
 # trusted, so the run's copy starts empty; PASS still promotes the new bytes.

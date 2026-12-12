@@ -47,11 +47,11 @@
 // Each passed check prints "<check>: ok ...", then "probe: ok" (exit 0). A
 // failure prints "probe: FAIL <check>: <reason>" (exit 1).
 //
-//	GOBRIDGE_TOKEN=t e2eprobe -listen 127.0.0.1:7788 -checks large
-//	NATS_GO_USER=go NATS_GO_PASS=p e2eprobe -transport nats -nats-url nats://127.0.0.1:4222 \
+//	NATS_GO_USER=go NATS_GO_PASS=p e2eprobe -nats-url nats://127.0.0.1:4222 \
 //	    -checks large,reconnect -disrupt 'docker restart -t 10 my-nats'
-//	e2eprobe -transport nats -checks node,clients,restart \
+//	e2eprobe -checks node,clients,restart \
 //	    -set-login 'docker exec -i my-mt5 sh -c "cat >/path/login.txt"'
+//	GOBRIDGE_TOKEN=t e2eprobe -transport direct -listen 127.0.0.1:7788 -checks large
 package main
 
 import (
@@ -80,7 +80,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("e2eprobe", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listen := fs.String("listen", ":7788", "address the EA connects to (-transport direct)")
-	transport := fs.String("transport", "direct", "direct or nats")
+	transport := fs.String("transport", "nats", "nats (the default) or direct")
 	natsURL := fs.String("nats-url", nats.DefaultURL, "NATS server (-transport nats; user/pass from NATS_GO_USER/NATS_GO_PASS)")
 	checks := fs.String("checks", "", "comma list: large, clients, restart, node, reconnect (empty: first tick only)")
 	disrupt := fs.String("disrupt", "", "shell command that drops the EA's NATS connection (reconnect)")

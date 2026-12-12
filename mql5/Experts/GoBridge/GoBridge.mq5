@@ -1,22 +1,22 @@
 //+------------------------------------------------------------------+
 //| GoBridge.mq5 - MetaTrader 5 side of the gomql5 bridge            |
 //|                                                                  |
-//| Connects OUT to a Go mt5.Server (MQL5 sockets cannot listen),    |
-//| sends a hello with the shared token, then answers requests.      |
-//| Wire format: 4-byte big-endian length + UTF-8 JSON. See          |
-//| docs/protocol.md. The Go host must be in Tools > Options >       |
-//| Expert Advisors > "Allow WebRequest for listed URL".             |
-//| InpTransport=nats: connects to a NATS server instead (WebSocket, |
-//| else TCP) and serves the same JSON over NATS subjects            |
-//| (docs/protocol.md, "NATS transport"); the NATS host must be on   |
-//| the same list.                                                   |
+//| InpTransport=nats (default): connects to a NATS server           |
+//| (WebSocket, else TCP) and serves JSON requests over NATS         |
+//| subjects (docs/protocol.md, "NATS transport").                   |
+//| InpTransport=direct (opt-in): connects OUT to a Go mt5.Server    |
+//| (MQL5 sockets cannot listen), sends a hello with the shared      |
+//| token, then answers requests. Wire format: 4-byte big-endian     |
+//| length + UTF-8 JSON. See docs/protocol.md.                       |
+//| The NATS or Go host must be in Tools > Options > Expert          |
+//| Advisors > "Allow WebRequest for listed URL".                    |
 //| MIT License - https://github.com/condrove10/gomql5               |
 //+------------------------------------------------------------------+
 #property copyright "gomql5 contributors"
 #property link      "https://github.com/condrove10/gomql5"
 #property version   "1.00"
-#property description "gomql5 bridge: serves the Go mt5 package over TCP."
-#property description "Add the Go host to the allowed WebRequest URL list (Tools > Options > Expert Advisors)."
+#property description "gomql5 bridge: serves the Go mt5 package over NATS (default) or direct TCP."
+#property description "Add the NATS or Go host to the allowed WebRequest URL list (Tools > Options > Expert Advisors)."
 
 #include <GoBridge/Json.mqh>
 #include <GoBridge/Nats.mqh>
@@ -27,7 +27,7 @@ input string InpToken       = "";          // Shared token (must match mt5.Confi
 input int    InpTimerMs     = 10;          // Poll period, ms
 input int    InpReconnectMs = 2000;        // Delay between connect attempts, ms
 input int    InpMaxItems    = 200000;      // Max bars/ticks/rows per response
-input string InpTransport   = "direct";    // Transport: direct (EA dials Go) or nats
+input string InpTransport   = "nats";      // Transport: nats (default) or direct (EA dials Go)
 input string InpNatsHost    = "127.0.0.1"; // NATS server host (nats transport)
 input uint   InpNatsWsPort  = 8080;        // NATS WebSocket port, tried first (0 = TCP only)
 input uint   InpNatsPort    = 4222;        // NATS TCP port, fallback
@@ -75,16 +75,16 @@ int OnInit()
    StringTrimLeft(transport);
    StringTrimRight(transport);
    StringToLower(transport);
-   if(transport=="nats")
+   if(transport=="nats" || transport=="")
      {
       g_nats_mode=true;
       if(!NatsInit())
          return(INIT_PARAMETERS_INCORRECT);
      }
    else
-      if(transport!="direct" && transport!="")
+      if(transport!="direct")
         {
-         PrintFormat("GoBridge: InpTransport '%s' is not 'direct' or 'nats'",InpTransport);
+         PrintFormat("GoBridge: InpTransport '%s' is not 'nats' or 'direct'",InpTransport);
          return(INIT_PARAMETERS_INCORRECT);
         }
    if(!g_nats_mode)

@@ -2,13 +2,16 @@
 // streams ticks. With -trade it opens and closes a minimum-volume position:
 // use a DEMO account.
 //
-//	GOBRIDGE_TOKEN=secret go run ./examples/basic -listen :7788 -symbol EURUSD
-//
-// With -transport nats it finds the EA through a NATS server instead
+// By default (-transport nats) it finds the EA through a NATS server
 // (docs/protocol.md, "NATS transport"); the NATS user and password come from
 // NATS_GO_USER and NATS_GO_PASS:
 //
-//	NATS_GO_USER=go NATS_GO_PASS=secret go run ./examples/basic -transport nats -nats-url nats://127.0.0.1:4222
+//	NATS_GO_USER=go NATS_GO_PASS=secret go run ./examples/basic -nats-url nats://127.0.0.1:4222 -symbol EURUSD
+//
+// -transport direct is the opt-in alternative: the EA dials -listen and
+// presents GOBRIDGE_TOKEN:
+//
+//	GOBRIDGE_TOKEN=secret go run ./examples/basic -transport direct -listen :7788 -symbol EURUSD
 package main
 
 import (
@@ -32,46 +35,72 @@ type acceptor interface {
 	Close() error
 }
 
-func main() {
-	listen := flag.String("listen", ":7788", "address the EA connects to")
-	symbol := flag.String("symbol", "EURUSD", "symbol to query")
-	trade := flag.Bool("trade", false, "open and close a min-volume position (DEMO only)")
-	ticks := flag.Int("ticks", 10, "ticks to stream before exiting (0 = until Ctrl-C)")
-	transport := flag.String("transport", "direct", "how the EA reaches Go: direct (EA dials -listen) or nats (both use -nats-url)")
-	natsURL := flag.String("nats-url", nats.DefaultURL, "NATS server for -transport nats (user/pass from NATS_GO_USER/NATS_GO_PASS)")
-	flag.Parse()
+// options are the command line flags.
+type options struct {
+	listen, symbol     string
+	trade              bool
+	ticks              int
+	transport, natsURL string
+}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
+func parseFlags(fs *flag.FlagSet, args []string) (options, error) {
+	var o options
+	fs.StringVar(&o.listen, "listen", ":7788", "address the EA connects to (-transport direct)")
+	fs.StringVar(&o.symbol, "symbol", "EURUSD", "symbol to query")
+	fs.BoolVar(&o.trade, "trade", false, "open and close a min-volume position (DEMO only)")
+	fs.IntVar(&o.ticks, "ticks", 10, "ticks to stream before exiting (0 = until Ctrl-C)")
+	fs.StringVar(&o.transport, "transport", "nats", "how the EA reaches Go: nats (both meet on -nats-url) or direct (EA dials -listen)")
+	fs.StringVar(&o.natsURL, "nats-url", nats.DefaultURL, "NATS server for -transport nats (user/pass from NATS_GO_USER/NATS_GO_PASS)")
+	err := fs.Parse(args)
+	return o, err
+}
 
-	var srv acceptor
-	switch *transport {
-	case "direct":
-		s, err := mt5.Listen(*listen, mt5.Config{Token: os.Getenv("GOBRIDGE_TOKEN")})
-		if err != nil {
-			log.Fatal(err)
-		}
-		srv = s
-		log.Printf("waiting for GoBridge EA on %s", s.Addr())
+// open starts the Go side of the transport o names; closeFn releases what
+// open made beyond the acceptor (the NATS connection).
+func open(o options) (srv acceptor, closeFn func(), err error) {
+	switch o.transport {
 	case "nats":
 		var opts []nats.Option
 		if u := os.Getenv("NATS_GO_USER"); u != "" {
 			opts = append(opts, nats.UserInfo(u, os.Getenv("NATS_GO_PASS")))
 		}
-		nc, err := nats.Connect(*natsURL, opts...)
+		nc, err := nats.Connect(o.natsURL, opts...)
 		if err != nil {
-			log.Fatal(err)
+			return nil, nil, err
 		}
-		defer nc.Close()
 		s, err := natsbridge.NewServer(nc, natsbridge.Config{})
 		if err != nil {
-			log.Fatal(err)
+			nc.Close()
+			return nil, nil, err
 		}
-		srv = s
 		log.Printf("waiting for GoBridge EA on NATS %s", nc.ConnectedUrlRedacted())
+		return s, nc.Close, nil
+	case "direct":
+		s, err := mt5.Listen(o.listen, mt5.Config{Token: os.Getenv("GOBRIDGE_TOKEN")})
+		if err != nil {
+			return nil, nil, err
+		}
+		log.Printf("waiting for GoBridge EA on %s", s.Addr())
+		return s, func() {}, nil
 	default:
-		log.Fatalf("-transport %q: want direct or nats", *transport)
+		return nil, nil, fmt.Errorf("-transport %q: want nats or direct", o.transport)
 	}
+}
+
+func main() {
+	o, err := parseFlags(flag.CommandLine, os.Args[1:])
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	srv, closeConn, err := open(o)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer closeConn()
 	defer srv.Close()
 
 	term, err := srv.Accept(ctx)
@@ -94,22 +123,22 @@ func main() {
 	fmt.Printf("account %d (%s) %s balance=%.2f equity=%.2f leverage=1:%d\n",
 		ai.Login, ai.Server, ai.Currency, ai.Balance, ai.Equity, ai.Leverage)
 
-	si, err := term.SymbolInfo(ctx, *symbol)
+	si, err := term.SymbolInfo(ctx, o.symbol)
 	check(err)
 	fmt.Printf("%s: digits=%d bid=%v ask=%v vol min/step=%v/%v\n", si.Name, si.Digits, si.Bid, si.Ask, si.VolumeMin, si.VolumeStep)
 
-	rates, err := term.CopyRatesFromPos(ctx, *symbol, mt5.TimeframeH1, 0, 5)
+	rates, err := term.CopyRatesFromPos(ctx, o.symbol, mt5.TimeframeH1, 0, 5)
 	check(err)
 	for _, r := range rates {
 		fmt.Printf("  %s O=%v H=%v L=%v C=%v\n", mt5.ServerTime(r.Time).Format("2006-01-02 15:04"), r.Open, r.High, r.Low, r.Close)
 	}
 
-	if *trade {
+	if o.trade {
 		demoTrade(ctx, term, ai, si)
 	}
 
-	check(term.SubscribeTicks(ctx, *symbol))
-	for n := 0; *ticks == 0 || n < *ticks; n++ {
+	check(term.SubscribeTicks(ctx, o.symbol))
+	for n := 0; o.ticks == 0 || n < o.ticks; n++ {
 		select {
 		case tk, ok := <-term.Ticks():
 			if !ok {

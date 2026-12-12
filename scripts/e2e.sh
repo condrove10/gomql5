@@ -60,8 +60,8 @@
 #                    tools/e2eprobe instead of examples/basic. direct skips the
 #                    nats-* only ones; clients and node need the unchanging
 #                    quote of a terminal without an account.
-#   --compose        run docker-compose.yml (plus docker-compose.nats.yml for nats-*)
-#                    instead of host mode
+#   --compose        run docker-compose.yml (nats-*) or docker-compose.direct.yml
+#                    (direct) instead of host mode
 #   --id ID          prefix of every container, network and compose project the run
 #                    creates (default gomql5-e2e-<timestamp>; [a-z0-9][a-z0-9_-]*)
 #   --keep           leave the terminal running afterwards (inspect with scripts/mt5ctl.sh)
@@ -514,10 +514,11 @@ start_host() { # transport, ws port, EA password, Go password -> sets CONTAINER,
     [ $((CLIENTS | RESTART | NODE)) = 0 ] || say "$t: --check clients, restart and node are for nats-*"
     acct_args
     # The app never needs the account password.
-    (unset MT5_PASSWORD; GOBRIDGE_TOKEN="$APP_TOKEN" exec "${APP[@]}" -listen "127.0.0.1:$PORT" "${APP_ARGS[@]}") >"$TOUT/app.log" 2>&1 &
+    # direct is opt-in on both sides: the app and the image default to nats.
+    (unset MT5_PASSWORD; GOBRIDGE_TOKEN="$APP_TOKEN" exec "${APP[@]}" -transport direct -listen "127.0.0.1:$PORT" "${APP_ARGS[@]}") >"$TOUT/app.log" 2>&1 &
     APP_PID=$!
     docker run -d --name "$CONTAINER" --network host --shm-size 512m "${MQL5_MOUNT[@]}" ${ACCT[@]+"${ACCT[@]}"} \
-      -e GOBRIDGE_TOKEN="$TOKEN" -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT="$PORT" "$IMAGE" >/dev/null ||
+      -e GOBRIDGE_TRANSPORT=direct -e GOBRIDGE_TOKEN="$TOKEN" -e GOBRIDGE_HOST=127.0.0.1 -e GOBRIDGE_PORT="$PORT" "$IMAGE" >/dev/null ||
       { START_ERR="docker run $CONTAINER failed"; return 1; }
     return 0
   fi
@@ -576,14 +577,21 @@ start_compose() { # transport, ws port, EA password, Go password -> sets PROJECT
   local t=$1 ws=$2 eap=$3 gop=$4
   PROJECT="$ID-$t" CONTAINER="$ID-$t-mt5-1"
   ENVF="$TOUT/compose.env" # removed by cleanup_one (holds the token and passwords)
-  CFILES=(-f docker-compose.yml)
+  # docker-compose.yml is the NATS setup; docker-compose.direct.yml replaces
+  # it for direct (each file asks only for its own secrets).
   (
     umask 077
-    printf 'GOBRIDGE_TOKEN=%s\nMT5_IMAGE=%s\nAPP_IMAGE=%s\n' "$TOKEN" "$IMAGE" "$APP_IMAGE"
-    [ "$t" = direct ] || printf 'NATS_EA_PASS=%s\nNATS_GO_PASS=%s\nNATS_WS_PORT=%s\n' "$eap" "$gop" "$ws"
+    printf 'MT5_IMAGE=%s\nAPP_IMAGE=%s\n' "$IMAGE" "$APP_IMAGE"
+    if [ "$t" = direct ]; then
+      printf 'GOBRIDGE_TOKEN=%s\n' "$TOKEN"
+    else
+      printf 'NATS_EA_PASS=%s\nNATS_GO_PASS=%s\nNATS_WS_PORT=%s\n' "$eap" "$gop" "$ws"
+    fi
   ) >"$ENVF"
-  if [ "$t" != direct ]; then
-    CFILES+=(-f docker-compose.nats.yml)
+  if [ "$t" = direct ]; then
+    CFILES=(-f docker-compose.direct.yml)
+  else
+    CFILES=(-f docker-compose.yml)
     NATS_C="$ID-$t-nats-1"
   fi
   say "$t: compose project $PROJECT (${CFILES[*]})"

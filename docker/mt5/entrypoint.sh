@@ -1,10 +1,9 @@
 #!/bin/bash
 # Starts MetaTrader 5 headless with the GoBridge EA attached.
 #
-# Required:  GOBRIDGE_TOKEN          shared secret (= mt5.Config.Token on the Go side); direct transport only
-# Optional:  GOBRIDGE_TRANSPORT      direct (default: the EA dials Go) or nats (docs/protocol.md, "NATS transport")
-#            GOBRIDGE_HOST           Go server host            (default host.docker.internal; direct)
-#            GOBRIDGE_PORT           Go server port            (default 7788; direct)
+# Transport: GOBRIDGE_TRANSPORT      nats (default: the EA and Go meet on a NATS server,
+#                                    docs/protocol.md, "NATS transport") or direct (opt-in:
+#                                    the EA dials Go)
 # nats:      NATS_HOST               NATS server host          (default nats)
 #            NATS_WS_PORT            its WebSocket port, tried first (default 8080; 0 = TCP only)
 #            NATS_PORT               its TCP port, the fallback (default 4222)
@@ -13,6 +12,10 @@
 #            NATS_EA_PASS            NATS password of that user (required; NATS_EA_PASS_<node> on the server)
 #            GOBRIDGE_NODE           node id, one subject token (default: account login, else "default")
 #            GOBRIDGE_HEARTBEAT_MS   hello heartbeat period    (default 2000)
+# direct:    GOBRIDGE_TOKEN          shared secret (= mt5.Config.Token on the Go side; required)
+#            GOBRIDGE_HOST           Go server host            (default host.docker.internal)
+#            GOBRIDGE_PORT           Go server port            (default 7788)
+# Optional:
 #            MT5_LOGIN/MT5_PASSWORD/MT5_SERVER  broker account (else: accounts saved in the volume).
 #                                    MT5_SERVER is a name listed in config/servers.dat
 #                                    (see MT5_SERVERS_DAT) or "address:port".
@@ -27,7 +30,7 @@
 #                                    (allow-host.sh) on every start; 0 = manage it over VNC
 set -euo pipefail
 
-GOBRIDGE_TRANSPORT="${GOBRIDGE_TRANSPORT:-direct}"
+GOBRIDGE_TRANSPORT="${GOBRIDGE_TRANSPORT:-nats}"
 GOBRIDGE_HOST="${GOBRIDGE_HOST:-host.docker.internal}"
 GOBRIDGE_PORT="${GOBRIDGE_PORT:-7788}"
 MT5_SYMBOL="${MT5_SYMBOL:-EURUSD}"
@@ -41,7 +44,7 @@ source "${GOMQL5_LIB:-/usr/local/lib/gomql5/lib.sh}" # UI helpers, bridge_connec
 # ports a connection to it shows up on.
 case "$GOBRIDGE_TRANSPORT" in
   direct)
-    : "${GOBRIDGE_TOKEN:?GOBRIDGE_TOKEN is required}"
+    : "${GOBRIDGE_TOKEN:?GOBRIDGE_TOKEN is required with GOBRIDGE_TRANSPORT=direct}"
     PEER_HOST=$GOBRIDGE_HOST
     PEER_PORTS=$GOBRIDGE_PORT
     ;;
@@ -50,7 +53,7 @@ case "$GOBRIDGE_TRANSPORT" in
     NATS_WS_PORT="${NATS_WS_PORT:-8080}"
     NATS_PORT="${NATS_PORT:-4222}"
     NATS_EA_USER="${NATS_EA_USER:-}"
-    : "${NATS_EA_PASS:?NATS_EA_PASS is required with GOBRIDGE_TRANSPORT=nats}"
+    : "${NATS_EA_PASS:?NATS_EA_PASS is required with GOBRIDGE_TRANSPORT=nats (the default; GOBRIDGE_TRANSPORT=direct uses GOBRIDGE_TOKEN instead)}"
     PEER_HOST=$NATS_HOST
     PEER_PORTS="$NATS_WS_PORT $NATS_PORT"
     ;;
@@ -108,7 +111,8 @@ if [ ! -f "$EX5" ]; then
   exit 1
 fi
 
-# 2. EA inputs (MQL5/Presets/GoBridge.set).
+# 2. EA inputs (MQL5/Presets/GoBridge.set). Both name InpTransport: inputs a
+# preset leaves out keep the EA's defaults.
 if [ "$GOBRIDGE_TRANSPORT" = nats ]; then
   write_utf16 "$MT5_DIR/MQL5/Presets/GoBridge.set" "InpTransport=nats
 InpNatsHost=$EA_HOST
@@ -119,7 +123,8 @@ InpNatsPass=$NATS_EA_PASS
 InpNode=${GOBRIDGE_NODE:-}
 InpHeartbeatMs=${GOBRIDGE_HEARTBEAT_MS:-2000}"
 else
-  write_utf16 "$MT5_DIR/MQL5/Presets/GoBridge.set" "InpHost=$EA_HOST
+  write_utf16 "$MT5_DIR/MQL5/Presets/GoBridge.set" "InpTransport=direct
+InpHost=$EA_HOST
 InpPort=$GOBRIDGE_PORT
 InpToken=$GOBRIDGE_TOKEN"
 fi

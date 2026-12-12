@@ -5,6 +5,11 @@ The protocol between a Go application (`mt5.Server`) and the GoBridge EA
 
 ## Transport
 
+The EA has two transports. NATS (`InpTransport=nats`, the default of the EA,
+the image and the Go examples) is described in [NATS transport](#nats-transport);
+the direct TCP link (`InpTransport=direct`, opt-in) is described here. The
+JSON objects are the same on both.
+
 * TCP. **The EA connects to Go.** MQL5's `Socket*` functions can only connect
   (`SocketCreate`/`SocketConnect`); there is no listen or accept.
 * The terminal only allows connections to hosts in *Tools → Options → Expert
@@ -101,8 +106,8 @@ zone it carries.
 
 ## NATS transport
 
-Instead of dialling Go, the EA can connect to a NATS server
-(`InpTransport=nats`). Go connects to the same server with `nats.go`
+Instead of dialling Go, the EA connects to a NATS server
+(`InpTransport=nats`, its default; an empty `InpTransport` means the same). Go connects to the same server with `nats.go`
 (package `mt5/natsbridge`). The JSON objects are the same as above; only the
 framing and the routing change.
 

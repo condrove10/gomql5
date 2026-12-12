@@ -69,12 +69,15 @@ case $4 in
 #!/bin/bash
 echo "probe $*" >>"$FAKE_DIR/argv"
 { echo "login=${MT5_LOGIN:-} password=${MT5_PASSWORD:+set}"; } >"$FAKE_DIR/probe-env"
-direct=1; case " $* " in *" -transport nats "*) direct=0 ;; esac
-t=direct
-if [ $direct = 0 ]; then # the terminal starts after the probe: wait for its transport
-  for _ in $(seq 1 100); do [ -s "$FAKE_DIR/transport" ] && break; sleep 0.1; done
-  t=$(cat "$FAKE_DIR/transport")
-fi
+# -transport, else tools/e2eprobe's default (nats: direct is opt-in).
+at=$(sed -n 's/.*fs.String("transport", "\([a-z]*\)".*/\1/p' "$ROOT/tools/e2eprobe/main.go")
+case " $* " in *" -transport nats "*) at=nats ;; *" -transport direct "*) at=direct ;; esac
+direct=1; [ "$at" = direct ] || direct=0
+# The terminal starts after the probe: wait for its transport.
+for _ in $(seq 1 100); do [ -s "$FAKE_DIR/transport" ] && break; sleep 0.1; done
+t=$(cat "$FAKE_DIR/transport")
+case $t in direct) [ $direct = 1 ] ;; *) [ $direct = 0 ] ;; esac ||
+  { echo "probe: FAIL fake probe on -transport $at never meets the EA ($t)"; exit 1; }
 echo "2026/12/11 10:00:01 EA 0.1.0 connected: login=0 server=\"MetaQuotes-Demo\" build=1"
 [ $direct = 1 ] || echo "2026/12/11 10:00:01 NATS node=default session=s1 transport=$t"
 [ "${FAKE_LIVE:-ok}" != hang ] || exec sleep 30
@@ -143,6 +146,8 @@ case $1 in
       echo "run-terminal $name" >>"$FAKE_DIR/runs"
       # What a real terminal's log would show: the login (must be masked).
       echo "fake terminal $name: logging in as ${MT5_LOGIN:-?}" >&2
+      # Unset: the entrypoint's default.
+      [ -n "$gt" ] || gt=$(sed -n 's/^GOBRIDGE_TRANSPORT="\${GOBRIDGE_TRANSPORT:-\([a-z]*\)}"$/\1/p' "$ROOT/docker/mt5/entrypoint.sh")
       t=direct; [ "$gt" != nats ] || { t=nats-tcp; [ "$ws" != 8080 ] || t=nats-ws; }
       echo "$t" >"$FAKE_DIR/transport"
     fi
