@@ -112,8 +112,8 @@
 #   --state DIR      with --account: the verified servers.dat kept in DIR, as
 #                    goldrec-e2e.sh --state (seeded per transport; a passed
 #                    transport promotes its terminal's copy)
-#   --symbol S       with --account: the symbol to tick (default EURUSD; a 24/7
-#                    one such as BTCUSD when the forex market is closed)
+#   --symbol S       with --account: the symbol to tick (default BTCUSD, a 24/7
+#                    symbol; pass a forex symbol when the forex market is open)
 #   --live-budget S  with --account: seconds from each transport's start to a
 #                    live tick (default $LIVE_BUDGET, else 60)
 #
@@ -276,7 +276,7 @@ if [ $ACCOUNT = 1 ]; then
   load_account_env
   LIVE_BUDGET=${BUDGET_OPT:-${LIVE_BUDGET:-60}}
   [[ "$LIVE_BUDGET" =~ ^[1-9][0-9]*$ ]] || usage_err "--live-budget (LIVE_BUDGET): want whole seconds > 0"
-  SYMBOL=${SYMBOL:-EURUSD}
+  SYMBOL=${SYMBOL:-BTCUSD}
   [[ "$SYMBOL" =~ ^[A-Za-z0-9._#-]+$ ]] || usage_err "--symbol '$SYMBOL': not a symbol name"
   # The node the EA derives from the login (no leading zeros), or GOBRIDGE_NODE.
   LOGIN_NODE=$((10#$MT5_LOGIN))

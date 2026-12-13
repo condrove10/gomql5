@@ -88,7 +88,7 @@ flowchart TD
 
 | Symbol | Kind | Path | Grep anchor | Role |
 |---|---|---|---|---|
-| InpTransport | input | mql5/Experts/GoBridge/GoBridge.mq5 | `input string InpTransport` | `direct` or `nats`; anything else refuses init |
+| InpTransport | input | mql5/Experts/GoBridge/GoBridge.mq5 | `input string InpTransport   = "nats";` | `direct` or `nats`; anything else refuses init |
 | InpNode | input | mql5/Experts/GoBridge/GoBridge.mq5 | `input string InpNode` | Node id; empty uses the account login, else `default` |
 | InpHeartbeatMs | input | mql5/Experts/GoBridge/GoBridge.mq5 | `input int    InpHeartbeatMs = 2000;` | Hello period sent as `heartbeat_ms` (NATS) |
 | OnInit | function | mql5/Experts/GoBridge/GoBridge.mq5 | `int OnInit()` | Chooses the transport and sets the millisecond timer |

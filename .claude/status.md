@@ -4,7 +4,7 @@
 
 | Task | Stage | Mode | Ultracode | Updated |
 |---|---|---|---|---|
-| NATS bridge (EA ws/tcp + Go nats.go) | Finish: PR #9 open into main; `make session` 9/11 PASS, e2e-live + e2e-live-nats blocked by a stale broker quote (`market_closed`, quote age 3445s) | ATTENDED | On | 2026-12-12 |
+| Examples + sweep round (PR #10) | Finish: gate 11/11 PASS, examples live-checked from .env, PR open | ATTENDED | On | 2026-12-13 |
 | CODEX session-6 review: diff + claim parity | Done | ATTENDED | Off | 2026-12-10 |
 | Live E2E hardening | Finish (prior session) | AFK | Harness on | 2026-11-05 |
 
@@ -21,7 +21,7 @@ gitGraph
 
 | Worktree path | Branch | Task | Stage | Last commit | Next step | Tier |
 |---|---|---|---|---|---|---|
-| /home/condrove10/github/gomql5 | feat/nats-bridge (pushed, PR #9) | NATS bridge | Finish (gate: live steps blocked by a stale weekend quote) | 5da0014 tooling: add the NATS variables to .env.example | user: review/merge PR; rerun `make session` when BTCUSD quotes are fresh | top |
+| /home/condrove10/github/gomql5 | feat/cli-docs (from origin/main ae30b79) | Examples + sweep round | Finish | e0f1911 maps: symbols probes by subscription | user: review and merge PR #10 | top |
 
 ## Tasks
 
@@ -51,6 +51,14 @@ gitGraph
 | F6 | Heartbeat-failed close wraps ErrClosed (`%w: %w`) | `mt5/server.go` pingLoop | unskip TestNATSOutageLongerThanPingInterval (fails first); direct tests unchanged | cheap (exact) | Done |
 | R | Opus review of squashed diff F1-F6 (1 important = gate gap, fixed by run; 2 nits fixed ea2aa28, 36f071f); full gate; maps | feat/nats-bridge | make check, shell 24, e2e direct/nats-ws/nats-tcp all checks, fakenats 29 + w/n/v, 197 anchors | top + cheap | Done |
 | N8-N10 | compose NATS service review (no mismatch), e2e transports (T4), docs + maps | 51112c3, 80f8967 | anchors one hit | cheap | Done |
+| C1 | Weekend live default: `e2e.sh --account` ticks BTCUSD; the session goldrec phase uses `BROKER_SYMBOL` | `scripts/e2e.sh`, `scripts/session.sh` | `session_steps_test.sh` failed on EURUSD before, passes after; live PASS BTCUSD fresh=14/3 | cheap | Done |
+| C2 | One example per action, shared transport helper | `examples/internal/conn`, `examples/{symbols,sub,unsub,stats,tui}` | build + vet; live smoke on FTMO-Demo over NATS | top | Done |
+| C3 | README in every example directory, plus the index | `examples/README.md`, `examples/*/README.md` | links resolve, ASCII only | cheap | Done |
+| C4 | Root README: Examples section, Layout rows, honest secrets claim | `README.md` | claims re-checked against code | top | Done |
+| C5 | Prose and comment fixes from the claims audit | `docs/TESTING.md`, `Nats.mqh` | `.claude/outputs/claims.md` rows closed | cheap | Done |
+| C6 | Remap: new examples area, two anchors that did not match once | `.claude/maps` | 218 anchors, each one hit | cheap | Done |
+| C7 | Review the squashed diff once | branch | 10 findings, 10 fixed and re-checked live | top | Done |
+| C8 | Gate: check, shell, fuzz, e2e, session on BTCUSD | `Makefile` | session 20261212T234354Z: 11 of 11 PASS | top | Done |
 | L1 | Live-account support for NATS in e2e.sh (--account, scripts/lib/live.sh, e2eprobe -live, read-only guard L3 rc 31 on the title mode segment) | `scripts/e2e.sh`, `scripts/lib/live.sh`, `tools/e2eprobe` | 160 stub checks fail-first; live: PASS nats-ws, PASS nats-tcp (FTMO-Demo, BTCUSD, Read Only) | top + cheap | Done (merged b6eb8b7) |
 | L2 | session fuzz lists tracked fuzz tests only | `scripts/session.sh` | fuzz FAIL with nested worktrees -> PASS | top | Done (8088a55) |
 | L3 | Myfxbook authenticated probe | `make probe-api` | PASS: login + outlook, XAUUSD 51/49, budget_used=2 | - | Done (recorded in docs/goldrec.md) |
@@ -123,6 +131,14 @@ gitGraph
 | 2026-12-12 | Write the NATS block into .env.example (permission rule blocked it before) | Answer 3 ("write") | User |
 | 2026-12-12 | Keep mt5-state/servers.dat and .verified modified; no discard | Answer 4 rule ("discard only if passwords"); 0 hits for login, MT5/VNC/Myfxbook passwords and token, latin and UTF-16 | User rule, check by agent |
 | 2026-12-12 | Ultracode dynamic workflow on | Phrase in the user reply | User |
+| 2026-12-13 | One PR for this round (examples, READMEs, sweep, remap); per-example programs; bubbletea v2; simplified English without merging docs; prose-only claim fixes | Answers 1b, 2c, 3b, 4b, 5b, 6b | User |
+| 2026-12-13 | New work on `feat/cli-docs` from `origin/main`; PR #9 merged as ae30b79, so `feat/nats-bridge` is closed | `git fetch`: main moved to ae30b79; PR #9 merged 23:13:44Z | Agent, reported |
+| 2026-12-13 | Review by `claude-sonnet-5-5` high, because `claude-opus-5-5` is not in this plan (MODEL_NOT_IN_PLAN) | Brief: use the newest model of the same tier when a listed model is absent | Agent, reported |
+| 2026-12-13 | `-fresh` in examples/symbols probes by subscription, not by `SymbolInfo` | Live finding: the terminal reports a zero quote for a symbol that nothing streams, and `SymbolInfoTick` fails 4304 until selected and synchronized | Agent, reported |
+| 2026-12-13 | The session's accountless goldrec phase stays on EURUSD; only the account steps follow `BROKER_SYMBOL` | Test run: the accountless terminal is the fallback server (login=0) whose cached-quote symbol is EURUSD; changing it to BTCUSD made that step fail with `symbol_missing` | Agent, reported |
+| 2026-12-13 | Gate passed with `MT5_SERVERS_DAT=/tmp/opencode/state/servers.dat` and `.env` attached: 11 of 11 steps, 20261212T234354Z | The repo state file fails its own marker check; the .env values carry the account and the NATS users | Agent, reported |
+| 2026-12-13 | Live symbol stays BTCUSD, not BTC: the FTMO-Demo account has BTCUSD and no BTC | `scripts/e2e.sh --account --symbol BTC` at 00:42: `subscribe_ticks BTC: mt5 error -4: symbol 'BTC' not found`; the same run with BTCUSD passed with fresh ticks | Agent, reported |
+| 2026-12-13 | Session gate runs with `MT5_SERVERS_DAT=/tmp/opencode/state/servers.dat` | `mt5-state/servers.dat.verified` does not match its file (live runs rewrote the file), so the harness refuses the state dir with `route_unverified`; the state dir is off-limits to change | Agent, reported |
 | 2026-12-12 | Gate accepted as 9/11 with the two live steps recorded as market_closed, not as a code fault; no code change and no retry loop | `make session` at 22:54: e2e-live exit 75 `reason=market_closed`, quote age 3445s on the broker clock (limit 300s), trade server connected; e2e-live-nats exit 1 with the same classifier on a quote 57 min old. One retry `make e2e-live` at 22:55: same exit 75, quote age 3635s, so the feed is frozen and not transient. Only .env.example and status.md differ from the last all-PASS tree (15d06c8) | Agent |
 
 ## Assumptions

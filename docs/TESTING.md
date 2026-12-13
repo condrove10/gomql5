@@ -403,7 +403,7 @@ and bundle; `BROKER_SYMBOL`, `LIVE_BUDGET`, `E2E_TIMEOUT`, `MT5_SERVERS_DAT`,
   `--check clients` and `restart` need the unchanging quote of a terminal
   without an account, and `node` sets fake logins: they, and `--compose`,
   are refused with `--account` (exit 2). `--symbol` picks the symbol
-  (default `EURUSD`; `BTCUSD` when forex is closed). `--live-budget` must be
+  (default `BTCUSD`, which trades 24/7; pass a forex symbol when you want one). `--live-budget` must be
   less than `--timeout` (exit 2), and `--account` refuses `bash -x` (exit 2):
   the trace would print `MT5_PASSWORD`.
 * **Masking:** every line the script and its children print has the login

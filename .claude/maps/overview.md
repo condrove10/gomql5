@@ -5,6 +5,7 @@
 - The bridge has two transports: `nats` (the default: the EA and Go meet on a NATS server, WebSocket first, TCP fallback) and `direct` (opt-in: the EA dials Go).
 - Wire contract: [protocol.md](protocol.md) (frames, flat requests, `gomql5.*` subjects). Go side: [client.md](client.md). MQL5 side: [ea.md](ea.md).
 - Terminal runtime: [image.md](image.md) (Docker image, entrypoint, compose overlay, nats.conf and users). Recorder: [apps.md](apps.md).
+- Runnable programs: [examples.md](examples.md) (symbols, sub, unsub, stats, tui).
 - Verification: [tooling.md](tooling.md) (e2e transports and checks, fakenats, e2eprobe, natsusers).
 
 ## Flows
@@ -32,6 +33,7 @@ flowchart TD
   E --> I["image: docker/mt5, docker/nats, compose"]
   I --> T["tooling: e2e.sh, e2eprobe, fakenats, natsusers"]
   A["apps: goldrec recorder"] --> C
+  X["examples: one action per program"] --> C
 ```
 
 ## Key symbols

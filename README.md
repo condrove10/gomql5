@@ -107,6 +107,28 @@ docker run --rm --network host --shm-size 512m -e GOBRIDGE_TRANSPORT=direct -e G
 
 Build the image first with `make image` (or `scripts/e2e.sh --build`).
 
+## Examples
+
+`examples/` holds small programs, one action each, with a README in every
+directory. They share the transport flags, so the same binary runs over NATS or
+the direct link.
+
+| Program | Action |
+|---|---|
+| [`examples/basic`](examples/basic/README.md) | account, terminal, bars, tick stream, optional demo trade |
+| [`examples/symbols`](examples/symbols/README.md) | list symbols and the age of each quote |
+| [`examples/sub`](examples/sub/README.md) | subscribe to one or more symbols, print ticks as JSON lines |
+| [`examples/unsub`](examples/unsub/README.md) | unsubscribe and prove that the stream stops |
+| [`examples/stats`](examples/stats/README.md) | one snapshot of hello, terminal, account and capabilities |
+| [`examples/tui`](examples/tui/README.md) | full-screen board with keys for sub, unsub and refresh |
+
+```bash
+docker compose up -d nats mt5
+NATS_GO_PASS=<password> go run ./examples/stats -symbol BTCUSD
+```
+
+The index is [examples/README.md](examples/README.md).
+
 ## NATS transport
 
 NATS is the default and preferred transport: the EA and the Go app meet on a
@@ -560,7 +582,10 @@ What it guarantees:
 * **The request budget survives restarts.** It is persisted and fsynced
   before each request.
 * **Re-login is throttled**, so a rejected session can't cause a login loop.
-* **Secrets never reach logs or the archive.**
+* **Secrets do not reach the archive.** The request URL and the session log
+  are redacted before a line is written, and the bundle is scanned for
+  leftovers before it is sealed (every gate run reports `secrets in
+  bundle: none found`).
 * **Cached quotes can't pass as live.** Every price line carries
   `trade_server_connected`.
 
@@ -735,6 +760,11 @@ docker/mt5/            Wine + MT5 image, entrypoint, lib.sh (UI helpers), shell 
 docker/nats/            nats-server config for docker-compose.yml (nats.conf, users.conf)
 scripts/               e2e.sh, goldrec-e2e.sh, session.sh (full verification log), mt5ctl.sh
 examples/basic/        demo app (also the compose "app" service)
+examples/symbols/      list symbols and quote age (find a 24/7 symbol)
+examples/sub/          subscribe and print ticks as JSON lines
+examples/unsub/        unsubscribe and prove that the stream stops
+examples/stats/        one snapshot: hello, terminal, account, capabilities
+examples/tui/          full-screen board (bubbletea), keys for sub/unsub
 tools/genconst/        regenerates mt5/constants_gen.go from the Python package
 tools/natsusers/       writes the NATS users file for a set of nodes (docker/nats/users.conf)
 tools/fakenats/        fake NATS server for the EA's client tests (make fakenats-ea)
